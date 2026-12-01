@@ -71,8 +71,7 @@ pub(crate) fn on_set_exclusive_fullscreen(
         .find(|(_, bevy_monitor)| {
             bevy_monitor.physical_position == current_monitor.physical_position
         })
-        .map(|(_, bevy_monitor)| bevy_monitor.video_modes.clone())
-        .unwrap_or_default();
+        .map_or_default(|(_, bevy_monitor)| bevy_monitor.video_modes.clone());
 
     let selected_idx = selected_video_modes
         .get(current_monitor.index)

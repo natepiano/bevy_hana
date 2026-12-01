@@ -283,7 +283,7 @@ fn draw_focus_bounds_gizmo(bounds: Res<FocusBounds>, mut gizmos: Gizmos) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 const FACE_PANEL_COLOR: Color = Color::linear_rgb(0.45, 1.25, 6.0);
-const FACE_PANEL_OFFSET: f32 = CUBE_SIZE * 0.5 + 0.006;
+const FACE_PANEL_OFFSET: f32 = CUBE_SIZE.mul_add(0.5, 0.006);
 const FACE_PANEL_PADDING: f32 = 0.06;
 const FACE_PANEL_ROW_GAP: f32 = 0.025;
 const FACE_PANEL_SIZE: f32 = CUBE_SIZE * 0.88;

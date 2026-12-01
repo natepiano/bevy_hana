@@ -15,16 +15,18 @@ use bevy_ecs::prelude::ResMut;
 use bevy_ecs::prelude::SystemSet;
 use hana_kana::ToF64;
 
+use super::ClockOrderCause;
 #[cfg(feature = "test")]
 use super::ClockSource;
 use super::EvictionHistory;
-use super::MeasurementFailure;
+use super::MeasurementError;
 use super::MetricRecorder;
 use super::MetricRegistry;
 use super::MetricSource;
 use super::ObservationClock;
 use super::RegisteredMetric;
 use super::lock;
+use crate::ClockOrderError;
 #[cfg(feature = "test")]
 use crate::ManualRunClock;
 use crate::MetricDefinition;
@@ -214,7 +216,11 @@ pub(crate) fn drain_metric(
                 };
                 let at = sample.extent.end();
                 let Some(time) = clock.origin.checked_add(at.duration()) else {
-                    owned.quality.reject(MeasurementFailure::ClockDomain);
+                    owned
+                        .quality
+                        .reject(MeasurementError::ClockDomain(ClockOrderError(
+                            ClockOrderCause::OffsetOutOfRange,
+                        )));
                     continue;
                 };
                 owned

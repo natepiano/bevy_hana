@@ -1,8 +1,6 @@
 # Generated. Do not edit here.
 #
 # CI builds examples and compiles tests against their real dev-dependencies.
-# GitHub-hosted runners have no GPU. Hana CI runs these tests on a GPU
-# from the same source.
 name: CI
 
 on:
@@ -34,7 +32,9 @@ jobs:
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: Install Bevy system dependencies
         run: |

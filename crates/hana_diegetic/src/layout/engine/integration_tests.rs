@@ -2266,8 +2266,7 @@ fn scroll_clip(commands: &[RenderCommand]) -> BoundingBox {
     commands
         .iter()
         .find(|command| matches!(command.kind, RenderCommandKind::ScissorStart))
-        .map(|command| command.bounds)
-        .unwrap_or_default()
+        .map_or_default(|command| command.bounds)
 }
 
 #[test]

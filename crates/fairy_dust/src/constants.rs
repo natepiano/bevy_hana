@@ -257,5 +257,5 @@ pub(crate) const UNCLAMPED_ZOOM_LOWER_LIMIT: f32 = 1e-9;
 /// Canonical cube transform for a cube sitting on the ground plane with extra clearance.
 #[must_use]
 pub const fn example_cube_on_ground(clearance: f32) -> Vec3 {
-    Vec3::new(0.0, EXAMPLE_CUBE_SIZE * 0.5 + clearance, 0.0)
+    Vec3::new(0.0, EXAMPLE_CUBE_SIZE.mul_add(0.5, clearance), 0.0)
 }

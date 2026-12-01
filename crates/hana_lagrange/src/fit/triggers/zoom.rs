@@ -38,12 +38,14 @@ use crate::animation::FreeCamRollTarget;
 use crate::animation::PlayAnimation;
 use crate::constants::MILLIS_PER_SECOND;
 use crate::fit::FitBoundsSource;
+use crate::fit::ResolvedFitView;
 use crate::fit::camera_pose::FreeCamFitPose;
 use crate::fit::constants::DEFAULT_FIT_MARGIN;
 use crate::fit::constants::ZOOM_TO_FIT_CONTEXT;
 use crate::fit::geometry::FitAnchor;
 use crate::fit::geometry::FitMeshQuery;
 use crate::fit::geometry::FitViewportInsets;
+use crate::fit::resolved_view::FitViewSource;
 use crate::free_cam::FreeCam;
 use crate::operation::Focus;
 use crate::operation::OrbitAngles;
@@ -84,6 +86,8 @@ pub struct ZoomToFit {
     pub(crate) duration:  Duration,
     /// Easing curve for the animation.
     pub(crate) easing:    EaseFunction,
+    #[reflect(default)]
+    view:                 FitViewSource,
 }
 
 impl ZoomToFit {
@@ -99,7 +103,15 @@ impl ZoomToFit {
             offset_px: Vec2::ZERO,
             duration: Duration::ZERO,
             easing: EaseFunction::CubicOut,
+            view: FitViewSource::TargetGeometry,
         }
+    }
+
+    /// Use an application-checked view without fitting the target a second time.
+    #[must_use]
+    pub const fn resolved_view(mut self, view: ResolvedFitView) -> Self {
+        self.view = FitViewSource::Resolved(view);
+        self
     }
 
     /// Frames these world-space boundary points instead of measuring the target hierarchy.
@@ -348,26 +360,31 @@ fn prepare_zoom_to_fit(
     )?;
     let yaw = orientation.yaw;
     let pitch = orientation.pitch;
-    let fit = request::prepare_fit_for_target(
-        &FitRequest {
-            context: ZOOM_TO_FIT_CONTEXT,
-            bounds: &zoom.bounds,
-            target,
-            yaw,
-            pitch,
-            margin,
-            anchor,
-            offset_px,
-            viewport_insets: FitViewportInsets::NONE,
-            projection,
-            camera: camera_component,
-        },
-        mesh_query,
-        children_query,
-        global_transform_query,
-        meshes,
-    )
-    .map_err(request::request_preparation_rejection)?;
+    let fit = zoom
+        .view
+        .resolve(|| {
+            request::prepare_fit_for_target(
+                &FitRequest {
+                    controller,
+                    context: ZOOM_TO_FIT_CONTEXT,
+                    bounds: &zoom.bounds,
+                    target,
+                    yaw,
+                    pitch,
+                    margin,
+                    anchor,
+                    offset_px,
+                    viewport_insets: FitViewportInsets::NONE,
+                    projection,
+                    camera: camera_component,
+                },
+                mesh_query,
+                children_query,
+                global_transform_query,
+                meshes,
+            )
+        })
+        .map_err(request::request_preparation_rejection)?;
     let fit_move = CameraMove::try_to_orbital_look_at(
         Focus(*fit.focus),
         OrbitAngles { yaw, pitch },

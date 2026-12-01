@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use bevy::asset::Asset;
 use bevy::asset::AssetId;
+use bevy::camera::RenderTarget;
 use bevy::camera::SubCameraView;
 use bevy::ecs::resource::IsResource;
 use bevy::prelude::*;
@@ -22,6 +23,8 @@ use bevy::render::RenderPlugin;
 use bevy::render::render_resource::PollType;
 use bevy::render::render_resource::TextureFormat;
 use bevy::render::renderer::RenderDevice;
+use bevy::render::view::Tonemapping;
+use bevy::render::view::screenshot::Capturing;
 use bevy::render::view::screenshot::Screenshot;
 use bevy::render::view::screenshot::ScreenshotCaptured;
 use bevy::window::ExitCondition;
@@ -32,6 +35,9 @@ use hana_diegetic::DisplayCompensationReadiness;
 use hana_diegetic::Lighting;
 use hana_diegetic::StableTransparency;
 use hana_diegetic::reset_drawn_glyph_cache;
+
+const WAIT_FRAME_LIMIT: usize = 600;
+const FRAME_PAUSE: Duration = Duration::from_millis(1);
 
 thread_local! {
     static RENDERER: RefCell<DrawnRenderer> = RefCell::new(DrawnRenderer::new());
@@ -330,25 +336,63 @@ impl CaseApp {
     /// Waits for a final display transform and four settled frames.
     pub(crate) fn settle(&mut self) -> Result<(), String> {
         eprintln!("waiting for display compensation to settle");
-        loop {
-            if matches!(
-                *self.app.world().resource::<DisplayCompensationReadiness>(),
-                DisplayCompensationReadiness::Compensated | DisplayCompensationReadiness::Identity
-            ) {
+        let mut frames = 0;
+        let mut readiness = *self.app.world().resource::<DisplayCompensationReadiness>();
+        for frame in 1..=WAIT_FRAME_LIMIT {
+            if readiness != DisplayCompensationReadiness::Pending {
+                break;
+            }
+            self.app.update();
+            frames = frame;
+            readiness = *self.app.world().resource::<DisplayCompensationReadiness>();
+            if readiness == DisplayCompensationReadiness::Pending {
+                std::thread::sleep(FRAME_PAUSE);
+            }
+        }
+        match readiness {
+            DisplayCompensationReadiness::Compensated | DisplayCompensationReadiness::Identity => {
                 for _ in 0..4 {
                     self.app.update();
                 }
-                return Ok(());
-            }
-            self.app.update();
-            std::thread::sleep(Duration::from_millis(1));
+                Ok(())
+            },
+            DisplayCompensationReadiness::Pending
+            | DisplayCompensationReadiness::Unsupported(_) => {
+                Err(display_compensation_error(&mut self.app, frames, readiness))
+            },
         }
     }
 
     /// Reads the pixels rendered into an image target.
     pub(crate) fn capture(&mut self, target: Handle<Image>) -> Result<Vec<u8>, String> {
-        capture_scene(&mut self.app, target)
+        let [pixels] = self.capture_targets([target])?;
+        Ok(pixels)
     }
+
+    /// Requests all targets before the first render update.
+    pub(crate) fn capture_targets<const N: usize>(
+        &mut self,
+        targets: [Handle<Image>; N],
+    ) -> Result<[Vec<u8>; N], String> {
+        capture_scene(&mut self.app, targets)
+    }
+}
+
+fn display_compensation_error(
+    app: &mut App,
+    frames: usize,
+    readiness: DisplayCompensationReadiness,
+) -> String {
+    let world = app.world_mut();
+    let cameras = world
+        .query_filtered::<(Entity, &Camera, &RenderTarget, Option<&Tonemapping>), With<Camera3d>>()
+        .iter(world)
+        .map(|(entity, camera, target, mode)| (entity, camera.is_active, target, mode))
+        .collect::<Vec<_>>();
+    format!(
+        "display compensation expected Compensated or Identity after {frames} frames, got {readiness:?}. \
+         Cameras (entity, active, target, tonemapping): {cameras:?}"
+    )
 }
 
 impl Deref for CaseApp {
@@ -370,30 +414,76 @@ impl Drop for CaseApp {
     }
 }
 
-/// Captures an image target in an app borrowed through another fixture API.
-fn capture_scene(app: &mut App, target: Handle<Image>) -> Result<Vec<u8>, String> {
+/// Reads screenshots from the first render update after the request.
+fn capture_scene<const N: usize>(
+    app: &mut App,
+    targets: [Handle<Image>; N],
+) -> Result<[Vec<u8>; N], String> {
     let (sender, receiver) = mpsc::channel();
-    app.world_mut().spawn(Screenshot::image(target)).observe(
-        move |event: On<ScreenshotCaptured>| {
-            let _ = sender.send(event.image.data.clone());
-        },
-    );
-    // Bevy finishes the readback on its async compute pool, which shader
-    // compilation can hold for many frames, so this waits on the capture itself.
-    loop {
+    let requests = targets
+        .into_iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let sender = sender.clone();
+            let target_id = target.id();
+            let entity = app
+                .world_mut()
+                .spawn(Screenshot::image(target))
+                .observe(move |event: On<ScreenshotCaptured>| {
+                    let _ = sender.send((index, event.image.data.clone()));
+                })
+                .id();
+            (target_id, entity)
+        })
+        .collect::<Vec<_>>();
+    let mut frames = [const { None }; N];
+    let mut completed = 0;
+    for frame in 1..=WAIT_FRAME_LIMIT {
         app.update();
         app.world()
             .resource::<RenderDevice>()
             .wgpu_device()
-            .poll(PollType::Wait {
-                submission_index: None,
-                timeout:          None,
-            })
-            .map_err(|error| format!("GPU screenshot readback failed: {error}"))?;
-        if let Ok(data) = receiver.try_recv() {
-            return data.ok_or_else(|| "screenshot has no pixel data".to_string());
+            .poll(PollType::Poll)
+            .map_err(|error| {
+                format!("GPU screenshot readback failed at frame {frame} ({completed}/{N} ready): {error}")
+            })?;
+        for (index, data) in receiver.try_iter().take(N) {
+            let pixels =
+                data.ok_or_else(|| format!("screenshot {:?} has no pixel data", requests[index]))?;
+            if frames[index].replace(pixels).is_none() {
+                completed += 1;
+            }
         }
+        if completed == N {
+            let mut output = [const { Vec::new() }; N];
+            for (index, pixels) in frames.into_iter().enumerate() {
+                output[index] = pixels.ok_or_else(|| {
+                    format!(
+                        "GPU screenshot {:?} is missing at frame {frame} ({completed}/{N} ready)",
+                        requests[index]
+                    )
+                })?;
+            }
+            return Ok(output);
+        }
+        std::thread::sleep(FRAME_PAUSE);
     }
+    let pending = requests
+        .into_iter()
+        .zip(frames)
+        .filter(|(_, pixels)| pixels.is_none())
+        .map(|((target, request), _)| {
+            (
+                target,
+                request,
+                app.world().get::<Capturing>(request).is_some(),
+            )
+        })
+        .collect::<Vec<_>>();
+    Err(format!(
+        "GPU screenshot readback timed out after {WAIT_FRAME_LIMIT} frames ({completed}/{N} ready). \
+         Pending screenshots (target, request, capturing): {pending:?}"
+    ))
 }
 
 /// Runs every case, including those after an assertion failure.

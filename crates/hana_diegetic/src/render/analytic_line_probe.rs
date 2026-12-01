@@ -167,7 +167,7 @@ fn build_analytic_lines(
                 .remove::<(Mesh3d, MeshMaterial3d<PathExtendedMaterial>)>();
             continue;
         };
-        let built = match build_line(
+        let built = build_line(
             line,
             place,
             appended.slot,
@@ -175,14 +175,9 @@ fn build_analytic_lines(
             &mut meshes,
             &mut materials,
             &mut storage_buffers,
-        ) {
-            Ok(built) => built,
-            Err(error) => {
-                bevy::log::error!("cannot build analytic line {entity:?}: {error}");
-                None
-            },
-        };
-        let Some(built) = built else {
+        )
+        .inspect_err(|error| bevy::log::error!("cannot build analytic line {entity:?}: {error}"));
+        let Ok(AnalyticLineBuild::Built(built)) = built else {
             registry.unregister_path(entity);
             commands
                 .entity(entity)
@@ -228,6 +223,11 @@ struct BuiltLine {
     material: Handle<PathExtendedMaterial>,
 }
 
+enum AnalyticLineBuild {
+    InsufficientExtent,
+    Built(BuiltLine),
+}
+
 #[derive(Debug, thiserror::Error)]
 enum AnalyticLineBuildError {
     #[error("analytic line band count exceeds u32: {0}")]
@@ -242,11 +242,11 @@ fn build_line(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<PathExtendedMaterial>,
     storage_buffers: &mut Assets<ShaderBuffer>,
-) -> Result<Option<BuiltLine>, AnalyticLineBuildError> {
+) -> Result<AnalyticLineBuild, AnalyticLineBuildError> {
     let delta = line.end - line.start;
     let length = delta.length();
     if length <= MIN_EXTENT || line.width <= MIN_EXTENT {
-        return Ok(None);
+        return Ok(AnalyticLineBuild::InsufficientExtent);
     }
     let direction = delta / length;
     let midpoint = (line.start + line.end) * 0.5;
@@ -317,8 +317,8 @@ fn build_line(
         // Matches the probe material's supersample + aa_band settings.
         aa_flags:               AntiAlias::Both.aa_flags(),
         text_coverage_bias:     0.0,
-        padding:                0,
         tooltip_depth_priority: 0,
+        brightness:             crate::Brightness::FULL.factor(),
     };
 
     let instances = ShaderBuffer::from(vec![instance]);
@@ -344,7 +344,7 @@ fn build_line(
             },
         ),
     });
-    Ok(Some(BuiltLine { mesh, material }))
+    Ok(AnalyticLineBuild::Built(BuiltLine { mesh, material }))
 }
 
 fn rectangle_outline(design: Vec2) -> PathOutline {

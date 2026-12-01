@@ -6,6 +6,7 @@
 mod camera_pose;
 mod constants;
 mod geometry;
+mod resolved_view;
 mod target;
 mod triggers;
 
@@ -22,6 +23,8 @@ pub use overlay::FitOverlay;
 use overlay::FitOverlayPlugin;
 #[cfg(feature = "fit_overlay")]
 pub use overlay::FitTargetOverlayConfig;
+pub use resolved_view::FitViews;
+pub use resolved_view::ResolvedFitView;
 pub(crate) use target::AdmittedFitBounds;
 pub use target::CurrentFitTarget;
 pub use target::FitBounds;

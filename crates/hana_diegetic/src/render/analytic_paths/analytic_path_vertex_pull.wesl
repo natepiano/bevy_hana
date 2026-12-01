@@ -46,6 +46,7 @@ struct PathRenderRecord {
     aa_flags: u32,
     text_coverage_bias: f32,
     tooltip_depth_priority: u32,
+    brightness: f32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var<storage, read> instances: array<PathQuadRecord>;
@@ -64,9 +65,8 @@ struct PackedPathRecord {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> path_records: array<PackedPathRecord>;
 
-// Clip-space depth shift per clip_depth_nudge layer unit, applied post-projection
-// so coplanar runs resolve to distinct depths.
-const CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.000002;
+// Relative depth step per clip_depth_nudge layer: 2^-17 of depth, 64 to 128 f32 ulps.
+const CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.00000762939453125;
 // Mirrors TOOLTIP_NDC_DEPTH_PRIORITY in render/mod.rs. This lift reaches
 // the fragment's opaque-prepass comparison before its OIT ordering offset.
 const TOOLTIP_NDC_DEPTH_PRIORITY: f32 = 0.0001;
@@ -275,12 +275,12 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
     out.world_position = world;
 
     var clip = position_world_to_clip(world.xyz);
+@if(!MATERIAL_OIT_ENABLED) {
+    clip.z += run.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.z;
+}
     if run.tooltip_depth_priority != 0u {
         clip.z += (TOOLTIP_NDC_DEPTH_PRIORITY + TOOLTIP_TEXT_DEPTH_SEPARATION) * clip.w;
     }
-@if(!MATERIAL_OIT_ENABLED) {
-    clip.z += run.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.w;
-}
     out.clip_position = clip;
 
     // Reversed winding also reverses the glyph normal.

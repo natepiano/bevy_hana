@@ -167,6 +167,7 @@ impl CameraSequencePlayback {
                 span,
                 interval: CameraMoveInterval::from_span(span, total),
                 pose,
+                destination: camera_move.destination(),
                 easing: camera_move.easing().clone(),
             });
             previous = pose;

@@ -39,6 +39,23 @@ pub(super) fn button_face<L, Length: ControlLength>(
     )
 }
 
+pub(super) fn icon_button_face<L, Length: ControlLength>(
+    element: El<L, WidgetElement<Button>>,
+    metrics: &ControlMetrics<Length>,
+    active_glyph: Color,
+) -> El<L, WidgetElement<Button>> {
+    face_with_colors(
+        element,
+        metrics,
+        FaceColors {
+            fill:    Color::NONE,
+            hovered: FILL_HOVERED,
+            pressed: FILL_PRESSED,
+        },
+        InteractionBorder::Quiet { active_glyph },
+    )
+}
+
 /// Draws a button face filled with `fill`, keeping that tone when hovered and pressed.
 pub(in crate::widgets::controls) fn tinted_button_face<L, Length: ControlLength>(
     element: El<L, WidgetElement<Button>>,
@@ -90,13 +107,22 @@ fn tinted_face<L, Length: ControlLength>(
 enum InteractionBorder {
     ChangesWithState,
     Fixed(Color),
+    Quiet { active_glyph: Color },
 }
 
 impl InteractionBorder {
     const fn color(self, ordinary: Color) -> Color {
         match self {
-            Self::ChangesWithState => ordinary,
+            Self::ChangesWithState | Self::Quiet { .. } => ordinary,
             Self::Fixed(color) => color,
+        }
+    }
+
+    const fn appearance(self, fill: Color, border: Color) -> Appearance {
+        let appearance = Appearance::new().background(fill);
+        match self {
+            Self::Quiet { active_glyph } => appearance.text_color(active_glyph),
+            Self::ChangesWithState | Self::Fixed(_) => appearance.border_color(self.color(border)),
         }
     }
 }
@@ -113,30 +139,25 @@ fn face_with_colors<L, Length: ControlLength>(
     colors: FaceColors,
     border: InteractionBorder,
 ) -> El<L, WidgetElement<Button>> {
+    let disabled = Appearance::new()
+        .background(FILL_DISABLED)
+        .border_color(BORDER_DISABLED)
+        .text_color(TEXT_DISABLED)
+        .path_color(TEXT_DISABLED);
+    let element = element.background(colors.fill);
+    let element = if matches!(border, InteractionBorder::Quiet { .. }) {
+        element
+    } else {
+        element.border(Border::all(metrics.border_width, BORDER))
+    };
     element
-        .background(colors.fill)
-        .border(Border::all(metrics.border_width, BORDER))
         .corner_radius(CornerRadius::all(metrics.button.corner_radius))
-        .hovered(
-            Appearance::new()
-                .background(colors.hovered)
-                .border_color(border.color(BORDER_HOVERED)),
-        )
-        .pressed(
-            Appearance::new()
-                .background(colors.pressed)
-                .border_color(border.color(BORDER_PRESSED)),
-        )
+        .hovered(border.appearance(colors.hovered, BORDER_HOVERED))
+        .pressed(border.appearance(colors.pressed, BORDER_PRESSED))
         .focused(
             Appearance::new()
                 .border_color(border.color(BORDER_FOCUSED))
                 .border_width(metrics.focus_border_width),
         )
-        .disabled(
-            Appearance::new()
-                .background(FILL_DISABLED)
-                .border_color(BORDER_DISABLED)
-                .text_color(TEXT_DISABLED)
-                .path_color(TEXT_DISABLED),
-        )
+        .disabled(disabled)
 }

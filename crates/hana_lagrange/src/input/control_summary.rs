@@ -466,9 +466,8 @@ pub fn describe_orbit_cam_controls(mode: &OrbitCamInputMode) -> OrbitCamControlS
 pub(super) fn describe_orbit_camera_controls(mode: &OrbitCamInputMode) -> CameraControlSummary {
     let summary = describe_orbit_cam_controls(mode);
     let has_rows = !summary.rows.is_empty();
-    let (slow_mode, slow_mode_shortcut) = orbit_slow_mode(mode, has_rows)
-        .map(slow_mode_presentation)
-        .unwrap_or_default();
+    let (slow_mode, slow_mode_shortcut) =
+        orbit_slow_mode(mode, has_rows).map_or_default(slow_mode_presentation);
     let mut camera_summary: CameraControlSummary = summary.into();
     camera_summary.slow_mode = slow_mode;
     camera_summary.slow_mode_shortcut = slow_mode_shortcut;
@@ -609,8 +608,7 @@ fn describe_free_bindings(
     control_bindings.extend(home_binding_rows(bindings.home().bindings()));
     let (slow_mode, slow_mode_shortcut) = effective_free_slow_mode(bindings)
         .copied()
-        .map(slow_mode_presentation)
-        .unwrap_or_default();
+        .map_or_default(slow_mode_presentation);
     CameraControlSummary {
         camera_label: FREE_CAM_CAMERA_LABEL.to_string(),
         mode_label: mode_label.to_string(),

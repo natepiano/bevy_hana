@@ -264,7 +264,7 @@ impl Tooltip {
     }
 
     /// Sets the size at which the surrounding row labels are drawn.
-    /// Plain tooltip text uses 85% of this size in the same layout unit.
+    /// Plain tooltip text uses this size and unit.
     #[must_use]
     pub fn with_label_size(mut self, size: impl Into<Dimension>) -> Self {
         self.drawn_label_size = size.into();

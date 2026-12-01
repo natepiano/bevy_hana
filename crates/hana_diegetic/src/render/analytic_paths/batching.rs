@@ -762,8 +762,8 @@ mod tests {
             oit_paint_order: 0.0,
             aa_flags: 3,
             text_coverage_bias: 0.0,
-            padding: 0,
             tooltip_depth_priority: 0,
+            brightness: crate::Brightness::FULL.factor(),
         }
     }
 

@@ -115,6 +115,9 @@ use crate::widgets::tooltip::declaration::TooltipPhase;
 use crate::widgets::tooltip::materialization::WorldTooltipRasterFitAwaitingPlacement;
 use crate::widgets::tooltip::resize::WorldTooltipResizeFitPending;
 
+/// Maximum screen gap from an adjacent card jack to the painted tooltip.
+const ADJACENT_CARD_HELP_MAX_GAP: f32 = 4.0;
+
 // Keep a small physical gap between a world tooltip and the surface it describes.
 // Mesh targets can use meters while panels use points or pixels, so convert
 // through the target's layout scale.
@@ -430,7 +433,10 @@ impl WorldTooltipGeometrySnapshot<'_> {
 ///
 /// These are captured once with the rest of the placement geometry, then used
 /// to keep every final, pixel-aligned candidate clear of another control.
-struct NeighbouringControlBounds(Vec<PanelScreenBounds>);
+struct NeighbouringControlBounds {
+    regions:    Vec<PanelScreenBounds>,
+    target_row: TargetRowBounds,
+}
 
 /// The screen-space bounds occupied by a target and its row's controls.
 #[derive(Clone, Copy)]
@@ -445,13 +451,12 @@ impl NeighbouringControlBounds {
         inside_overlay: bool,
         pass: CardPlacementPass,
         painted: PanelScreenBounds,
-        target: PanelScreenBounds,
     ) -> bool {
         if inside_overlay {
             // card_spot_fit checks the source; this fallback may cover other controls.
             true
         } else if pass.overlays_card() {
-            self.clears_target_row(painted, target)
+            self.target_row.clears(painted)
         } else {
             !self.overlaps(painted)
         }
@@ -467,12 +472,30 @@ impl NeighbouringControlBounds {
         >,
         card_sources: &WorldTooltipCardSources<'_, '_>,
     ) -> Option<Self> {
-        let mut neighbours =
-            Self::around(target_entity, camera, widgets).with_authored_row(&target.placement_area);
-        neighbours
-            .0
-            .extend(card_sources.target_obstacles(target_entity, camera, target.bounds)?);
-        Some(neighbours)
+        let mut regions = Self::around(target_entity, camera, widgets);
+        if let WorldTooltipPlacementArea::Card {
+            target_row: TargetControlRow::CompleteRow(row),
+            ..
+        } = &target.placement_area
+        {
+            regions.push(*row);
+        }
+        regions.extend(card_sources.target_obstacles(target_entity, camera, target.bounds)?);
+        let target_row = if matches!(
+            target.placement_area,
+            WorldTooltipPlacementArea::AdjacentCard(_)
+        ) {
+            TargetRowBounds::enclosing(
+                target.bounds,
+                card_sources.card_content_obstacles(target_entity, camera),
+            )
+        } else {
+            TargetRowBounds::enclosing(target.bounds, regions.iter().copied())
+        };
+        Some(Self {
+            regions,
+            target_row,
+        })
     }
 
     /// Slide beside obstacles without increasing the target's normal-axis gap.
@@ -497,7 +520,7 @@ impl NeighbouringControlBounds {
         let target_end = target_start + axis(target.size());
         let lower = target_start - end;
         let upper = target_end - start;
-        for obstacle in &self.0 {
+        for obstacle in &self.regions {
             for offset in [
                 axis(obstacle.top_left()) - end - CARD_HELP_CLEARANCE_PIXELS,
                 axis(obstacle.top_left() + obstacle.size()) - start + CARD_HELP_CLEARANCE_PIXELS,
@@ -519,24 +542,13 @@ impl NeighbouringControlBounds {
     }
 
     /// Match the control regions that `clears_tooltip` protects for this pass.
-    fn protected_regions(&self, pass: CardPlacementPass, target: PanelScreenBounds) -> Vec<Rect> {
+    fn protected_regions(&self, pass: CardPlacementPass) -> Vec<Rect> {
         if pass.overlays_card() {
-            let row = self.target_row_bounds(target);
+            let row = self.target_row;
             vec![Rect::from_corners(row.min, row.max).inflate(CARD_HELP_CLEARANCE_PIXELS)]
         } else {
-            self.0.iter().copied().map(screen_rect).collect()
+            self.regions.iter().copied().map(screen_rect).collect()
         }
-    }
-
-    fn with_authored_row(mut self, area: &WorldTooltipPlacementArea) -> Self {
-        if let WorldTooltipPlacementArea::Card {
-            target_row: TargetControlRow::CompleteRow(row),
-            ..
-        } = area
-        {
-            self.0.push(*row);
-        }
-        self
     }
 
     fn around(
@@ -546,12 +558,12 @@ impl NeighbouringControlBounds {
             (Entity, &WidgetOf, &WidgetAnchorRect, &GlobalTransform),
             With<PanelWidget>,
         >,
-    ) -> Self {
+    ) -> Vec<PanelScreenBounds> {
         let Ok((_, target_owner, _, _)) = widgets.get(target) else {
-            return Self(Vec::new());
+            return Vec::new();
         };
         let panel = target_owner.panel();
-        let bounds = widgets
+        widgets
             .iter()
             .filter(|(entity, owner, rect, _)| {
                 *entity != target && owner.panel() == panel && rect.space() == PanelSpace::World
@@ -569,14 +581,13 @@ impl NeighbouringControlBounds {
                     camera,
                 )
             })
-            .collect();
-        Self(bounds)
+            .collect()
     }
 
     fn overlaps(&self, candidate: PanelScreenBounds) -> bool {
         let candidate_min = candidate.top_left();
         let candidate_max = candidate_min + candidate.size();
-        self.0.iter().any(|control| {
+        self.regions.iter().any(|control| {
             let control_min = control.top_left();
             let control_max = control_min + control.size();
             candidate_max.x > control_min.x
@@ -585,72 +596,64 @@ impl NeighbouringControlBounds {
                 && candidate_min.y < control_max.y
         })
     }
+}
 
-    /// The target and every neighbouring control whose vertical span meets it.
-    /// This captures a jack's value control without coupling the placement
-    /// widget to the application's row types.
-    fn target_row_bounds(&self, target: PanelScreenBounds) -> TargetRowBounds {
-        let target_min = target.top_left();
-        let target_max = target_min + target.size();
-        let (row_min, row_max) = self
-            .0
-            .iter()
-            .filter(|control| {
-                let control_min = control.top_left().y;
-                let control_max = control_min + control.size().y;
-                control_max > target_min.y && control_min < target_max.y
+impl TargetRowBounds {
+    /// Include only regions that overlap the target's vertical span.
+    fn enclosing(
+        target: PanelScreenBounds,
+        regions: impl IntoIterator<Item = PanelScreenBounds>,
+    ) -> Self {
+        let min = target.top_left();
+        let max = min + target.size();
+        regions
+            .into_iter()
+            .filter(|region| {
+                let top = region.top_left().y;
+                top < max.y && top + region.size().y > min.y
             })
-            .fold((target_min, target_max), |(minimum, maximum), control| {
-                (
-                    minimum.min(control.top_left()),
-                    maximum.max(control.top_left() + control.size()),
-                )
-            });
-        TargetRowBounds {
-            min: row_min,
-            max: row_max,
-        }
+            .fold(Self { min, max }, |row, region| Self {
+                min: row.min.min(region.top_left()),
+                max: row.max.max(region.top_left() + region.size()),
+            })
     }
 
     /// The normal-axis move that flips `candidate` wholly past the target row.
-    fn target_row_clearance_shift(
-        &self,
+    fn clearance_shift(
+        self,
         side: TooltipSide,
         candidate_top_left: Vec2,
         candidate_size: Vec2,
-        target: PanelScreenBounds,
     ) -> Vec2 {
-        let row = self.target_row_bounds(target);
         let candidate_min = candidate_top_left;
         let candidate_max = candidate_min + candidate_size;
         match side {
             TooltipSide::Above => Vec2::new(
                 0.0,
-                (row.min.y - CARD_HELP_CLEARANCE_PIXELS - candidate_max.y).min(0.0),
+                (self.min.y - CARD_HELP_CLEARANCE_PIXELS - candidate_max.y).min(0.0),
             ),
             TooltipSide::Below => Vec2::new(
                 0.0,
-                (row.max.y + CARD_HELP_CLEARANCE_PIXELS - candidate_min.y).max(0.0),
+                (self.max.y + CARD_HELP_CLEARANCE_PIXELS - candidate_min.y).max(0.0),
             ),
             TooltipSide::Right => Vec2::new(
-                (row.max.x + CARD_HELP_CLEARANCE_PIXELS - candidate_min.x).max(0.0),
+                (self.max.x + CARD_HELP_CLEARANCE_PIXELS - candidate_min.x).max(0.0),
                 0.0,
             ),
             TooltipSide::Left => Vec2::new(
-                (row.min.x - CARD_HELP_CLEARANCE_PIXELS - candidate_max.x).min(0.0),
+                (self.min.x - CARD_HELP_CLEARANCE_PIXELS - candidate_max.x).min(0.0),
                 0.0,
             ),
         }
     }
 
     /// Whether `candidate` leaves the target's complete control row clear.
-    fn clears_target_row(&self, candidate: PanelScreenBounds, target: PanelScreenBounds) -> bool {
-        let row = self.target_row_bounds(target);
+    fn clears(self, candidate: PanelScreenBounds) -> bool {
         let candidate_min = candidate.top_left();
         let candidate_max = candidate_min + candidate.size();
-        let far_edge = row.min - Vec2::splat(CARD_HELP_CLEARANCE_PIXELS)
+        let far_edge = self.min - Vec2::splat(CARD_HELP_CLEARANCE_PIXELS)
             + Vec2::splat(viewport::TOOLTIP_PROJECTION_ROUNDING_PIXELS);
-        let near_edge = row.max + Vec2::splat(CARD_HELP_CLEARANCE_PIXELS)
+        let near_edge = self.max + Vec2::splat(CARD_HELP_CLEARANCE_PIXELS)
             - Vec2::splat(viewport::TOOLTIP_PROJECTION_ROUNDING_PIXELS);
         candidate_max.x <= far_edge.x
             || candidate_min.x >= near_edge.x
@@ -876,7 +879,7 @@ fn resolve_world_tooltip_geometry<'a>(
     );
     let Some(target) = world_target::world_tooltip_target(
         materialized,
-        world_help_gaps(tooltip, font_unit, materialized.layout_unit),
+        world_help_gaps(tooltip, font_unit, materialized.layout_unit, panel_global),
         WORLD_TOOLTIP_FRONT_CLEARANCE_METERS,
         &camera_view,
         panels,
@@ -937,16 +940,24 @@ fn resolve_world_tooltip_geometry<'a>(
     })
 }
 
-fn world_help_gaps(tooltip: &Tooltip, font_unit: Unit, layout_unit: Unit) -> WorldTooltipHelpGaps {
+/// The gaps follow the length of the help's up axis to keep one drawn cap of clearance.
+fn world_help_gaps(
+    tooltip: &Tooltip,
+    font_unit: Unit,
+    layout_unit: Unit,
+    panel_global: &GlobalTransform,
+) -> WorldTooltipHelpGaps {
+    let tooltip_world_scale = panel_global.affine().transform_vector3(Vec3::Y).length();
+    let cap_gap = WORLD_TOOLTIP_HELP_CAP_GAP_LABEL_RATIO * tooltip_world_scale;
     WorldTooltipHelpGaps {
         card_meters:     tooltip
             .drawn_label_size
             .to_meters(layout_unit.meters_per_unit())
-            * WORLD_TOOLTIP_HELP_CAP_GAP_LABEL_RATIO,
+            * cap_gap,
         geometry_meters: tooltip
             .drawn_label_size
             .to_meters(font_unit.meters_per_unit())
-            * WORLD_TOOLTIP_HELP_CAP_GAP_LABEL_RATIO,
+            * cap_gap,
     }
 }
 
@@ -1295,11 +1306,18 @@ fn world_side_room_reflow(
     let camera = geometry.camera_view();
     let (authored, authored_layout, preferred, passes) =
         world_placement_context(materialized, target);
+    // Size and position rounding can each move an edge by half a physical pixel.
+    let pixel = geometry
+        .camera
+        .logical_viewport_size()
+        .zip(geometry.camera.physical_viewport_size())
+        .map_or(0.0, |(logical, physical)| logical.x / physical.x.to_f32());
     let mut width = 0.0_f32;
+    let mut resized_panel = None;
     for &pass in passes {
         for (side, slide) in slides_for_placement_pass(preferred, target, camera.viewport, pass) {
             let (source_anchor, target_anchor, layout_offset) =
-                world_candidate_layout(authored_layout, authored, preferred, side);
+                world_candidate_layout(authored_layout, authored, preferred, side, target, &camera);
             let attachment = panel_attachment(source_anchor, target_anchor, layout_offset);
             let Some(natural) =
                 projected_world_tooltip_footprint(panel, panel_global, target, attachment, &camera)
@@ -1315,10 +1333,17 @@ fn world_side_room_reflow(
                 pass,
                 side,
             };
-            // Reflow from the same spots the placement tries, slides beside
-            // neighbouring controls included. The snap leaves each spot where
-            // it is: a tooltip too wide for the viewport would otherwise slide
-            // over its target, and the room beside the target would go unmeasured.
+            let room = |footprint| {
+                world_candidate_body_width(
+                    materialized.target,
+                    footprint,
+                    side,
+                    pass,
+                    geometry,
+                    screen_panels,
+                    primary_window,
+                )
+            };
             for shift in world_candidate_shifts(
                 target,
                 pass,
@@ -1328,36 +1353,31 @@ fn world_side_room_reflow(
                 camera.viewport,
                 &geometry.neighbouring_controls,
             ) {
-                let WorldHelpProjection::Placed { footprint, .. } = project_world_help_for_shift(
-                    candidate,
-                    shift,
-                    panel,
-                    panel_global,
-                    target,
-                    &camera,
-                    &geometry.neighbouring_controls,
-                    ViewportContainment::Free,
-                ) else {
+                let Some(footprint) =
+                    project_world_reflow_spot(candidate, shift, panel, panel_global, geometry)
+                else {
                     continue;
                 };
-                if !tooltip_clears_source(footprint.painted, target.bounds) {
+                let available = room(footprint) - pixel;
+                let desired = panel.width() * available / footprint.body.size().x;
+                if !desired.is_finite()
+                    || desired <= width
+                    || (!previously_applied && desired >= panel.width() - 0.01)
+                {
                     continue;
                 }
-                let available = world_candidate_body_width(
-                    materialized.target,
-                    footprint,
-                    side,
-                    pass,
+                let resized = resized_panel.get_or_insert_with(|| panel.clone());
+                resized.set_width(desired);
+                if reflow_width_fits_y(
+                    candidate,
+                    slide,
+                    available,
+                    resized,
+                    panel_global,
                     geometry,
-                    screen_panels,
-                    primary_window,
-                );
-                let desired = panel.width() * available / footprint.body.size().x;
-                if desired.is_finite()
-                    && desired > 0.0
-                    && (previously_applied || desired < panel.width() - 0.01)
-                {
-                    width = width.max(desired);
+                    room,
+                ) {
+                    width = desired;
                 }
             }
         }
@@ -1374,6 +1394,108 @@ fn world_side_room_reflow(
     } else {
         TooltipPlacementDecision::Unavailable
     }
+}
+
+fn reflow_width_fits_y(
+    candidate: WorldTooltipCandidate,
+    slide: TooltipSlide,
+    available: f32,
+    resized: &DiegeticPanel,
+    panel_global: &GlobalTransform,
+    geometry: &WorldTooltipGeometrySnapshot<'_>,
+    room: impl Fn(TooltipProjectedFootprint) -> f32,
+) -> bool {
+    let target = &geometry.target;
+    let camera = geometry.camera_view();
+    let attachment = panel_attachment(
+        candidate.source_anchor,
+        candidate.target_anchor,
+        candidate.layout_offset,
+    );
+    let Some(natural) =
+        projected_world_tooltip_footprint(resized, panel_global, target, attachment, &camera)
+    else {
+        return false;
+    };
+    let candidate = WorldTooltipCandidate {
+        natural,
+        ..candidate
+    };
+    // Placement uses the resized footprint to generate its shifts.
+    world_candidate_shifts(
+        target,
+        candidate.pass,
+        candidate.side,
+        slide,
+        natural,
+        camera.viewport,
+        &geometry.neighbouring_controls,
+    )
+    .into_iter()
+    .any(|shift| {
+        project_world_reflow_spot(candidate, shift, resized, panel_global, geometry).is_some_and(
+            |footprint| {
+                reflow_paint_fits_viewport_y(footprint.painted, candidate.pass, geometry)
+                    && room(footprint) + viewport::TOOLTIP_PROJECTION_ROUNDING_PIXELS >= available
+            },
+        )
+    })
+}
+
+fn project_world_reflow_spot(
+    candidate: WorldTooltipCandidate,
+    shift: Vec2,
+    panel: &DiegeticPanel,
+    panel_global: &GlobalTransform,
+    geometry: &WorldTooltipGeometrySnapshot<'_>,
+) -> Option<TooltipProjectedFootprint> {
+    let target = &geometry.target;
+    let shift =
+        world_help_clearance_shift(&candidate, shift, target, &geometry.neighbouring_controls);
+    let paint = candidate.natural.painted;
+    let painted_min = paint.top_left() + shift;
+    if !adjacent_card_gap_fits(
+        &target.placement_area,
+        target.bounds,
+        Rect::from_corners(painted_min, painted_min + paint.size()),
+    ) {
+        return None;
+    }
+    // Keep the placement clamp in Y. Keep X free to measure width.
+    let WorldHelpProjection::Placed { footprint, .. } = project_world_help_for_shift(
+        candidate,
+        shift,
+        panel,
+        panel_global,
+        target,
+        &geometry.camera_view(),
+        ViewportContainment::ContainY,
+    ) else {
+        return None;
+    };
+    (adjacent_card_gap_fits(
+        &target.placement_area,
+        target.bounds,
+        screen_rect(footprint.painted),
+    ) && tooltip_clears_source(footprint.painted, target.bounds))
+    .then_some(footprint)
+}
+
+fn reflow_paint_fits_viewport_y(
+    painted: PanelScreenBounds,
+    pass: CardPlacementPass,
+    geometry: &WorldTooltipGeometrySnapshot<'_>,
+) -> bool {
+    let viewport = world_candidate_viewport(
+        geometry.viewport,
+        pass.world_occlusion(&geometry.target.placement_area, painted),
+    );
+    viewport::span_fits_window(
+        painted.top_left().y,
+        painted.size().y,
+        viewport.min.y,
+        viewport.max.y,
+    )
 }
 
 /// Limit the body using the same shifted, pixel-aligned paint as the final checks.
@@ -1398,9 +1520,14 @@ fn world_candidate_body_width(
     >,
     primary_window: &Query<Entity, With<PrimaryWindow>>,
 ) -> f32 {
-    let boundary = world_candidate_boundary(geometry, pass);
+    let area = &geometry.target.placement_area;
+    let viewport = world_candidate_viewport(
+        geometry.viewport,
+        pass.world_occlusion(area, footprint.painted),
+    );
     let painted_min = footprint.painted.top_left();
     let painted_max = painted_min + footprint.painted.size();
+    let boundary = world_candidate_boundary(area, pass, viewport);
     let center = footprint.body.point(Anchor::Center).x;
     let right_start = if side.is_vertical() {
         center
@@ -1413,11 +1540,8 @@ fn world_candidate_body_width(
         painted_max.x
     };
     let mut rooms = [boundary.max.x - right_start, left_end - boundary.min.x];
-    if !inside_card_overlay(&geometry.target.placement_area, pass) {
-        for control in geometry
-            .neighbouring_controls
-            .protected_regions(pass, geometry.target.bounds)
-        {
+    if !inside_card_overlay(area, pass) {
+        for control in geometry.neighbouring_controls.protected_regions(pass) {
             let control_min = control.min;
             let control_max = control.max;
             if control_min.y < painted_max.y && control_max.y > painted_min.y {
@@ -1450,33 +1574,21 @@ fn world_candidate_body_width(
     let body_max = body_min + footprint.body.size().x;
     let shadow_left = body_min - painted_min.x;
     let shadow_right = painted_max.x - body_max;
-    let width = match side {
+    match side {
         TooltipSide::Right => rooms[0] - shadow_left - shadow_right,
         TooltipSide::Left => rooms[1] - shadow_left - shadow_right,
         TooltipSide::Above | TooltipSide::Below => {
             2.0 * (rooms[0] - shadow_right).min(rooms[1] - shadow_left)
         },
-    };
-    // Body-size rounding and position rounding can each move an edge by half a physical pixel.
-    let pixel = geometry
-        .camera
-        .logical_viewport_size()
-        .zip(geometry.camera.physical_viewport_size())
-        .map_or(0.0, |(logical, physical)| logical.x / physical.x.to_f32());
-    width - pixel
+    }
 }
 
 fn world_candidate_boundary(
-    geometry: &WorldTooltipGeometrySnapshot<'_>,
+    area: &WorldTooltipPlacementArea,
     pass: CardPlacementPass,
+    viewport: Rect,
 ) -> Rect {
-    let margin = if pass.overlays_card() {
-        0.0
-    } else {
-        crate::widgets::constants::TOOLTIP_VIEWPORT_MARGIN
-    };
-    let viewport = geometry.viewport.inflate(-margin);
-    if let WorldTooltipPlacementArea::Card { bounds, .. } = &geometry.target.placement_area
+    if let WorldTooltipPlacementArea::Card { bounds, .. } = area
         && matches!(
             pass,
             CardPlacementPass::Authored
@@ -1492,6 +1604,13 @@ fn world_candidate_boundary(
         })
     } else {
         viewport
+    }
+}
+
+fn world_candidate_viewport(viewport: Rect, occlusion: WorldTooltipOcclusion) -> Rect {
+    match occlusion {
+        WorldTooltipOcclusion::CardOverlay => viewport,
+        WorldTooltipOcclusion::SceneBound => viewport::inset_for_margin(viewport),
     }
 }
 
@@ -1526,7 +1645,7 @@ fn projected_world_tooltip_placement(
         let mut spots = Vec::new();
         for (side, slide) in slides_for_placement_pass(preferred, target, camera.viewport, pass) {
             let (source_anchor, target_anchor, layout_offset) =
-                world_candidate_layout(authored_layout, authored, preferred, side);
+                world_candidate_layout(authored_layout, authored, preferred, side, target, camera);
             let attachment = panel_attachment(source_anchor, target_anchor, layout_offset);
             let Some(natural) =
                 projected_world_tooltip_footprint(panel, panel_global, target, attachment, camera)
@@ -1562,13 +1681,13 @@ fn projected_world_tooltip_placement(
                     camera,
                     neighbouring_controls,
                 ) {
-                    spots.push(spot);
+                    spots.push((spot, candidate, shift));
                 }
             }
         }
         // Spots clear of the border first, then fewest covered regions; the
         // stable sort keeps side and shift order on ties.
-        spots.sort_by(|left, right| {
+        spots.sort_by(|(left, ..), (right, ..)| {
             (left.crosses_border, left.covered)
                 .cmp(&(right.crosses_border, right.covered))
                 .then_with(|| {
@@ -1583,8 +1702,8 @@ fn projected_world_tooltip_placement(
                     }
                 })
         });
-        if let Some(spot) = spots.into_iter().find(|spot| {
-            world_tooltip_candidate_is_visible(
+        let overflow = |spot: &HelpSpot| {
+            world_tooltip_candidate_overflow(
                 panel,
                 panel_global,
                 target,
@@ -1598,7 +1717,16 @@ fn projected_world_tooltip_placement(
                 primary_window,
                 scene_occlusion,
             )
-        }) {
+        };
+        if let Some(spot) = first_clear_world_help_spot(
+            spots,
+            panel,
+            panel_global,
+            target,
+            camera,
+            neighbouring_controls,
+            overflow,
+        ) {
             if placement.world_occlusion != spot.occlusion {
                 placement.world_occlusion = spot.occlusion;
             }
@@ -1611,6 +1739,85 @@ fn projected_world_tooltip_placement(
         }
     }
     TooltipPlacementDecision::Unavailable
+}
+
+fn first_clear_world_help_spot(
+    spots: Vec<(HelpSpot, WorldTooltipCandidate, Vec2)>,
+    panel: &DiegeticPanel,
+    panel_global: &GlobalTransform,
+    target: &WorldTooltipTarget,
+    camera: &TooltipCameraView<'_>,
+    neighbouring_controls: &NeighbouringControlBounds,
+    mut overflow: impl FnMut(&HelpSpot) -> WorldSpotOverflow,
+) -> Option<HelpSpot> {
+    let mut covered = Vec::new();
+    for (spot, candidate, shift) in spots {
+        match overflow(&spot) {
+            WorldSpotOverflow::Clear => return Some(spot),
+            WorldSpotOverflow::Covered => covered.push((candidate, shift)),
+            WorldSpotOverflow::Unavailable => {},
+        }
+    }
+    covered.into_iter().find_map(|(candidate, shift)| {
+        uncovered_world_help_spot(
+            candidate,
+            shift,
+            panel,
+            panel_global,
+            target,
+            camera,
+            neighbouring_controls,
+            &mut overflow,
+        )
+    })
+}
+
+fn uncovered_world_help_spot(
+    candidate: WorldTooltipCandidate,
+    shift: Vec2,
+    panel: &DiegeticPanel,
+    panel_global: &GlobalTransform,
+    target: &WorldTooltipTarget,
+    camera: &TooltipCameraView<'_>,
+    neighbouring_controls: &NeighbouringControlBounds,
+    overflow: &mut impl FnMut(&HelpSpot) -> WorldSpotOverflow,
+) -> Option<HelpSpot> {
+    if !matches!(
+        target.placement_area,
+        WorldTooltipPlacementArea::Viewport(_) | WorldTooltipPlacementArea::AdjacentCard(_)
+    ) || matches!(candidate.pass, CardPlacementPass::Authored)
+    {
+        return None;
+    }
+    // Try both ends of the target along this edge. Keep one pixel of body
+    // overlap along the edge and keep the placement gap on the other axis.
+    let axis = usize::from(!candidate.side.is_vertical());
+    let body = candidate.natural.body;
+    let body_start = body.top_left()[axis];
+    let target_start = target.bounds.top_left()[axis];
+    let target_size = target.bounds.size()[axis];
+    let overlap = body.size()[axis].min(target_size).min(1.0);
+    let mut offsets = [
+        target_start + overlap - body_start - body.size()[axis],
+        target_start + target_size - overlap - body_start,
+    ];
+    offsets.sort_by(|a, b| (a - shift[axis]).abs().total_cmp(&(b - shift[axis]).abs()));
+    offsets.into_iter().find_map(|offset| {
+        let mut shifted = shift;
+        shifted[axis] = offset;
+        let WorldSpotEvaluation::Fits(spot) = world_help_spot_for_shift(
+            candidate,
+            shifted,
+            panel,
+            panel_global,
+            target,
+            camera,
+            neighbouring_controls,
+        ) else {
+            return None;
+        };
+        matches!(overflow(&spot), WorldSpotOverflow::Clear).then_some(spot)
+    })
 }
 
 fn world_candidate_shifts(
@@ -1654,15 +1861,14 @@ fn world_help_spot_for_shift(
     camera: &TooltipCameraView<'_>,
     neighbouring_controls: &NeighbouringControlBounds,
 ) -> WorldSpotEvaluation {
-    let cleared_shift =
-        world_help_clearance_shift(&candidate, shift, target, neighbouring_controls);
+    let shift = world_help_clearance_shift(&candidate, shift, target, neighbouring_controls);
     if matches!(
         card_spot_fit(
             &target.placement_area,
             candidate.pass,
             candidate.side,
             candidate.natural,
-            cleared_shift,
+            shift,
             target.bounds,
         ),
         CardSpotFit::Refused
@@ -1676,7 +1882,6 @@ fn world_help_spot_for_shift(
         panel_global,
         target,
         camera,
-        neighbouring_controls,
         ViewportContainment::Contain,
     ) {
         WorldHelpProjection::Unavailable => WorldSpotEvaluation::Refused,
@@ -1701,10 +1906,8 @@ fn project_world_help_for_shift(
     panel_global: &GlobalTransform,
     target: &WorldTooltipTarget,
     camera: &TooltipCameraView<'_>,
-    neighbouring_controls: &NeighbouringControlBounds,
     containment: ViewportContainment,
 ) -> WorldHelpProjection {
-    let shift = world_help_clearance_shift(&candidate, shift, target, neighbouring_controls);
     let WorldTooltipCandidate {
         source_anchor,
         target_anchor,
@@ -1787,11 +1990,10 @@ pub(super) fn tooltip_source_clearance_shift(
     source: PanelScreenBounds,
 ) -> Vec2 {
     // Every source keeps the full shadow plus the same row padding.
-    NeighbouringControlBounds(Vec::new()).target_row_clearance_shift(
+    TargetRowBounds::enclosing(source, []).clearance_shift(
         side,
         painted.top_left() + shift,
         painted.size(),
-        source,
     )
 }
 
@@ -1802,11 +2004,10 @@ fn world_help_clearance_shift(
     neighbours: &NeighbouringControlBounds,
 ) -> Vec2 {
     if candidate.pass.overlays_card() {
-        shift += neighbours.target_row_clearance_shift(
+        shift += neighbours.target_row.clearance_shift(
             candidate.side,
             candidate.natural.painted.top_left() + shift,
             candidate.natural.painted.size(),
-            target.bounds,
         );
     }
     shift += tooltip_source_clearance_shift(
@@ -1835,7 +2036,7 @@ fn checked_world_help_spot(
         return WorldSpotEvaluation::Refused;
     }
     let inside_overlay = inside_card_overlay(&target.placement_area, pass);
-    if !neighbouring_controls.clears_tooltip(inside_overlay, pass, placed.painted, target.bounds) {
+    if !neighbouring_controls.clears_tooltip(inside_overlay, pass, placed.painted) {
         return WorldSpotEvaluation::Refused;
     }
     let CardSpotFit::Covers(covered) = card_spot_fit(
@@ -1863,11 +2064,7 @@ fn checked_world_help_spot(
                 displacement.y.abs()
             }
         },
-        occlusion: if inside_overlay {
-            WorldTooltipOcclusion::CardOverlay
-        } else {
-            pass.world_occlusion()
-        },
+        occlusion: pass.world_occlusion(&target.placement_area, placed.painted),
     })
 }
 
@@ -1890,8 +2087,8 @@ const fn inside_card_overlay(area: &WorldTooltipPlacementArea, pass: CardPlaceme
 enum ViewportContainment {
     /// The snap keeps the painted footprint inside the viewport.
     Contain,
-    /// The snap only rounds, so the spot stays beside its target.
-    Free,
+    /// The snap can clamp Y as placement does. X only rounds, so reflow can measure width.
+    ContainY,
 }
 
 /// Pixel alignment that preserves the source clearance already solved.
@@ -1919,6 +2116,7 @@ impl TooltipPixelAlignment {
         footprint: TooltipProjectedFootprint,
         viewport: Rect,
         scale: Vec2,
+        containment: ViewportContainment,
     ) -> Vec2 {
         let mut aligned = self.aligned(point);
         let margin = Vec2::splat(TOOLTIP_VIEWPORT_MARGIN);
@@ -1926,7 +2124,11 @@ impl TooltipPixelAlignment {
         let painted = footprint.painted;
         let minimum = (viewport.min + margin + body - painted.top_left()) * scale;
         let maximum = (viewport.max - margin + body - painted.top_left() - painted.size()) * scale;
-        for axis in 0..2 {
+        let axes = match containment {
+            ViewportContainment::Contain => 0..2,
+            ViewportContainment::ContainY => 1..2,
+        };
+        for axis in axes {
             // The normal coordinate holds the exact shadow-plus-padding gap.
             if matches!(
                 self,
@@ -2001,12 +2203,13 @@ fn view_aligned_body_pixel_shift(
         return Vec2::ZERO;
     }
     let point = body.top_left() * physical_per_logical;
-    let aligned = match containment {
-        ViewportContainment::Contain => {
-            alignment.within_viewport(point, footprint, camera.viewport, physical_per_logical)
-        },
-        ViewportContainment::Free => alignment.aligned(point),
-    };
+    let aligned = alignment.within_viewport(
+        point,
+        footprint,
+        camera.viewport,
+        physical_per_logical,
+        containment,
+    );
     aligned / physical_per_logical - body.top_left()
 }
 
@@ -2060,9 +2263,11 @@ const fn card_placement_passes(area: &WorldTooltipPlacementArea) -> &'static [Ca
     match area {
         // Marked elements must apply their containment slide before accepting a spot.
         WorldTooltipPlacementArea::Viewport(_) => &[CardPlacementPass::Inside],
-        WorldTooltipPlacementArea::AdjacentCard(_) => {
-            &[CardPlacementPass::Authored, CardPlacementPass::Inside]
-        },
+        WorldTooltipPlacementArea::AdjacentCard(_) => &[
+            CardPlacementPass::Authored,
+            CardPlacementPass::Inside,
+            CardPlacementPass::OverlayShiftedIntoWindow,
+        ],
         WorldTooltipPlacementArea::Card {
             placement: CardTooltipPlacement::InsideOnly,
             ..
@@ -2081,7 +2286,13 @@ const fn card_placement_passes(area: &WorldTooltipPlacementArea) -> &'static [Ca
     }
 }
 
-fn world_tooltip_candidate_is_visible(
+enum WorldSpotOverflow {
+    Clear,
+    Unavailable,
+    Covered,
+}
+
+fn world_tooltip_candidate_overflow(
     panel: &DiegeticPanel,
     panel_global: &GlobalTransform,
     target: &WorldTooltipTarget,
@@ -2106,13 +2317,13 @@ fn world_tooltip_candidate_is_visible(
     >,
     primary_window: &Query<Entity, With<PrimaryWindow>>,
     scene_occlusion: &mut SceneOcclusion<'_, '_, '_>,
-) -> bool {
-    let fits_viewport = if occlusion == WorldTooltipOcclusion::CardOverlay {
-        viewport::bounds_fit_window(painted.top_left(), painted.size(), camera.viewport)
-    } else {
-        viewport::bounds_fit_viewport(painted.top_left(), painted.size(), camera.viewport)
-    };
-    let clears_floating = !camera.window.is_some_and(|window| {
+) -> WorldSpotOverflow {
+    let fits_viewport = viewport::bounds_fit_window(
+        painted.top_left(),
+        painted.size(),
+        world_candidate_viewport(camera.viewport, occlusion),
+    );
+    let covered_by_floating = camera.window.is_some_and(|window| {
         boundary::floating_panel_overlaps(
             window,
             tooltip_target,
@@ -2124,16 +2335,23 @@ fn world_tooltip_candidate_is_visible(
             primary_window,
         )
     });
-    let clears_scene = occlusion == WorldTooltipOcclusion::CardOverlay
-        || !tooltip_quad_occluded(
+    if !fits_viewport || covered_by_floating {
+        return WorldSpotOverflow::Unavailable;
+    }
+    if occlusion != WorldTooltipOcclusion::CardOverlay
+        && tooltip_quad_occluded(
             panel,
             panel_global,
             target,
             attachment,
             camera,
             scene_occlusion,
-        );
-    fits_viewport && clears_floating && clears_scene
+        )
+    {
+        WorldSpotOverflow::Covered
+    } else {
+        WorldSpotOverflow::Clear
+    }
 }
 
 /// Where card help may go, tried in order until one spot shows.
@@ -2162,11 +2380,21 @@ enum CardPlacementPass {
 impl CardPlacementPass {
     const fn overlays_card(self) -> bool { matches!(self, Self::OverlayShiftedIntoWindow) }
 
-    const fn world_occlusion(self) -> WorldTooltipOcclusion {
-        if self.overlays_card() {
-            WorldTooltipOcclusion::CardOverlay
-        } else {
-            WorldTooltipOcclusion::SceneBound
+    fn world_occlusion(
+        self,
+        area: &WorldTooltipPlacementArea,
+        painted: PanelScreenBounds,
+    ) -> WorldTooltipOcclusion {
+        match area {
+            WorldTooltipPlacementArea::Card { bounds, .. }
+                if (self.overlays_card() || inside_card_overlay(area, self))
+                    && !screen_rect(painted)
+                        .intersect(screen_rect(*bounds))
+                        .is_empty() =>
+            {
+                WorldTooltipOcclusion::CardOverlay
+            },
+            _ => WorldTooltipOcclusion::SceneBound,
         }
     }
 }
@@ -2406,7 +2634,8 @@ fn inside_card_shifts(
             axis(region.top_left() + region.size()) - painted_start + CARD_HELP_CLEARANCE_PIXELS,
         ]);
     }
-    sort_dedup_shifts(&mut offsets);
+    offsets.sort_by(f32::total_cmp);
+    offsets.dedup_by(|left, right| (*left - *right).abs() < 0.01);
     let mut shifts: Vec<_> = offsets
         .into_iter()
         .map(|offset| {
@@ -2417,7 +2646,7 @@ fn inside_card_shifts(
             }
         })
         .collect();
-    shifts.sort_by(|left, right| left.length_squared().total_cmp(&right.length_squared()));
+    shifts.sort_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
     shifts
 }
 
@@ -2477,11 +2706,6 @@ fn along_edge_inside_window(
             axis(viewport.min),
             axis(viewport.max),
         )
-}
-
-fn sort_dedup_shifts(shifts: &mut Vec<f32>) {
-    shifts.sort_by(f32::total_cmp);
-    shifts.dedup_by(|left, right| (*left - *right).abs() < 0.01);
 }
 
 /// Inside help sits on its jack's row or column, beyond the jack on `side`.
@@ -2575,6 +2799,12 @@ fn card_spot_fit(
     shift: Vec2,
     target: PanelScreenBounds,
 ) -> CardSpotFit {
+    let painted_min = footprint.painted.top_left() + shift;
+    let painted_size = footprint.painted.size();
+    let painted_max = painted_min + painted_size;
+    if !adjacent_card_gap_fits(area, target, Rect::from_corners(painted_min, painted_max)) {
+        return CardSpotFit::Refused;
+    }
     let WorldTooltipPlacementArea::Card {
         bounds,
         occupied,
@@ -2584,9 +2814,6 @@ fn card_spot_fit(
     else {
         return CardSpotFit::Covers(0);
     };
-    let painted_min = footprint.painted.top_left() + shift;
-    let painted_size = footprint.painted.size();
-    let painted_max = painted_min + painted_size;
     if let TargetControlRow::CompleteRow(row) = target_row {
         let clearance = Vec2::splat(CARD_HELP_CLEARANCE_PIXELS);
         let row_min = row.top_left() - clearance;
@@ -2650,26 +2877,75 @@ fn card_spot_fit(
     }
 }
 
+fn adjacent_card_gap_fits(
+    area: &WorldTooltipPlacementArea,
+    target: PanelScreenBounds,
+    painted: Rect,
+) -> bool {
+    if !matches!(area, WorldTooltipPlacementArea::AdjacentCard(_)) {
+        return true;
+    }
+    let target = screen_rect(target);
+    let gap = (painted.min - target.max)
+        .max(target.min - painted.max)
+        .max(Vec2::ZERO);
+    gap.length_squared() <= ADJACENT_CARD_HELP_MAX_GAP * ADJACENT_CARD_HELP_MAX_GAP
+}
+
 fn world_candidate_layout(
     authored_layout: Vec3,
     authored: PanelAttachment,
     preferred: TooltipSide,
     side: TooltipSide,
+    target: &WorldTooltipTarget,
+    camera: &TooltipCameraView<'_>,
 ) -> (Anchor, Anchor, Vec3) {
-    if side == preferred {
-        return (
+    let (source_anchor, target_anchor, layout_offset) = if side == preferred {
+        (
             authored.source_anchor(),
             authored.target_anchor(),
             authored_layout,
-        );
-    }
-    let (source_anchor, target_anchor) = side.anchors();
-    let gap = preferred.gap_kept_by(authored_layout.truncate());
-    (
-        source_anchor,
-        target_anchor,
-        side.gap_offset(gap).extend(authored_layout.z),
-    )
+        )
+    } else {
+        let (source_anchor, target_anchor) = side.anchors();
+        let gap = preferred.gap_kept_by(authored_layout.truncate());
+        (
+            source_anchor,
+            target_anchor,
+            side.gap_offset(gap).extend(authored_layout.z),
+        )
+    };
+    let layout_offset = match target.gap {
+        WorldTooltipGap::Authored => layout_offset,
+        WorldTooltipGap::DrawnLabel(_) => preserve_projected_label_gap(
+            layout_offset,
+            side,
+            target.anchor(target_anchor),
+            target,
+            camera,
+        )
+        .unwrap_or(layout_offset),
+    };
+    (source_anchor, target_anchor, layout_offset)
+}
+
+fn preserve_projected_label_gap(
+    layout_offset: Vec3,
+    side: TooltipSide,
+    anchor: WorldAnchorFrame,
+    target: &WorldTooltipTarget,
+    camera: &TooltipCameraView<'_>,
+) -> Option<Vec3> {
+    // The front offset changes the projected gap under perspective.
+    let point = anchor.position + anchor.right * (layout_offset.x * target.world_per_layout_unit.x)
+        - anchor.up * (layout_offset.y * target.world_per_layout_unit.y);
+    let front = point + anchor.normal * (layout_offset.z * target.world_per_layout_unit_z);
+    let projected = world_target::project_world_point(point, camera)?;
+    let projected_front = world_target::project_world_point(front, camera)?;
+    let normal_axis = usize::from(side.is_vertical());
+    let mut correction = Vec2::ZERO;
+    correction[normal_axis] = projected[normal_axis] - projected_front[normal_axis];
+    shifted_world_layout_offset(layout_offset, correction, anchor, target, camera)
 }
 
 fn panel_attachment(
@@ -2853,12 +3129,11 @@ fn tooltip_quad_occluded(
     let Some(corners) = world_tooltip_corners(panel, panel_global, target, attachment) else {
         return true;
     };
-    let centre = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
-    let origin = camera.global_transform.translation();
-    corners
-        .into_iter()
-        .chain([centre])
-        .any(|point| scene_occlusion.blocks(origin, point))
+    reveal_occlusion::tooltip_body_covered(
+        camera.global_transform.translation(),
+        corners,
+        scene_occlusion,
+    )
 }
 
 fn projected_world_tooltip_footprint(
@@ -2921,10 +3196,14 @@ fn shifted_world_layout_offset(
     reason = "inline placement scenarios retain their full setup and assertions"
 )]
 mod tests {
+    use bevy::asset::Assets;
     use bevy::camera::PerspectiveProjection;
     use bevy::camera::Projection;
     use bevy::camera::RenderTargetInfo;
     use bevy::camera::Viewport;
+    use bevy::camera::visibility::ViewVisibility;
+    use bevy::prelude::Cuboid;
+    use bevy::prelude::Mesh;
     use bevy::prelude::MinimalPlugins;
     use bevy::prelude::TimerMode;
     use bevy::prelude::Vec3A;
@@ -2954,6 +3233,28 @@ mod tests {
     const GEOMETRY_EPSILON: f32 = 1e-4;
 
     #[test]
+    fn world_help_gaps_follow_the_drawn_cap_height() {
+        let tooltip = Tooltip::new(El::new()).with_label_size(Px(12.0));
+        let gaps = |scale| {
+            let transform = GlobalTransform::from(Transform::from_scale(scale));
+            world_help_gaps(&tooltip, Unit::Points, Unit::Pixels, &transform)
+        };
+        let unscaled = gaps(Vec3::ONE);
+        for (scale, factor) in [(Vec3::new(2.0, 1.0, 1.0), 1.0), (Vec3::splat(1.9), 1.9)] {
+            let scaled = gaps(scale);
+            assert!(
+                (scaled.card_meters / unscaled.card_meters - factor).abs() < GEOMETRY_EPSILON,
+                "card gap must scale by {factor} for {scale:?}",
+            );
+            assert!(
+                (scaled.geometry_meters / unscaled.geometry_meters - factor).abs()
+                    < GEOMETRY_EPSILON,
+                "geometry gap must scale by {factor} for {scale:?}",
+            );
+        }
+    }
+
+    #[test]
     fn pixel_alignment_preserves_the_solved_source_gap_on_every_side() {
         let point = Vec2::new(12.2, 20.7);
         for side in [TooltipSide::Above, TooltipSide::Below] {
@@ -2981,11 +3282,23 @@ mod tests {
         .expect("painted bounds");
         let footprint = TooltipProjectedFootprint { body, painted };
         let viewport = Rect::from_corners(Vec2::ZERO, Vec2::new(1440.0, 900.0));
-        let aligned = TooltipPixelAlignment::PreserveSourceGap(TooltipSide::Below).within_viewport(
+        let alignment = TooltipPixelAlignment::PreserveSourceGap(TooltipSide::Below);
+        assert_eq!(
+            alignment.within_viewport(
+                body.top_left(),
+                footprint,
+                viewport,
+                Vec2::ONE,
+                ViewportContainment::ContainY,
+            ),
+            alignment.aligned(body.top_left()),
+        );
+        let aligned = alignment.within_viewport(
             body.top_left(),
             footprint,
             viewport,
             Vec2::ONE,
+            ViewportContainment::Contain,
         );
         let shift = aligned - body.top_left();
         assert_eq!(aligned, Vec2::new(21.0, 380.0));
@@ -3115,28 +3428,88 @@ mod tests {
             Vec2::new(20.0, 12.0),
             jack,
         ));
-        assert!(matches!(
-            card_spot_fit(
+        let viewport = Rect::new(0.0, 0.0, 500.0, 60.0);
+        let edge_jack =
+            PanelScreenBounds::new(Vec2::new(22.0, 24.0), Vec2::splat(12.0)).expect("edge jack");
+        let row = PanelScreenBounds::new(Vec2::new(22.0, 24.0), Vec2::new(212.0, 12.0))
+            .expect("long control row");
+        let help = TooltipProjectedFootprint {
+            body:    PanelScreenBounds::new(Vec2::new(40.0, 16.0), Vec2::new(112.0, 28.0))
+                .expect("help body"),
+            painted: PanelScreenBounds::new(Vec2::new(36.0, 12.0), Vec2::new(120.0, 36.0))
+                .expect("help with shadow"),
+        };
+        let shift = TargetRowBounds::enclosing(edge_jack, [row]).clearance_shift(
+            TooltipSide::Right,
+            help.painted.top_left(),
+            help.painted.size(),
+        );
+        assert_eq!(help.painted.top_left().x + shift.x, 236.0);
+        assert!(viewport::bounds_fit_viewport(
+            help.painted.top_left() + shift,
+            help.painted.size(),
+            viewport
+        ));
+        let viewport_area =
+            WorldTooltipPlacementArea::Viewport(TooltipSlideBounds::PlacementAreaOnly);
+        let adjacent =
+            WorldTooltipPlacementArea::AdjacentCard(TooltipSlideBounds::PlacementAreaOnly);
+        for (name, area, pass, footprint, shift, target, fits) in [
+            (
+                "inside the card",
                 &area,
                 CardPlacementPass::Inside,
-                TooltipSide::Right,
                 unshadowed(Vec2::new(140.0, 118.0), Vec2::new(20.0, 12.0)),
                 Vec2::ZERO,
                 jack,
+                true,
             ),
-            CardSpotFit::Covers(0)
-        ));
-        assert!(matches!(
-            card_spot_fit(
-                &WorldTooltipPlacementArea::Viewport(TooltipSlideBounds::PlacementAreaOnly),
+            (
+                "viewport-only",
+                &viewport_area,
                 CardPlacementPass::Inside,
-                TooltipSide::Right,
                 unshadowed(Vec2::new(110.0, 118.0), Vec2::new(20.0, 12.0)),
                 Vec2::ZERO,
                 jack,
+                true,
             ),
-            CardSpotFit::Covers(0)
-        ));
+            (
+                "adjacent to the edge jack",
+                &adjacent,
+                CardPlacementPass::Inside,
+                help,
+                Vec2::ZERO,
+                edge_jack,
+                true,
+            ),
+            (
+                "far edge of the long control row",
+                &adjacent,
+                CardPlacementPass::OverlayShiftedIntoWindow,
+                help,
+                shift,
+                edge_jack,
+                false,
+            ),
+            (
+                "corner gap before tangent rounding",
+                &adjacent,
+                CardPlacementPass::Authored,
+                unshadowed(Vec2::new(37.99, 36.4), Vec2::new(20.0, 12.0)),
+                Vec2::ZERO,
+                edge_jack,
+                false,
+            ),
+        ] {
+            let fit = card_spot_fit(area, pass, TooltipSide::Right, footprint, shift, target);
+            assert!(
+                matches!(
+                    (fits, fit),
+                    (true, CardSpotFit::Covers(0)) | (false, CardSpotFit::Refused)
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -3582,7 +3955,7 @@ mod tests {
             .expect("target bounds");
         let row = PanelScreenBounds::new(Vec2::new(130.0, 190.0), Vec2::new(240.0, 40.0))
             .expect("row bounds");
-        let neighbours = NeighbouringControlBounds(vec![row]);
+        let row = TargetRowBounds::enclosing(target, [row]);
         let candidate = PanelScreenBounds::new(Vec2::new(150.0, 190.0), Vec2::new(80.0, 40.0))
             .expect("help bounds");
         for side in [
@@ -3591,15 +3964,10 @@ mod tests {
             TooltipSide::Below,
             TooltipSide::Left,
         ] {
-            let shift = neighbours.target_row_clearance_shift(
-                side,
-                candidate.top_left(),
-                candidate.size(),
-                target,
-            );
+            let shift = row.clearance_shift(side, candidate.top_left(), candidate.size());
             let moved = PanelScreenBounds::new(candidate.top_left() + shift, candidate.size())
                 .expect("shifted help bounds");
-            assert!(neighbours.clears_target_row(moved, target));
+            assert!(row.clears(moved));
         }
     }
 
@@ -3611,7 +3979,11 @@ mod tests {
             .expect("valid value bounds");
         let other_row = PanelScreenBounds::new(Vec2::new(110.0, 135.0), Vec2::new(40.0, 10.0))
             .expect("valid other-row bounds");
-        let neighbours = NeighbouringControlBounds(vec![value, other_row]);
+        let target_row = TargetRowBounds::enclosing(target, [value, other_row]);
+        let neighbours = NeighbouringControlBounds {
+            regions: vec![value, other_row],
+            target_row,
+        };
         let over_other_row = PanelScreenBounds::new(Vec2::new(90.0, 114.0), Vec2::new(80.0, 50.0))
             .expect("valid overlay bounds");
         let over_target_row = PanelScreenBounds::new(Vec2::new(90.0, 108.0), Vec2::new(80.0, 50.0))
@@ -3620,16 +3992,15 @@ mod tests {
             PanelScreenBounds::new(Vec2::new(40.0, 90.0), Vec2::new(58.0, 50.0))
                 .expect("valid adjacent overlay bounds");
 
-        assert!(neighbours.clears_target_row(over_other_row, target));
-        assert!(neighbours.clears_target_row(beside_target_row, target));
+        assert!(target_row.clears(over_other_row));
+        assert!(target_row.clears(beside_target_row));
         assert!(neighbours.overlaps(over_other_row));
-        assert!(!neighbours.clears_target_row(over_target_row, target));
+        assert!(!target_row.clears(over_target_row));
         assert_eq!(
-            neighbours.target_row_clearance_shift(
+            target_row.clearance_shift(
                 TooltipSide::Below,
                 over_target_row.top_left(),
                 over_target_row.size(),
-                target,
             ),
             Vec2::new(0.0, 6.0),
         );
@@ -3801,6 +4172,76 @@ mod tests {
                 app.world().get::<TooltipReadiness>(controller),
                 Some(&TooltipReadiness::Ready),
                 "tooltip must not cover its target when no side fits",
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_card_help_is_withheld_behind_scene_geometry() {
+        for occluded in [false, true] {
+            let mut app = materialization_app();
+            app.init_resource::<Assets<Mesh>>();
+            let window = app
+                .world_mut()
+                .spawn((Window::default(), PrimaryWindow))
+                .id();
+            let camera = spawn_presentation_camera(&mut app, window, RenderLayers::layer(0));
+            let target = mesh_target(&mut app, Vec3A::new(0.1, 0.1, 0.01));
+            let card = app.world_mut().spawn(Transform::IDENTITY).id();
+            let obstacles = vec![
+                Rect::new(-5.0, -0.1, -0.105, 0.1),
+                Rect::new(0.105, -0.1, 5.0, 0.1),
+                Rect::new(-5.0, 0.105, 5.0, 5.0),
+                Rect::new(-5.0, -5.0, 5.0, -0.105),
+            ];
+            app.world_mut().entity_mut(target).insert(
+                world_target::TooltipCardOccupiedRegions::new(
+                    card,
+                    Rect::new(-5.0, -5.0, 5.0, 5.0),
+                    obstacles,
+                )
+                .beside_target(&[]),
+            );
+            if occluded {
+                // The four meshes leave only the target center visible.
+                for bounds in [
+                    Rect::new(-5.0, -0.05, -0.05, 0.05),
+                    Rect::new(0.05, -0.05, 5.0, 0.05),
+                    Rect::new(-5.0, 0.05, 5.0, 5.0),
+                    Rect::new(-5.0, -5.0, 5.0, -0.05),
+                ] {
+                    let size = bounds.size().extend(0.02);
+                    let mesh = app
+                        .world_mut()
+                        .resource_mut::<Assets<Mesh>>()
+                        .add(Cuboid::from_size(size));
+                    app.world_mut().spawn((
+                        Mesh3d(mesh),
+                        Aabb {
+                            center:       Vec3A::ZERO,
+                            half_extents: (size * 0.5).into(),
+                        },
+                        InheritedVisibility::VISIBLE,
+                        ViewVisibility::VISIBLE,
+                        Transform::from_translation(bounds.center().extend(1.0)),
+                    ));
+                }
+            }
+            let mut tooltip = Tooltip::new(El::new())
+                .with_label_size(crate::Mm(15.0))
+                .font_unit(Unit::Meters);
+            tooltip.with(El::new().size(crate::Mm(420.0), crate::Mm(140.0)), |_| {});
+            let controller = standalone_world_tooltip(&mut app, target, tooltip);
+            app.update();
+            prepare_tooltip(&mut app, controller);
+            app.world_mut()
+                .entity_mut(controller)
+                .insert(TooltipPresentationCamera::new(camera));
+            update_materialization(&mut app);
+            assert_eq!(
+                app.world().get::<TooltipReadiness>(controller) == Some(&TooltipReadiness::Ready),
+                !occluded,
+                "occluded: {occluded}"
             );
         }
     }

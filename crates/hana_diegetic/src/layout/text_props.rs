@@ -97,6 +97,14 @@ pub enum TextAlign {
     Right,
 }
 
+/// The horizontal box a panel glyph run aligns inside its layout bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+enum PanelTextEdges {
+    #[default]
+    Advances,
+    Ink(TextAlign),
+}
+
 /// How the visible glyph renders.
 ///
 /// Controls the text shader's coverage computation. Neither mode sets the alpha
@@ -262,6 +270,7 @@ pub struct TextStyle {
     word_spacing:                 f32,
     color:                        Color,
     align:                        TextAlign,
+    panel_edges:                  PanelTextEdges,
     anchor:                       Anchor,
     render_mode:                  GlyphRenderMode,
     back:                         TextBack,
@@ -313,6 +322,7 @@ impl PartialEq for TextStyle {
             && self.alpha_mode == other.alpha_mode
             && self.hdr_text_coverage_bias == other.hdr_text_coverage_bias
             && self.cap_baseline_pixel_alignment == other.cap_baseline_pixel_alignment
+            && self.panel_edges == other.panel_edges
     }
 }
 
@@ -321,6 +331,31 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// Aligns panel glyph ink, rather than its advances, to the authored text
+    /// bounds. Layout, wrapping and the advance-based render commands retain
+    /// their positions; only the panel glyph placement changes.
+    #[must_use]
+    pub const fn with_panel_ink_alignment(mut self) -> Self {
+        self.panel_edges = PanelTextEdges::Ink(self.align);
+        self
+    }
+
+    pub(crate) const fn aligns_panel_ink(&self) -> bool {
+        matches!(self.panel_edges, PanelTextEdges::Ink(_))
+    }
+
+    /// Horizontal glyph translation in layout units for the measured ink.
+    /// Standalone world text retains its separately authored anchor.
+    #[must_use]
+    pub fn panel_ink_offset(&self, ink: TextInk, advance_width: f32) -> f32 {
+        match self.panel_edges {
+            PanelTextEdges::Advances => 0.0,
+            PanelTextEdges::Ink(TextAlign::Left) => -ink.left,
+            PanelTextEdges::Ink(TextAlign::Center) => (advance_width - ink.left - ink.right) * 0.5,
+            PanelTextEdges::Ink(TextAlign::Right) => advance_width - ink.right,
+        }
+    }
+
     /// Creates a new text style with the given font size.
     ///
     /// Accepts [`Pt`](crate::Pt), [`Mm`](crate::Mm), [`In`](crate::In),
@@ -342,6 +377,7 @@ impl TextStyle {
             word_spacing:                 0.0,
             color:                        Color::WHITE,
             align:                        TextAlign::Left,
+            panel_edges:                  PanelTextEdges::Advances,
             anchor:                       Anchor::Center,
             render_mode:                  GlyphRenderMode::Text,
             back:                         TextBack::Plain,
@@ -578,6 +614,9 @@ impl TextStyle {
     #[must_use]
     pub const fn with_align(mut self, align: TextAlign) -> Self {
         self.align = align;
+        if matches!(self.panel_edges, PanelTextEdges::Ink(_)) {
+            self.panel_edges = PanelTextEdges::Ink(align);
+        }
         self
     }
 
@@ -864,6 +903,7 @@ impl TextStyle {
             hdr_text_coverage_bias: _,
             // Render placement only — does not change measured layout.
             cap_baseline_pixel_alignment: _,
+            panel_edges: _,
         } = self;
 
         font_id.hash(hasher);
@@ -904,6 +944,7 @@ impl TextStyle {
             alpha_mode: _,
             hdr_text_coverage_bias: _,
             cap_baseline_pixel_alignment: _,
+            panel_edges: _,
         } = self;
 
         *font_id == other.font_id
@@ -957,6 +998,7 @@ impl TextStyle {
             alpha_mode: _,
             hdr_text_coverage_bias: _,
             cap_baseline_pixel_alignment,
+            panel_edges,
         } = self;
 
         *font_id == other.font_id
@@ -970,6 +1012,7 @@ impl TextStyle {
             && *anchor == other.anchor
             && *font_features == other.font_features
             && *cap_baseline_pixel_alignment == other.cap_baseline_pixel_alignment
+            && *panel_edges == other.panel_edges
             && *back == other.back
     }
 }

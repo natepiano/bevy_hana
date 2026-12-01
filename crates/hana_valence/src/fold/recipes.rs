@@ -203,6 +203,19 @@ pub struct Coil {
     pub fold_offset: Angle,
 }
 
+impl Coil {
+    fn assignment(
+        self,
+        connection: &ArrangementConnection,
+    ) -> Result<FoldAssignment, FoldAuthorError> {
+        directed_assignment(
+            connection,
+            FoldDirectionSign::of(self.fold_offset),
+            self.fold_offset,
+        )
+    }
+}
+
 impl FoldRecipe for Coil {
     type Error = FoldAuthorError;
     type RequiredCapability = NoCapability;
@@ -213,7 +226,6 @@ impl FoldRecipe for Coil {
         connections: &[ArrangementConnection],
         _: &Self::RequiredCapability,
     ) -> Result<Vec<FoldAssignment>, Self::Error> {
-        let direction = FoldDirectionSign::of(self.fold_offset);
         let mut assignments = Vec::<FoldAssignment>::new();
         for connection in wound_order(groups, connections) {
             if assignments
@@ -222,11 +234,7 @@ impl FoldRecipe for Coil {
             {
                 continue;
             }
-            assignments.push(directed_assignment(
-                connection,
-                direction,
-                self.fold_offset,
-            )?);
+            assignments.push(self.assignment(connection)?);
         }
 
         Ok(assignments)

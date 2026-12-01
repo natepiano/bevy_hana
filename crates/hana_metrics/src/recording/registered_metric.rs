@@ -9,10 +9,11 @@ use std::sync::atomic::Ordering;
 
 use bevy_diagnostic::DiagnosticsStore;
 
+use super::ClockOrderCause;
 use super::CounterEpochChange;
 use super::CounterState;
 use super::FilterState;
-use super::MeasurementFailure;
+use super::MeasurementError;
 use super::MetricQuality;
 use super::ObservationClock;
 use super::ObservationExtent;
@@ -23,11 +24,12 @@ use super::RecorderState;
 use super::RetainedObservation;
 use super::drain_metric;
 use super::lock;
+use crate::ClockOrderError;
 use crate::GaugeMeaning;
 use crate::GaugeSemantics;
-use crate::InvalidMetricSample;
 use crate::MetricDescriptor;
 use crate::MetricNumber;
+use crate::MetricSampleError;
 use crate::ObservationEpoch;
 use crate::RunOffset;
 use crate::definition::MetricRecording;
@@ -234,21 +236,30 @@ impl RegisteredMetric {
         sample: PendingObservation,
         now: RunOffset,
         recording_epoch: ObservationEpoch,
-    ) -> Result<RetainedObservation, MeasurementFailure> {
-        let wrong_method =
-            MeasurementFailure::InvalidSample(InvalidMetricSample::WrongRecordingMethod);
+    ) -> Result<RetainedObservation, MeasurementError> {
+        let wrong_method = MeasurementError::InvalidSample(MetricSampleError::WrongRecordingMethod);
         let MetricSource::Owned(owned) = &mut self.source else {
             return Err(wrong_method);
         };
         owned.sequence = owned.sequence.saturating_add(1);
         if sample.epoch != recording_epoch {
-            return Err(MeasurementFailure::ClockDomain);
+            return Err(MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::StaleRecordingEpoch,
+            )));
+        }
+        if let PendingValue::Rejected(failure) = sample.value {
+            return Err(failure);
         }
         let at = sample.extent.end();
-        if at > now
-            || matches!(owned.last_endpoint, EndpointHistory::Last(previous) if at < previous)
-        {
-            return Err(MeasurementFailure::ClockDomain);
+        if at > now {
+            return Err(MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::EndpointAfterNow,
+            )));
+        }
+        if matches!(owned.last_endpoint, EndpointHistory::Last(previous) if at < previous) {
+            return Err(MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::EndpointBeforePrevious,
+            )));
         }
         let sequence = owned.sequence;
         let number = self.sample_number(sample.value, sample.extent)?;
@@ -268,9 +279,8 @@ impl RegisteredMetric {
         &mut self,
         value: PendingValue,
         extent: ObservationExtent,
-    ) -> Result<MetricNumber, MeasurementFailure> {
-        let wrong_method =
-            MeasurementFailure::InvalidSample(InvalidMetricSample::WrongRecordingMethod);
+    ) -> Result<MetricNumber, MeasurementError> {
+        let wrong_method = MeasurementError::InvalidSample(MetricSampleError::WrongRecordingMethod);
         let MetricSource::Owned(owned) = &mut self.source else {
             return Err(wrong_method);
         };
@@ -278,7 +288,7 @@ impl RegisteredMetric {
             PendingValue::Rejected(failure) => Err(failure),
             PendingValue::Gauge(value) => {
                 if !value.is_finite() {
-                    return Err(MeasurementFailure::NonFiniteValue);
+                    return Err(MeasurementError::NonFiniteValue);
                 }
                 match (self.descriptor.gauge_semantics(), extent) {
                     (
@@ -290,7 +300,7 @@ impl RegisteredMetric {
                         ObservationExtent::Instant(_),
                     ) => Ok(MetricNumber::Scalar(value)),
                     (GaugeMeaning::Gauge(GaugeSemantics::IntervalSummary(_)), _) => Err(
-                        MeasurementFailure::InvalidSample(InvalidMetricSample::MissingInterval),
+                        MeasurementError::InvalidSample(MetricSampleError::MissingInterval),
                     ),
                     _ => Err(wrong_method),
                 }

@@ -25,6 +25,10 @@ pub(crate) const IMAGE_PANEL_SHADER_HANDLE: Handle<Shader> =
 pub(crate) const MATERIAL_TABLE_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("c2f5e8b3-4d70-4960-8b1e-9f3d6a0c2e57");
 
+/// Stable handle to the shared unlit display-compensation shader library.
+pub(crate) const DISPLAY_COMPENSATION_SHADER_HANDLE: Handle<Shader> =
+    uuid_handle!("06886cf9-9783-4c84-85b5-e27fc9d17051");
+
 /// Stable handle to `sdf_material_table.wesl`, registered as a synchronous shader
 /// library so the `hana_diegetic::sdf_material_table` import composes
 /// deterministically for the batched SDF fragment path.

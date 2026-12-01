@@ -268,7 +268,7 @@ const LABEL_COLOR: Color = Color::srgb(0.92, 0.92, 0.94);
 
 const GRID_FOCUS: Vec3 = Vec3::new(
     0.0,
-    GRID_BASE_Y + (GRID_SIDE_F32 - 1.0) * CELL_SPACING * 0.5,
+    ((GRID_SIDE_F32 - 1.0) * CELL_SPACING).mul_add(0.5, GRID_BASE_Y),
     0.0,
 );
 
@@ -357,12 +357,12 @@ const CAMERA_INITIAL_RADIUS: f32 = 8.5 * CAMERA_DISTANCE_SCALE;
 /// box to match the farther starting camera radius. The home fit adds its own
 /// screen-fraction margin on top.
 const HOME_REGION_HALF_EXTENTS: Vec3 = Vec3::new(
-    ((GRID_SIDE_F32 - 1.0) * CELL_SPACING * 0.5 + LABEL_SIZE * 3.0) * CAMERA_DISTANCE_SCALE,
-    ((GRID_SIDE_F32 - 1.0) * CELL_SPACING * 0.5 + LABEL_SIZE * 1.5) * CAMERA_DISTANCE_SCALE,
+    LABEL_SIZE.mul_add(3.0, (GRID_SIDE_F32 - 1.0) * CELL_SPACING * 0.5) * CAMERA_DISTANCE_SCALE,
+    LABEL_SIZE.mul_add(1.5, (GRID_SIDE_F32 - 1.0) * CELL_SPACING * 0.5) * CAMERA_DISTANCE_SCALE,
     LABEL_SIZE * CAMERA_DISTANCE_SCALE,
 );
 
-const GROUND_SIZE: f32 = GRID_SIDE_F32 * CELL_SPACING + 1.0;
+const GROUND_SIZE: f32 = GRID_SIDE_F32.mul_add(CELL_SPACING, 1.0);
 
 /// Spawns the single invisible [`CameraHomeTarget`] that `H` frames: an explicit
 /// grid-sized [`Aabb`] at [`GRID_FOCUS`], no mesh, so the home union is one
@@ -482,8 +482,7 @@ mod diagnostics {
             self.0
                 .shadow_per_view
                 .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default()
+                .map_or_default(|guard| guard.clone())
         }
     }
 
@@ -562,7 +561,8 @@ const VALUE_COLUMN_WIDTH: f32 = 72.0;
 const TABLE_COL_GAP: f32 = 8.0;
 const TABLE_ROW_GAP: f32 = 2.0;
 /// Full status table width, used by section titles and separators.
-const STATUS_TABLE_WIDTH: f32 = LABEL_COLUMN_WIDTH + VALUE_COLUMN_WIDTH * 2.0 + TABLE_COL_GAP * 2.0;
+const STATUS_TABLE_WIDTH: f32 =
+    TABLE_COL_GAP.mul_add(2.0, VALUE_COLUMN_WIDTH.mul_add(2.0, LABEL_COLUMN_WIDTH));
 /// Left padding on component-row labels, marking what sums into the block
 /// header above.
 const SUB_ROW_INDENT: f32 = 12.0;
@@ -2338,4 +2338,4 @@ fn toggle_gpu_pipeline(
 }
 
 /// Linear interpolation from `from` to `to` by fraction `t`.
-const fn lerp(from: f32, to: f32, t: f32) -> f32 { from + (to - from) * t }
+const fn lerp(from: f32, to: f32, t: f32) -> f32 { (to - from).mul_add(t, from) }

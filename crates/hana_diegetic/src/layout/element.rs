@@ -1807,7 +1807,8 @@ fn element_visual_capabilities(element: &Element) -> VisualElementCapabilities {
     let has_text = matches!(
         element.content,
         ElementContent::Text { .. } | ElementContent::RichText(_)
-    );
+    ) || (element.visual_slot == Some(VisualSlotId::BUTTON_GLYPH)
+        && matches!(element.content, ElementContent::Icon(_)));
     let has_image = matches!(element.content, ElementContent::Image { .. });
     let has_draw = element
         .draw

@@ -82,7 +82,7 @@ const DISPLAY_Z: f32 = 2.0;
 const COMMENT_SIZE: f32 = 0.15;
 const COMMENT_GROUND_LIFT: f32 = 0.005;
 /// Front edge of the ground plane (closest to camera).
-const GROUND_FRONT_Z: f32 = GROUND_CENTER_Z + GROUND_SIZE * GROUND_DEPTH_SCALE * 0.5;
+const GROUND_FRONT_Z: f32 = (GROUND_SIZE * GROUND_DEPTH_SCALE).mul_add(0.5, GROUND_CENTER_Z);
 /// Place the comment halfway between the word and the front of the ground.
 const COMMENT_Z: f32 = f32::midpoint(DISPLAY_Z, GROUND_FRONT_Z);
 /// Mirrors `hana_diegetic::debug::constants::BBOX_COLOR`, which is `pub(super)`.

@@ -380,13 +380,16 @@ impl SequencePlayback {
             return SequenceUpdate::NoTraversal;
         };
 
-        let scalar_destination_reached =
-            Self::positions_match(self.normalized_position, target.normalized_position);
+        let total_seconds = total.as_seconds_f64();
+        let delta_seconds = delta.as_secs_f64();
+        let remaining_seconds =
+            (target.normalized_position - self.normalized_position).abs() * total_seconds;
+        // Treat a remainder shorter than one nanosecond as covered.
         let normalized_position =
-            if total.is_zero() || scalar_destination_reached {
+            if remaining_seconds - delta_seconds < Duration::from_nanos(1).as_secs_f64() {
                 target.normalized_position
             } else {
-                let normalized_delta = delta.as_secs_f64() / total.as_seconds_f64();
+                let normalized_delta = delta_seconds / total_seconds;
                 match direction {
                     SequenceDirection::Forward => (self.normalized_position + normalized_delta)
                         .min(target.normalized_position),
@@ -978,6 +981,27 @@ mod tests {
         let reversed = playback.advance_native(Duration::from_secs(1), total);
         assert_eq!(crossed_boundaries(reversed), vec![0]);
         assert_position_eq(playback.normalized_position(), 0.4);
+        Ok(())
+    }
+
+    #[test]
+    fn native_playback_reaches_both_endpoints_on_update_six() -> Result<(), SequencePlaybackError> {
+        let mut playback = SequencePlayback::try_new([])?;
+        let delta = Duration::from_millis(125);
+        let total = SequenceTime::from(Duration::from_millis(750));
+
+        for (direction, endpoint) in [
+            (SequenceDirection::Forward, SequencePlayback::END),
+            (SequenceDirection::Backward, SequencePlayback::START),
+        ] {
+            playback.play(direction);
+            for _ in 0..6 {
+                playback.advance_native(delta, total);
+            }
+
+            assert_position_eq(playback.normalized_position(), endpoint);
+            assert_eq!(playback.native_journey, NativeJourney::Idle);
+        }
         Ok(())
     }
 

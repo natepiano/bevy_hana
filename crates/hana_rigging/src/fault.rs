@@ -1,7 +1,9 @@
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::fmt::Result as FormatResult;
+
 use bevy::prelude::Reflect;
 use thiserror::Error;
-
-use crate::DeviceAccessErrorView;
 
 /// What the kernel does about a device failure during apply, decided by its class alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +82,46 @@ pub enum DeviceAccessClass {
     Unsupported,
 }
 
+impl DeviceAccessClass {
+    /// Returns the display message for this class.
+    const fn display_message(self) -> &'static str {
+        match self {
+            Self::Cancelled => "permission was cancelled or revoked",
+            Self::ConsentRequired => "waiting for consent",
+            Self::Contended => "device busy",
+            Self::Blocked => "device access was refused",
+            Self::Absent => "device is unreachable",
+            Self::Unresponsive => "device opened but sent nothing",
+            Self::Releasing => "Hana still holds the device from an earlier open",
+            Self::Transport => "device communication failed",
+            Self::Unsupported => "this platform cannot perform the operation",
+        }
+    }
+}
+
+/// Formats a device error with its provider detail.
+pub(crate) struct DeviceAccessText<'a> {
+    class:  DeviceAccessClass,
+    detail: &'a str,
+}
+
+impl<'a> DeviceAccessText<'a> {
+    pub(crate) const fn new(class: DeviceAccessClass, detail: &'a str) -> Self {
+        Self { class, detail }
+    }
+}
+
+impl Display for DeviceAccessText<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
+        write!(
+            formatter,
+            "{}: {}",
+            self.class.display_message(),
+            self.detail
+        )
+    }
+}
+
 /// A classified device-access failure from discovery, capture, apply, or an established session.
 ///
 /// [`DeviceAccessError`] keeps the kernel-readable class separate from the provider detail, so
@@ -89,7 +131,7 @@ pub enum DeviceAccessClass {
 /// New hardware can bring failure classifications this crate cannot enumerate in advance, so
 /// downstream matches must carry a wildcard arm and adding a variant must not be a breaking change.
 #[derive(Clone, Debug, Eq, Error, PartialEq, Reflect)]
-#[error("{}", DeviceAccessErrorView::from(self))]
+#[error("{}", self.text())]
 #[non_exhaustive]
 pub enum DeviceAccessError {
     /// The operator cancelled or revoked this operation; only explicit recovery may resume it.
@@ -164,6 +206,10 @@ impl From<(DeviceAccessClass, String)> for DeviceAccessError {
 }
 
 impl DeviceAccessError {
+    fn text(&self) -> DeviceAccessText<'_> {
+        DeviceAccessText::new(self.access_class(), self.detail())
+    }
+
     /// Report the class this failure was given where it happened.
     ///
     /// This is the inverse of the `From<(DeviceAccessClass, String)>` conversion, for a caller
@@ -253,6 +299,7 @@ mod tests {
     use super::DeviceAccessClass;
     use super::DeviceAccessError;
     use super::DriverStopReason;
+    use crate::DeviceAccessErrorView;
 
     #[test]
     fn contended_apply_failures_await_clearance() {
@@ -366,6 +413,45 @@ mod tests {
                 DeviceAccessError::from((class, detail.clone())).detail(),
                 detail,
                 "{class:?} must report its own detail, not a generic substitute"
+            );
+        }
+    }
+
+    #[test]
+    fn device_errors_and_their_views_print_the_same_class_message() {
+        let cases = [
+            (
+                DeviceAccessClass::Cancelled,
+                "permission was cancelled or revoked",
+            ),
+            (DeviceAccessClass::ConsentRequired, "waiting for consent"),
+            (DeviceAccessClass::Contended, "device busy"),
+            (DeviceAccessClass::Blocked, "device access was refused"),
+            (DeviceAccessClass::Absent, "device is unreachable"),
+            (
+                DeviceAccessClass::Unresponsive,
+                "device opened but sent nothing",
+            ),
+            (
+                DeviceAccessClass::Releasing,
+                "Hana still holds the device from an earlier open",
+            ),
+            (DeviceAccessClass::Transport, "device communication failed"),
+            (
+                DeviceAccessClass::Unsupported,
+                "this platform cannot perform the operation",
+            ),
+        ];
+
+        for (class, message) in cases {
+            let error = DeviceAccessError::from((class, String::from("provider detail")));
+            let expected = format!("{message}: provider detail");
+
+            assert_eq!(error.to_string(), expected, "{class:?}");
+            assert_eq!(
+                DeviceAccessErrorView::from(&error).to_string(),
+                expected,
+                "{class:?}"
             );
         }
     }

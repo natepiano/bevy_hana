@@ -38,6 +38,7 @@ use hana_lagrange::ResolvedCameraInputRoute;
 use hana_rubric::ReflectKeymapCommand;
 use hana_rubric::command;
 
+use super::BoundCamera;
 use super::CameraGuidancePanel;
 use super::CameraGuidanceRevealPending;
 use super::free_settings;
@@ -171,8 +172,8 @@ fn active_cycle_camera(
     route
         .routed_camera()
         .or(match panel_marker.bound_camera {
-            super::BoundCamera::Showing(camera) => Some(camera),
-            super::BoundCamera::AwaitingCamera => None,
+            BoundCamera::Showing(camera) => Some(camera),
+            BoundCamera::AwaitingCamera => None,
         })
         .or_else(|| orbit_cameras.iter().min())
         .or_else(|| free_cameras.iter().min())

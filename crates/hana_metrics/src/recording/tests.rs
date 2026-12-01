@@ -5,19 +5,24 @@
 )]
 
 use std::cell::Cell;
+use std::error::Error;
 use std::time::Duration;
 
 use bevy_app::App;
 use bevy_app::Update;
+use bevy_diagnostic::Diagnostic;
+use bevy_diagnostic::DiagnosticMeasurement;
 use bevy_diagnostic::DiagnosticPath;
 use bevy_diagnostic::DiagnosticsPlugin;
 use bevy_diagnostic::DiagnosticsStore;
 use bevy_ecs::world::World;
 
+use super::ClockOrderCause;
 use super::FilterState;
 use super::MetricRegistry;
 use super::MetricSource;
 use super::RetainedObservation;
+use crate::ClockOrderError;
 use crate::Counter;
 use crate::CounterUnit;
 use crate::CumulativeCounterSample;
@@ -27,23 +32,28 @@ use crate::Gauge;
 use crate::GaugeSemantics;
 use crate::IntervalGaugeSample;
 use crate::IntervalSummaryKind;
-use crate::InvalidMetricSample;
 use crate::ManualRunClock;
 use crate::MeasurementCadence;
-use crate::MeasurementFailure;
+use crate::MeasurementError;
 use crate::MetricDefinition;
 use crate::MetricDescriptor;
 use crate::MetricNumber;
 use crate::MetricQuality;
+use crate::MetricReading;
+use crate::MetricSampleError;
 use crate::MetricSelection;
 use crate::MetricStatistic;
 use crate::MetricUnit;
 use crate::MetricsPlugin;
+use crate::ObservationClock;
+use crate::ObservationEpoch;
 use crate::ObservationExtent;
 use crate::ObservationInterval;
+use crate::ObservationIntervalError;
 use crate::RunOffset;
 use crate::SmoothingPolicy;
 use crate::TimingSpan;
+use crate::UnavailableReason;
 use crate::register_metric;
 use crate::subscribe_metrics;
 use crate::test_support;
@@ -187,8 +197,8 @@ fn recording_wrong_counter_methods_mark_quality_incomplete_without_publishing() 
             quality(app.world(), &test_support::path(metric)),
             Some(MetricQuality::Incomplete {
                 invalid_samples: 1,
-                first_failure:   MeasurementFailure::InvalidSample(
-                    InvalidMetricSample::WrongRecordingMethod
+                first_failure:   MeasurementError::InvalidSample(
+                    MetricSampleError::WrongRecordingMethod
                 ),
             })
         );
@@ -233,7 +243,7 @@ fn recording_interval_closure_error_marks_incomplete_and_preserves_first_failure
     let calls = Cell::new(0);
     recorder.record_interval_with(|_| {
         calls.set(calls.get() + 1);
-        Err(InvalidMetricSample::MissingInterval)
+        Err(MetricSampleError::MissingInterval)
     });
     app.update();
     assert_eq!(calls.get(), 1);
@@ -245,13 +255,11 @@ fn recording_interval_closure_error_marks_incomplete_and_preserves_first_failure
         quality(app.world(), &test_support::path("test/interval_mean")),
         Some(MetricQuality::Incomplete {
             invalid_samples: 1,
-            first_failure:   MeasurementFailure::InvalidSample(
-                InvalidMetricSample::MissingInterval
-            ),
+            first_failure:   MeasurementError::InvalidSample(MetricSampleError::MissingInterval),
         })
     );
 
-    recorder.record_interval_with(|_| Err(InvalidMetricSample::LostSequence));
+    recorder.record_interval_with(|_| Err(MetricSampleError::LostSequence));
     app.world_mut()
         .resource_mut::<ManualRunClock>()
         .advance(Duration::from_secs(1));
@@ -271,9 +279,7 @@ fn recording_interval_closure_error_marks_incomplete_and_preserves_first_failure
         quality(app.world(), &test_support::path("test/interval_mean")),
         Some(MetricQuality::Incomplete {
             invalid_samples: 2,
-            first_failure:   MeasurementFailure::InvalidSample(
-                InvalidMetricSample::MissingInterval
-            ),
+            first_failure:   MeasurementError::InvalidSample(MetricSampleError::MissingInterval),
         })
     );
 }
@@ -307,9 +313,7 @@ fn recording_instantaneous_interval_summary_call_does_not_fabricate_coverage() {
         quality(app.world(), &test_support::path("test/interval_mean")),
         Some(MetricQuality::Incomplete {
             invalid_samples: 1,
-            first_failure:   MeasurementFailure::InvalidSample(
-                InvalidMetricSample::MissingInterval
-            ),
+            first_failure:   MeasurementError::InvalidSample(MetricSampleError::MissingInterval),
         })
     );
 }
@@ -408,44 +412,72 @@ fn recording_time_based_smoothing_uses_elapsed_time_and_reseeds_on_new_epoch() {
 
 #[test]
 fn recording_measured_spans_keep_endpoints_and_duration_only_spans_are_completion_only() {
-    let mut app = test_support::metrics_app();
-    let recorder = register_metric(
-        &mut app,
-        MetricDefinition::<TimingSpan>::new(
-            test_support::path("test/work"),
-            "Work",
-            Freshness::CompletedEvent,
-        ),
-    )
-    .expect("timing span");
-    let _subscription = subscribe_metrics(app.world_mut(), &[test_support::retained("test/work")])
-        .expect("retain completed spans");
-    app.update();
-    let clock = app.world().resource::<ManualRunClock>().clone();
-    clock.advance(Duration::from_secs(2));
-    let calls = Cell::new(0);
-    let result = recorder.measure(|| {
-        calls.set(calls.get() + 1);
-        clock.advance(Duration::from_millis(25));
-        String::from("completed")
-    });
-    assert_eq!(result, "completed");
-    assert_eq!(calls.get(), 1);
-    recorder.record_duration_with(|| Duration::from_millis(7));
-    app.update();
-
-    let retained = retained_samples(app.world(), &test_support::path("test/work"));
-    assert_eq!(retained.len(), 2);
-    let end = RunOffset::new(Duration::from_millis(2025));
-    assert_eq!(
-        retained[0].extent,
-        ObservationExtent::Interval(
-            ObservationInterval::new(RunOffset::new(Duration::from_secs(2)), end)
-                .expect("ordered measured span"),
+    for rollback_to in [Duration::from_millis(2500), Duration::from_millis(2000)] {
+        let mut app = test_support::metrics_app();
+        let recorder = register_metric(
+            &mut app,
+            MetricDefinition::<TimingSpan>::new(
+                test_support::path("test/work"),
+                "Work",
+                Freshness::CompletedEvent,
+            ),
         )
-    );
-    assert_eq!(retained[1].extent, ObservationExtent::CompletionOnly(end));
-    assert_eq!(test_support::values(&app, "test/work"), [0.025, 0.007]);
+        .expect("timing span");
+        let _subscription =
+            subscribe_metrics(app.world_mut(), &[test_support::retained("test/work")])
+                .expect("retain completed spans");
+        app.update();
+        let clock = app.world().resource::<ManualRunClock>().clone();
+        clock.advance(Duration::from_secs(2));
+        let calls = Cell::new(0);
+        let result = recorder.measure(|| {
+            calls.set(calls.get() + 1);
+            clock.advance(Duration::from_millis(25));
+            String::from("completed")
+        });
+        assert_eq!(result, "completed");
+        assert_eq!(calls.get(), 1);
+        recorder.record_duration_with(|| Duration::from_millis(7));
+        app.update();
+
+        let retained = retained_samples(app.world(), &test_support::path("test/work"));
+        assert_eq!(retained.len(), 2);
+        let end = RunOffset::new(Duration::from_millis(2025));
+        assert_eq!(
+            retained[0].extent,
+            ObservationExtent::Interval(
+                ObservationInterval::new(RunOffset::new(Duration::from_secs(2)), end)
+                    .expect("ordered measured span"),
+            )
+        );
+        assert_eq!(retained[1].extent, ObservationExtent::CompletionOnly(end));
+        assert_eq!(test_support::values(&app, "test/work"), [0.025, 0.007]);
+
+        clock.advance(Duration::from_secs(1));
+        recorder.measure(|| {
+            *super::lock(&clock.elapsed) = rollback_to;
+        });
+        app.update();
+
+        assert!(
+            matches!(
+                quality(app.world(), &test_support::path("test/work")),
+                Some(MetricQuality::Incomplete {
+                    invalid_samples: 1,
+                    first_failure: error @ MeasurementError::ClockDomain(ClockOrderError(
+                        ClockOrderCause::ReversedSpan(ObservationIntervalError::ReversedEndpoints),
+                    )),
+                }) if matches!(
+                    error.source()
+                        .and_then(Error::source)
+                        .and_then(<dyn Error>::downcast_ref::<ObservationIntervalError>),
+                    Some(ObservationIntervalError::ReversedEndpoints)
+                )
+            ),
+            "rollback to {rollback_to:?} lost the reversed span or its source"
+        );
+        assert_eq!(test_support::values(&app, "test/work"), [0.025, 0.007]);
+    }
 }
 
 #[test]
@@ -485,17 +517,57 @@ fn recording_out_of_order_appends_are_ingested_in_endpoint_order() {
 }
 
 #[test]
-fn recording_endpoint_before_previous_drain_is_a_clock_domain_failure() {
+fn recording_rejects_endpoints_outside_the_recording_order() {
+    for (endpoint, expected) in [
+        (
+            Duration::from_secs(1),
+            ClockOrderCause::EndpointBeforePrevious,
+        ),
+        (Duration::from_secs(3), ClockOrderCause::EndpointAfterNow),
+    ] {
+        let mut app = test_support::metrics_app();
+        let recorder =
+            register_metric(&mut app, test_support::gauge_definition("test/level")).expect("gauge");
+        let _subscription =
+            subscribe_metrics(app.world_mut(), &[test_support::retained("test/level")])
+                .expect("retain producer observations");
+        app.update();
+        app.world()
+            .resource::<ManualRunClock>()
+            .advance(Duration::from_secs(2));
+        recorder.record_with(|| 22.0);
+        app.update();
+
+        recorder.record_with(|| 11.0);
+        super::lock(&recorder.shared.pending)
+            .samples
+            .last_mut()
+            .expect("pending observation")
+            .extent = ObservationExtent::Instant(RunOffset::new(endpoint));
+        app.update();
+
+        assert!(matches!(
+            quality(app.world(), &test_support::path("test/level")),
+            Some(MetricQuality::Incomplete {
+                invalid_samples: 1,
+                first_failure: MeasurementError::ClockDomain(ClockOrderError(cause)),
+            }) if cause == expected
+        ));
+        assert_eq!(
+            retained_samples(app.world(), &test_support::path("test/level")).len(),
+            1
+        );
+        assert_eq!(test_support::values(&app, "test/level"), [22.0]);
+    }
+}
+
+#[test]
+fn recording_rejects_a_sample_from_an_older_recording_epoch() {
     let mut app = test_support::metrics_app();
     let recorder =
         register_metric(&mut app, test_support::gauge_definition("test/level")).expect("gauge");
-    let _subscription = subscribe_metrics(app.world_mut(), &[test_support::retained("test/level")])
-        .expect("retain producer observations");
-    app.update();
-    app.world()
-        .resource::<ManualRunClock>()
-        .advance(Duration::from_secs(2));
-    recorder.record_with(|| 22.0);
+    let _subscription = subscribe_metrics(app.world_mut(), &[test_support::latest("test/level")])
+        .expect("collect gauge");
     app.update();
 
     recorder.record_with(|| 11.0);
@@ -503,21 +575,75 @@ fn recording_endpoint_before_previous_drain_is_a_clock_domain_failure() {
         .samples
         .last_mut()
         .expect("pending observation")
-        .extent = ObservationExtent::Instant(RunOffset::new(Duration::from_secs(1)));
+        .epoch = ObservationEpoch::initial();
     app.update();
 
-    assert_eq!(
+    assert!(matches!(
         quality(app.world(), &test_support::path("test/level")),
         Some(MetricQuality::Incomplete {
             invalid_samples: 1,
-            first_failure:   MeasurementFailure::ClockDomain,
+            first_failure:   MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::StaleRecordingEpoch,
+            )),
         })
-    );
-    assert_eq!(
-        retained_samples(app.world(), &test_support::path("test/level")).len(),
-        1
-    );
-    assert_eq!(test_support::values(&app, "test/level"), [22.0]);
+    ));
+    assert_eq!(test_support::values(&app, "test/level"), [] as [f64; 0]);
+}
+
+#[test]
+fn recording_rejects_an_offset_outside_the_clock_range() {
+    let mut app = test_support::metrics_app();
+    let recorder =
+        register_metric(&mut app, test_support::gauge_definition("test/level")).expect("gauge");
+    let _subscription = subscribe_metrics(app.world_mut(), &[test_support::latest("test/level")])
+        .expect("collect gauge");
+    app.update();
+
+    app.world()
+        .resource::<ManualRunClock>()
+        .advance(Duration::MAX);
+    recorder.record_with(|| 11.0);
+    app.update();
+
+    assert!(matches!(
+        quality(app.world(), &test_support::path("test/level")),
+        Some(MetricQuality::Incomplete {
+            invalid_samples: 1,
+            first_failure:   MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::OffsetOutOfRange,
+            )),
+        })
+    ));
+    assert_eq!(test_support::values(&app, "test/level"), [] as [f64; 0]);
+}
+
+#[test]
+fn reading_rejects_a_native_measurement_before_the_clock_origin() {
+    let mut app = test_support::metrics_app();
+    app.finish();
+    app.cleanup();
+    let selection = test_support::latest("native/level");
+    let time = app
+        .world()
+        .resource::<ObservationClock>()
+        .origin
+        .checked_sub(Duration::from_millis(1))
+        .expect("time before the clock origin");
+    let mut diagnostic = Diagnostic::new(selection.path.clone());
+    diagnostic.add_measurement(DiagnosticMeasurement { time, value: 11.0 });
+    app.world_mut()
+        .resource_mut::<DiagnosticsStore>()
+        .add(diagnostic);
+    let subscription = subscribe_metrics(app.world_mut(), std::slice::from_ref(&selection))
+        .expect("subscribe to the native diagnostic");
+    app.update();
+
+    assert!(matches!(
+        test_support::read(&mut app, &subscription, &selection).expect("read native diagnostic"),
+        MetricReading::Unavailable(UnavailableReason::Incomplete(
+            MeasurementError::ClockDomain(ClockOrderError(ClockOrderCause::BeforeClockOrigin))
+        ))
+    ));
 }
 
 #[test]
@@ -566,7 +692,7 @@ fn recording_cumulative_counter_keeps_external_epoch_across_demand_reactivation(
         quality(app.world(), &test_support::path("test/totals")),
         Some(MetricQuality::Incomplete {
             invalid_samples: 1,
-            first_failure:   MeasurementFailure::FallingTotalInEpoch,
+            first_failure:   MeasurementError::FallingTotalInEpoch,
         })
     );
     assert_eq!(
@@ -588,6 +714,23 @@ fn recording_cumulative_counter_keeps_external_epoch_across_demand_reactivation(
         quality(app.world(), &test_support::path("test/totals")),
         Some(MetricQuality::Complete)
     );
+
+    recorder.record_total_with(|| CumulativeCounterSample {
+        epoch: ExternalCounterEpoch::new(1),
+        total: 101,
+    });
+    app.update();
+
+    assert!(matches!(
+        quality(app.world(), &test_support::path("test/totals")),
+        Some(MetricQuality::Incomplete {
+            invalid_samples: 1,
+            first_failure:   MeasurementError::ClockDomain(ClockOrderError(
+                ClockOrderCause::StaleCounterGeneration,
+            )),
+        })
+    ));
+    assert_eq!(test_support::values(&app, "test/totals"), [100.0, 7.0]);
 }
 
 #[test]
@@ -730,7 +873,7 @@ fn recording_dormant_recorders_skip_all_value_closures_and_measure_work_once() {
         });
         gauge.record_interval_with(|_| {
             value_calls.set(value_calls.get() + 1);
-            Err(InvalidMetricSample::MissingInterval)
+            Err(MetricSampleError::MissingInterval)
         });
         increments.increment_with(|| {
             value_calls.set(value_calls.get() + 1);

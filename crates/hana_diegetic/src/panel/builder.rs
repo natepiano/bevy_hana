@@ -54,7 +54,7 @@ use crate::widgets::WidgetPressedAppearance;
 #[derive(thiserror::Error, Debug)]
 pub enum PanelBuildError {
     /// A fixed-size axis was zero or negative.
-    #[error("{0}")]
+    #[error(transparent)]
     InvalidSize(#[from] SizeError),
     /// Two elements share the same author-assigned [`PanelElementId`]. Element
     /// ids and editable-field ids share one panel-local namespace, so a name
@@ -1030,8 +1030,6 @@ fn build_panel(data: BuilderData) -> DiegeticPanel {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-
     use bevy::prelude::AlphaMode;
     use bevy::prelude::Color;
     use bevy::prelude::Handle;
@@ -1123,12 +1121,13 @@ mod tests {
         });
 
         assert!(matches!(
-            error.source(),
-            Some(source)
-                if source.is::<SizeError>()
-                    && source.to_string()
-                        == "panel dimensions must be positive, got -2×4"
+            error,
+            PanelBuildError::InvalidSize(SizeError::NonPositive { .. })
         ));
+        assert_eq!(
+            error.to_string(),
+            "panel dimensions must be positive, got -2×4"
+        );
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn orthographic_camera_distance(projection: &OrthographicProjection) -> f32 {
     }
 }
 
-fn sync_perspective_near_clip(projection: &mut PerspectiveProjection, radius: f32) {
+pub(crate) fn sync_perspective_near_clip(projection: &mut PerspectiveProjection, radius: f32) {
     let new_near = (radius * PERSPECTIVE_NEAR_RADIUS_FACTOR)
         .max(PERSPECTIVE_NEAR_MIN)
         .min(projection.far);

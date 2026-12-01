@@ -1,11 +1,13 @@
 //! Inverse display transform for unlit colors drawn into an HDR world view.
 
+use bevy::asset::AssetEvent;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::core_pipeline::tonemapping::TonemappingLuts;
 use bevy::image::Image;
 use bevy::image::ImageSampler;
 use bevy::image::ImageSamplerDescriptor;
+use bevy::mesh::VertexAttributeValues;
 use bevy::post_process::bloom::Bloom;
 use bevy::post_process::bloom::BloomCompositeMode;
 use bevy::prelude::*;
@@ -27,9 +29,91 @@ use crate::screen_space::ScreenSpaceCamera;
 
 /// Stable image handles consumed by both world and screen-space materials.
 #[derive(Resource)]
-pub(super) struct DisplayCompensationTextures {
+pub struct DisplayCompensationTextures {
     pub(super) identity: Handle<Image>,
+    /// Stable world-view lookup, updated in place when the display transform changes.
     pub(super) world:    Handle<Image>,
+}
+
+impl DisplayCompensationTextures {
+    /// The stable world-view lookup, updated in place when the display transform changes.
+    #[must_use]
+    pub const fn world(&self) -> &Handle<Image> { &self.world }
+}
+
+/// Keeps authored vertex colors for an unlit mesh that uses the world display table.
+/// Use a mesh asset that belongs to this entity.
+#[derive(Component)]
+pub struct DisplayCompensatedVertexColors(Vec<[f32; 4]>);
+
+impl DisplayCompensatedVertexColors {
+    /// Read the mesh colors before the display transform changes them.
+    #[must_use]
+    pub fn from_mesh(mesh: &Mesh) -> Option<Self> {
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            return None;
+        };
+        Some(Self(colors.clone()))
+    }
+
+    /// Returns the vertex colors before display compensation.
+    #[must_use]
+    pub fn authored_colors(&self) -> &[[f32; 4]] { &self.0 }
+}
+
+fn update_compensated_vertex_colors(
+    tables: Res<DisplayCompensationTextures>,
+    images: Res<Assets<Image>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+    sources: Query<(&Mesh3d, Ref<DisplayCompensatedVertexColors>)>,
+) {
+    let mut table_changed = false;
+    for event in image_events.read() {
+        table_changed |= event.is_modified(&tables.world);
+    }
+    let (Some(table), Some(mut meshes)) = (images.get(&tables.world), meshes) else {
+        return;
+    };
+    let mut palette = bevy::platform::collections::HashMap::<[u32; 4], [f32; 4]>::default();
+    for (handle, authored) in &sources {
+        if !table_changed && !authored.is_added() {
+            continue;
+        }
+        if let Some(mut mesh) = meshes.get_mut(&handle.0) {
+            let colors = authored.authored_colors().iter().map(|&rgba| {
+                *palette
+                    .entry(rgba.map(f32::to_bits))
+                    .or_insert_with(|| sample_display_color(table, rgba))
+            });
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors.collect::<Vec<_>>());
+        }
+    }
+}
+
+fn sample_display_color(table: &Image, rgba: [f32; 4]) -> [f32; 4] {
+    let color = Color::linear_rgba(rgba[0], rgba[1], rgba[2], rgba[3]).to_srgba();
+    // The shader addresses the same table in sRGB coordinates.
+    let last = u32::from(DISPLAY_TABLE_SIZE - 1);
+    let position = Vec3::new(color.red, color.green, color.blue).clamp(Vec3::ZERO, Vec3::ONE)
+        * f32::from(DISPLAY_TABLE_SIZE - 1);
+    let lower = position.as_uvec3();
+    let upper = (lower + UVec3::ONE).min(UVec3::splat(last));
+    let fraction = position - lower.as_vec3();
+    let mut result = Vec3::ZERO;
+    for (z, wz) in [(lower.z, 1.0 - fraction.z), (upper.z, fraction.z)] {
+        for (y, wy) in [(lower.y, 1.0 - fraction.y), (upper.y, fraction.y)] {
+            for (x, wx) in [(lower.x, 1.0 - fraction.x), (upper.x, fraction.x)] {
+                let Ok(sample) = table.get_color_at_3d(x, y, z) else {
+                    return rgba;
+                };
+                let sample = sample.to_linear();
+                result += Vec3::new(sample.red, sample.green, sample.blue) * (wx * wy * wz);
+            }
+        }
+    }
+    result.extend(rgba[3]).to_array()
 }
 
 /// Why the world table currently contains its particular transform.
@@ -253,13 +337,15 @@ impl Plugin for DisplayCompensationPlugin {
         let mut images = app.world_mut().resource_mut::<Assets<Image>>();
         let identity = images.add(identity_image.clone());
         let world = images.add(identity_image);
-        app.insert_resource(DisplayCompensationTextures { identity, world })
+        app.add_message::<AssetEvent<Image>>()
+            .insert_resource(DisplayCompensationTextures { identity, world })
             .insert_resource(DisplayCompensation::AwaitingWorldCamera)
             .insert_resource(DisplayCompensationReadiness::Pending)
             .add_systems(
                 Update,
                 (
                     refresh_display_compensation,
+                    update_compensated_vertex_colors,
                     publish_display_compensation_readiness,
                 )
                     .chain(),

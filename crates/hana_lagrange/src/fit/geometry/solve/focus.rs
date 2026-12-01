@@ -90,7 +90,7 @@ pub(super) fn refine_focus_anchoring(
         // depth-independent.
         let (correction_depth_x, correction_depth_y) = match projection_mode {
             ProjectionMode::Orthographic => (1.0, 1.0),
-            ProjectionMode::Perspective => (
+            ProjectionMode::Perspective { .. } => (
                 2.0 * depths.min_x * depths.max_x / (depths.min_x + depths.max_x),
                 2.0 * depths.min_y * depths.max_y / (depths.min_y + depths.max_y),
             ),

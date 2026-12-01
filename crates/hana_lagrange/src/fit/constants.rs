@@ -43,8 +43,3 @@ pub(super) const ZOOM_TO_FIT_CONTEXT: &str = "ZoomToFit";
 
 // look-at fractions
 pub(super) const LOOK_AT_AND_ZOOM_TO_FIT_LOOK_FRACTION: f32 = 0.4;
-
-// projection constants
-/// Minimum depth for a point to be considered in front of the camera.
-/// Points at or below this depth are treated as behind the camera in perspective projection.
-pub(super) const MIN_VISIBLE_DEPTH: f32 = 0.1;

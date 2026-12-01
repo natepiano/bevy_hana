@@ -61,6 +61,7 @@ use bevy::prelude::Res;
 use bevy::prelude::ResMut;
 use bevy::prelude::Shader;
 use bevy::prelude::With;
+use bevy::prelude::World;
 use bevy::prelude::default;
 use bevy::render::render_resource::TextureUsages;
 use bevy::render::renderer::RenderDevice;
@@ -221,30 +222,37 @@ pub(super) fn on_stable_transparency_added(
     }
 }
 
-/// Turns OIT off when `StableTransparency` is removed: strips
-/// `OrderIndependentTransparencySettings` and restores `Msaa::default()` on the
-/// camera, and on every `ScreenSpaceCamera` once no other `StableTransparency`
-/// camera remains.
-///
-/// An `On<Remove<StableTransparency>>` observer runs while the component is still on its entity,
-/// so the remaining-camera check skips the triggering camera.
+/// Restores MSAA on a camera that loses `StableTransparency` and stays live.
+/// Restores MSAA on the overlays when the last stable camera loses its marker or despawns.
 pub(super) fn on_stable_transparency_removed(
     trigger: On<Remove<StableTransparency>>,
-    stable_cameras: Query<Entity, With<StableTransparency>>,
-    mut overlays: Query<Entity, With<ScreenSpaceCamera>>,
     mut commands: Commands,
 ) {
-    let cam = trigger.entity;
-    commands
-        .entity(cam)
-        .remove::<OrderIndependentTransparencySettings>()
-        .insert(Msaa::default());
-    if stable_cameras.iter().any(|stable| stable != cam) {
-        return;
-    }
-    for overlay in &mut overlays {
-        commands
-            .entity(overlay)
+    let camera = trigger.entity;
+    let camera_remains = trigger.trigger().new_archetype.is_some();
+    // Bevy sends Remove before it removes the marker or despawns the entity.
+    // Read the live cameras after that operation completes.
+    commands.queue(move |world: &mut World| {
+        if camera_remains {
+            restore_camera_msaa(world, camera);
+        }
+        let mut stable = world.query_filtered::<Entity, With<StableTransparency>>();
+        if stable.iter(world).next().is_some() {
+            return;
+        }
+        let mut overlays = world.query_filtered::<Entity, With<ScreenSpaceCamera>>();
+        let overlays: Vec<_> = overlays.iter(world).collect();
+        for overlay in overlays {
+            restore_camera_msaa(world, overlay);
+        }
+    });
+}
+
+fn restore_camera_msaa(world: &mut World, camera: Entity) {
+    if let Ok(mut camera) = world.get_entity_mut(camera)
+        && !camera.contains::<StableTransparency>()
+    {
+        camera
             .remove::<OrderIndependentTransparencySettings>()
             .insert(Msaa::default());
     }
@@ -676,6 +684,27 @@ mod tests {
             );
             assert_eq!(app.world().get::<Msaa>(camera), Some(&Msaa::default()));
         }
+    }
+
+    #[test]
+    fn despawning_the_last_stable_camera_restores_overlay_msaa() {
+        let mut app = transparency_test_app();
+        spawn_screen_panel(&mut app);
+        let stable = spawn_stable_camera(&mut app);
+        app.update();
+        let overlay = screen_camera_entity(&mut app);
+        assert_oit_msaa_off(&app, stable);
+        assert_oit_msaa_off(&app, overlay);
+
+        app.world_mut().entity_mut(stable).despawn();
+        app.update();
+
+        assert!(
+            app.world()
+                .get::<OrderIndependentTransparencySettings>(overlay)
+                .is_none()
+        );
+        assert_eq!(app.world().get::<Msaa>(overlay), Some(&Msaa::default()));
     }
 
     #[test]

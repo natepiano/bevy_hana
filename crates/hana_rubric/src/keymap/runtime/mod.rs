@@ -57,8 +57,7 @@ fn reset_routing(
 
     let pressed = world
         .get_resource::<ButtonInput<KeyCode>>()
-        .map(|keys| keys.get_pressed().copied().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|keys| keys.get_pressed().copied().collect::<Vec<_>>());
     release_all_physical_sources(world);
     #[cfg(test)]
     record_reset_step(world, RoutingResetStep::PhysicalSourcesReleased);

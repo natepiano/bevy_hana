@@ -18,7 +18,6 @@ use hana_kana::ToF32;
 
 use crate::FitBounds;
 use crate::OutsideFitBounds;
-use crate::fit::constants::MIN_VISIBLE_DEPTH;
 
 // ============================================================================
 // Projection basis
@@ -51,9 +50,9 @@ impl From<&GlobalTransform> for ProjectionBasis {
 
 /// Projection-derived parameters for screen-space normalization.
 /// Consolidates the extraction of half extents and projection type from a `Projection`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::fit) enum ProjectionMode {
-    Perspective,
+    Perspective { near: f32 },
     Orthographic,
 }
 
@@ -76,7 +75,7 @@ impl ProjectionParameters {
                 Some((
                     half_tan_vertical_fov * viewport_aspect,
                     half_tan_vertical_fov,
-                    ProjectionMode::Perspective,
+                    ProjectionMode::Perspective { near: p.near },
                 ))
             },
             Projection::Orthographic(o) => Some((
@@ -97,8 +96,8 @@ impl ProjectionParameters {
 
 /// Projects a world-space point to normalized screen coordinates.
 ///
-/// Returns `(normalized_x, normalized_y, depth)` or `None` if the point is behind the camera
-/// (perspective only — orthographic points are always valid).
+/// Returns `(normalized_x, normalized_y, depth)` or `None` if the point is at or behind the near
+/// plane (perspective only — orthographic points are always valid).
 pub(in crate::fit) fn project_point(
     point: Vec3,
     camera: &ProjectionBasis,
@@ -107,7 +106,7 @@ pub(in crate::fit) fn project_point(
     let relative = point - *camera.position;
     let depth = relative.dot(camera.forward);
     let is_visible = match projection_mode {
-        ProjectionMode::Perspective => depth > MIN_VISIBLE_DEPTH,
+        ProjectionMode::Perspective { near } => depth > near,
         ProjectionMode::Orthographic => true,
     };
     if !is_visible {
@@ -117,7 +116,7 @@ pub(in crate::fit) fn project_point(
     let y = relative.dot(camera.up);
     let (normalized_x, normalized_y) = match projection_mode {
         ProjectionMode::Orthographic => (x, y),
-        ProjectionMode::Perspective => (x / depth, y / depth),
+        ProjectionMode::Perspective { .. } => (x / depth, y / depth),
     };
     Some((normalized_x, normalized_y, depth))
 }
@@ -192,7 +191,7 @@ pub(in crate::fit) struct ScreenSpaceBounds {
 
 impl ScreenSpaceBounds {
     /// Projects world-space points to normalized screen space and computes margins.
-    /// Returns `None` if any point is behind the camera (perspective only).
+    /// Returns `None` if any point is at or behind the near plane (perspective only).
     #[allow(
         clippy::similar_names,
         reason = "min/max pairs per axis follow a consistent naming pattern"

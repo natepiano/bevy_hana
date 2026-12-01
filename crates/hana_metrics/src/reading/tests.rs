@@ -16,7 +16,7 @@ use crate::Freshness;
 use crate::GaugeSemantics;
 use crate::ManualRunClock;
 use crate::MeasurementCadence;
-use crate::MeasurementFailure;
+use crate::MeasurementError;
 use crate::MetricDefinition;
 use crate::MetricLookup;
 use crate::MetricNumber;
@@ -170,7 +170,7 @@ fn reading_capacity_overflow_is_incomplete_until_the_lost_sample_expires()
     assert!(matches!(
         test_support::read(&mut app, &subscription, &selection)?,
         MetricReading::Unavailable(UnavailableReason::Incomplete(
-            MeasurementFailure::CapacityLoss
+            MeasurementError::CapacityLoss
         ))
     ));
     app.world()
@@ -229,7 +229,7 @@ fn reading_retention_shrink_records_loss_inside_a_trailing_window() -> Result<()
     assert!(matches!(
         test_support::read(&mut app, &narrow_subscription, &narrow)?,
         MetricReading::Unavailable(UnavailableReason::Incomplete(
-            MeasurementFailure::CapacityLoss
+            MeasurementError::CapacityLoss
         ))
     ));
     Ok(())
@@ -339,7 +339,7 @@ fn reading_cumulative_totals_keep_nonzero_baselines_equal_samples_and_source_res
     assert!(matches!(
         test_support::read(&mut app, &subscription, &latest)?,
         MetricReading::Unavailable(UnavailableReason::Incomplete(
-            MeasurementFailure::FallingTotalInEpoch
+            MeasurementError::FallingTotalInEpoch
         ))
     ));
     for total in [7, 12] {
@@ -458,7 +458,7 @@ fn reading_unavailable_precedence_does_not_leak_values_or_acquire_demand()
     assert!(matches!(
         test_support::read(&mut app, &subscription, &selection)?,
         MetricReading::Unavailable(UnavailableReason::Incomplete(
-            MeasurementFailure::NonFiniteValue
+            MeasurementError::NonFiniteValue
         ))
     ));
     Ok(())

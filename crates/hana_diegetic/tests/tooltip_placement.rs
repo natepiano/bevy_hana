@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use bevy::camera::OrthographicProjection;
 use bevy::camera::PerspectiveProjection;
 use bevy::camera::Projection;
 use bevy::camera::RenderTarget;
@@ -24,6 +25,7 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::transform::TransformPlugin;
 use bevy::window::PrimaryWindow;
 use bevy::window::WindowRef;
+use hana_diegetic::AlignX;
 use hana_diegetic::Anchor;
 use hana_diegetic::Border;
 use hana_diegetic::ClearWidgetFocus;
@@ -43,11 +45,15 @@ use hana_diegetic::PanelWidgetReader;
 use hana_diegetic::Pt;
 use hana_diegetic::Px;
 use hana_diegetic::RequestWidgetFocus;
+use hana_diegetic::Sizing;
+use hana_diegetic::TOOLTIP_SHADOW_EXTENT;
 use hana_diegetic::Text;
 use hana_diegetic::TextStyle;
 use hana_diegetic::TextWrap;
 use hana_diegetic::Tooltip;
+use hana_diegetic::TooltipCardOccupiedRegions;
 use hana_diegetic::TooltipShown;
+use hana_diegetic::Unit;
 use hana_valence::AnchorFrame;
 use hana_valence::AnchorPose;
 use hana_valence::AnchorSite;
@@ -308,6 +314,62 @@ fn authored_clock_tooltip_fallback_clears_its_button_and_label() {
         body.max.y < button.min.y,
         "below cannot fit; use above: {body:?} {button:?}"
     );
+
+    let mut narrow_card = narrow_clock_tooltip_scene();
+    let card = narrow_card.bounds(narrow_card.host);
+    let widths = measure_reflow_widths(&mut narrow_card);
+    let shadow = TOOLTIP_SHADOW_EXTENT.painted_reach(Unit::Pixels.to_points().recip());
+    assert!(
+        widths
+            .first()
+            .is_some_and(|width| (95.0..=105.0).contains(&(width + 2.0 * shadow.sides))),
+        "the natural footprint must be about 100 px: {widths:?}"
+    );
+    assert!(
+        first_narrowed_width(&widths)
+            .is_some_and(|width| 2.0f32.mul_add(shadow.sides, width) <= card.width()),
+        "the tooltip must reflow within the 80 px card: {widths:?}"
+    );
+    narrow_card.assert_painted_inside(card, "narrow Clock card");
+}
+
+fn narrow_clock_tooltip_scene() -> Scene {
+    let view = Vec2::new(300.0, 240.0);
+    let card = Rect::from_center_size(view * 0.5, Vec2::new(80.0, 160.0));
+    let size = card.size();
+    let mut tooltip = Tooltip::new(El::column())
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(10.0))
+        .ink_padding(Px(0.0))
+        .source_anchor(Anchor::TopCenter)
+        .target_anchor(Anchor::BottomCenter);
+    tooltip.text("one two six aa");
+    let mut tree = LayoutBuilder::new(Px(size.x), Px(size.y));
+    tree.with(
+        El::column()
+            .size(Px(size.x), Px(size.y))
+            .align_x(AlignX::Center),
+        |column| {
+            column.with(El::new().size(Px(1.0), Px(36.0)), |_| {});
+            column.with(
+                El::new()
+                    .size(Px(32.0), Px(16.0))
+                    .button("control")
+                    .tooltip(tooltip),
+                |button| {
+                    button.text("Clock");
+                },
+            );
+        },
+    );
+    let mut scene = orthographic_card_scene(view, card, tree.build());
+    let card = Rect::from_center_size(Vec2::ZERO, size);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.control)
+        .insert(TooltipCardOccupiedRegions::new(scene.host, card, Vec::new()).inside_only());
+    scene
 }
 
 #[test]
@@ -477,6 +539,20 @@ fn a_scene_mesh_between_camera_and_preferred_side_forces_a_flip() {
 
 #[test]
 fn words_reflow_to_a_narrower_side_and_still_fit_vertically() {
+    let mut beside_row = adjacent_card_reflow_scene();
+    let target = beside_row.bounds(beside_row.host);
+    let widths = measure_reflow_widths(&mut beside_row);
+    let first_narrowed = first_narrowed_width(&widths).expect("the adjacent tooltip must reflow");
+    assert!(
+        first_narrowed <= target.min.x - MARGIN + 1.0,
+        "first reflow must fit beside the target: widths={widths:?}, target={target:?}"
+    );
+    let tip = beside_row.assert_visible_inside_view();
+    assert!(
+        tip.max.x <= target.min.x && tip.width() > 25.0,
+        "reflow must use the room beside the target: help={tip:?}, target={target:?}"
+    );
+
     let mut declaration = Tooltip::new(El::new()).show_after(Duration::ZERO);
     declaration.text(
         Text::new("alpha beta gamma delta ".repeat(50), TextStyle::new(18.0)).wrap(TextWrap::Words),
@@ -491,6 +567,373 @@ fn words_reflow_to_a_narrower_side_and_still_fit_vertically() {
         tip.height() > wide_bounds.height() + 0.25,
         "reflow should make the narrow tooltip taller: wide={wide_bounds:?}, narrow={tip:?}"
     );
+
+    assert_corner_reflow_respects_the_gap_limit();
+
+    let mut right = right_obstacle_clamp_scene();
+    let mut above = above_clamp_scene();
+    let failed_widths = [
+        (
+            "right obstacle slide",
+            measure_reflow_widths(&mut right),
+            150.0..=158.0,
+        ),
+        (
+            "free world tooltip above",
+            measure_reflow_widths(&mut above),
+            130.0..=140.0,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, widths, expected)| {
+        !widths
+            .first()
+            .is_some_and(|width| (160.0..178.0).contains(width))
+            || !first_narrowed_width(widths).is_some_and(|width| expected.contains(&width))
+    })
+    .collect::<Vec<_>>();
+    assert!(
+        failed_widths.is_empty(),
+        "Y clamp cases must reflow: {failed_widths:?}"
+    );
+    let right_paint = right.assert_painted_inside(right.placement_area(), "right obstacle slide");
+    assert!(
+        right_paint.min.x > right.bounds(right.host).max.x && right_paint.min.y >= 57.5,
+        "the clamped paint must clear the control: {right_paint:?}"
+    );
+    let above_paint =
+        above.assert_painted_inside(above.placement_area(), "free world tooltip above");
+    assert!(
+        above_paint.max.y < above.bounds(above.host).min.y && above_paint.max.x <= 190.0,
+        "the clamped paint must clear the target and overlay: {above_paint:?}"
+    );
+
+    let mut tilted = tilted_reflow_scene();
+    let widths = measure_reflow_widths(&mut tilted);
+    assert!(
+        first_narrowed_width(&widths).is_some(),
+        "the tilted tooltip must reflow: {widths:?}"
+    );
+    assert!(
+        widths
+            .last_chunk::<3>()
+            .is_some_and(|[first, second, third]| {
+                (first - second).abs() < 0.01 && (second - third).abs() < 0.01
+            }),
+        "the tilted tooltip width must settle: {widths:?}"
+    );
+    let painted = tilted.assert_painted_inside(tilted.placement_area(), "tilted reflow");
+    assert!(
+        painted.min.x >= tilted.bounds(tilted.host).max.x && painted.max.x <= 175.0,
+        "the tilted paint must clear the target and floating panel: {painted:?}"
+    );
+
+    assert_rising_right_reflow_uses_a_placeable_width();
+}
+
+fn assert_corner_reflow_respects_the_gap_limit() {
+    // The first row starts outside the gap limit. Rounding moves the second row outside it.
+    for (name, target_bottom, tangent_gap) in [
+        ("corner gap before rounding", 113.0, 0.4),
+        ("tangent gap grows after rounding", 112.59, 0.01),
+    ] {
+        let mut corner = adjacent_card_corner_reflow_scene(target_bottom, tangent_gap);
+        let widths = measure_reflow_widths(&mut corner);
+        assert!(
+            widths
+                .first()
+                .is_some_and(|width| (200.0..268.0).contains(width)),
+            "{name}: the natural width must stay below the viewport cap: {widths:?}"
+        );
+        assert!(
+            first_narrowed_width(&widths).is_none_or(|width| width <= 125.0),
+            "{name}: the 4 px limit must exclude the right-side width: {widths:?}"
+        );
+    }
+}
+
+fn measure_reflow_widths(scene: &mut Scene) -> Vec<f32> {
+    scene.app.world_mut().trigger(RequestWidgetFocus {
+        window: scene.window,
+        widget: scene.control,
+    });
+    let mut widths = Vec::new();
+    for _ in 0..10 {
+        scene.app.update();
+        if scene
+            .app
+            .world()
+            .get::<DiegeticPanel>(scene.tooltip)
+            .is_some_and(|panel| panel.width() > 0.0)
+        {
+            widths.push(scene.bounds(scene.tooltip).width());
+        }
+    }
+    widths
+}
+
+fn first_narrowed_width(widths: &[f32]) -> Option<f32> {
+    widths
+        .windows(2)
+        .find(|pair| pair[1] < pair[0] - 1.0)
+        .map(|pair| pair[1])
+}
+
+fn orthographic_adjacent_card_scene(view: Vec2, target: Rect, tooltip: Tooltip) -> Scene {
+    let size = target.size();
+    let mut scene = orthographic_tooltip_scene(view, target, tooltip);
+    let card = Rect::from_center_size(Vec2::ZERO, size);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.control)
+        .insert(TooltipCardOccupiedRegions::new(scene.host, card, Vec::new()).beside_target(&[]));
+    scene.app.update();
+    scene
+}
+
+fn orthographic_tooltip_scene(view: Vec2, target: Rect, tooltip: Tooltip) -> Scene {
+    let size = target.size();
+    let mut tree = LayoutBuilder::new(Px(size.x), Px(size.y));
+    tree.with(
+        El::new()
+            .size(Px(size.x), Px(size.y))
+            .button("control")
+            .tooltip(tooltip),
+        |_| {},
+    );
+    orthographic_card_scene(view, target, tree.build())
+}
+
+fn orthographic_card_scene(view: Vec2, bounds: Rect, tree: LayoutTree) -> Scene {
+    let size = bounds.size();
+    let host = DiegeticPanel::world()
+        .size(Px(size.x), Px(size.y))
+        .anchor(Anchor::Center)
+        .world_width(size.x)
+        .with_tree(tree)
+        .build()
+        .expect("orthographic card host");
+    let centre = bounds.center() - view * 0.5;
+    let pose = Transform::from_xyz(centre.x, -centre.y, 0.0);
+    let mut scene = Scene::with_host(view, pose, host);
+    let mut projection = Projection::Orthographic(OrthographicProjection::default_3d());
+    projection.update(view.x, view.y);
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Camera>(scene.camera)
+        .expect("camera")
+        .computed
+        .clip_from_view = projection.get_clip_from_view();
+    scene
+}
+
+fn add_floating_panel(scene: &mut Scene, bounds: Rect) {
+    let size = bounds.size();
+    let centre = bounds.center();
+    let panel = DiegeticPanel::screen()
+        .size(Px(size.x), Px(size.y))
+        .anchor(Anchor::Center)
+        .screen_position(centre.x, centre.y)
+        .window_entity(scene.window)
+        .camera_order(1)
+        .with_tree(LayoutBuilder::new(size.x, size.y).build())
+        .build()
+        .expect("floating overlay");
+    scene.app.world_mut().spawn(panel);
+    scene.app.update();
+}
+
+fn right_obstacle_clamp_scene() -> Scene {
+    let view = Vec2::new(210.0, 100.0);
+    let target = Rect::new(8.0, 8.0, 27.0, 80.0);
+    let obstacle = Rect::new(27.0, 0.0, view.x, 57.5);
+    let tooltip = clamp_reflow_tooltip()
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    let mut scene = orthographic_adjacent_card_scene(view, target, tooltip);
+    let size = obstacle.size();
+    let mut tree = LayoutBuilder::new(Px(size.x), Px(size.y));
+    tree.with(
+        El::new()
+            .size(Px(size.x), Px(size.y))
+            .button("row control")
+            .background(Color::WHITE),
+        |_| {},
+    );
+    let panel = DiegeticPanel::world()
+        .size(Px(size.x), Px(size.y))
+        .anchor(Anchor::Center)
+        .world_width(size.x)
+        .with_tree(tree.build())
+        .build()
+        .expect("row control panel");
+    let offset = obstacle.center() - target.center();
+    scene.app.world_mut().spawn((
+        panel,
+        ChildOf(scene.control),
+        Transform::from_xyz(offset.x, -offset.y, 0.0),
+        InheritedVisibility::VISIBLE,
+    ));
+    scene.app.update();
+    scene
+}
+
+fn above_clamp_scene() -> Scene {
+    let view = Vec2::new(210.0, 100.0);
+    let target = Rect::new(8.0, 70.0, 202.0, 90.0);
+    let tooltip = clamp_reflow_tooltip()
+        .source_anchor(Anchor::BottomCenter)
+        .target_anchor(Anchor::TopCenter)
+        .offset(PanelAnchorOffset::new(Px(0.0), Px(-44.0)));
+    let mut scene = orthographic_tooltip_scene(view, target, tooltip);
+    add_floating_panel(&mut scene, Rect::new(190.0, 0.0, view.x, 46.0));
+    scene
+}
+
+fn tilted_reflow_scene() -> Scene {
+    let view = Vec2::new(240.0, 100.0);
+    let target = Rect::from_center_size(Vec2::new(40.0, 50.0), Vec2::new(28.0, 80.0));
+    let mut tooltip = Tooltip::new(El::column().size(Px(180.0), Px(14.0)))
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(5.0))
+        .ink_padding(Px(0.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    tooltip.text("word word word word word word word");
+    let mut scene = orthographic_tooltip_scene(view, target, tooltip);
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Transform>(scene.host)
+        .expect("host transform")
+        .rotation = Quat::from_rotation_z(30.0_f32.to_radians());
+    add_floating_panel(&mut scene, Rect::new(175.0, 0.0, view.x, view.y));
+    scene
+}
+
+fn assert_rising_right_reflow_uses_a_placeable_width() {
+    let view = Vec2::new(160.0, 100.0);
+    let target = Rect::from_center_size(Vec2::new(20.0, 11.0), Vec2::splat(12.0));
+    let mut tooltip = Tooltip::new(El::column().size(Px(100.0), Px(14.0)))
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(5.0))
+        .ink_padding(Px(0.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight)
+        .offset(PanelAnchorOffset::new(Px(2.0), Px(0.0)));
+    tooltip.text("word word");
+    let mut scene = orthographic_tooltip_scene(view, target, tooltip);
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Transform>(scene.host)
+        .expect("host transform")
+        .rotation = Quat::from_rotation_z(30.0_f32.to_radians());
+    // The right panel limits the body to about 40 px. The lower panel blocks the fallback.
+    add_floating_panel(&mut scene, Rect::new(99.0, 0.0, view.x, view.y));
+    add_floating_panel(&mut scene, Rect::new(5.0, 21.0, 20.0, view.y));
+
+    let widths = measure_reflow_widths(&mut scene);
+    assert!(
+        widths
+            .first()
+            .is_some_and(|width| (90.0..100.0).contains(width)),
+        "the rising tooltip must start at its natural width: {widths:?}"
+    );
+    assert!(
+        first_narrowed_width(&widths).is_none() || scene.shown_count() != 0,
+        "the rising tooltip must reveal at the selected width: {widths:?}"
+    );
+    if scene.shown_count() != 0 {
+        let painted = scene.assert_painted_inside(scene.placement_area(), "rising reflow");
+        let target = scene.bounds(scene.host);
+        assert!(
+            painted.intersect(target).is_empty(),
+            "the rising paint must clear the target: {painted:?}, {target:?}"
+        );
+    }
+}
+
+fn clamp_reflow_tooltip() -> Tooltip {
+    let mut tooltip = Tooltip::new(El::column().height(Sizing::Fixed(Px(14.0).into())))
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(5.0))
+        .ink_padding(Px(0.0));
+    tooltip.text("word ".repeat(11).trim_end());
+    tooltip
+}
+
+fn adjacent_card_corner_reflow_scene(target_bottom: f32, tangent_gap: f32) -> Scene {
+    let view = Vec2::new(300.0, 256.0);
+    let target = Rect::new(40.0, target_bottom - 20.0, 90.0, target_bottom);
+    let height = 60.0;
+    let shadow = TOOLTIP_SHADOW_EXTENT.painted_reach(Unit::Pixels.to_points().recip());
+    let mut tooltip = Tooltip::new(El::column().height(Sizing::Fixed(Px(height).into())))
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(10.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight)
+        .offset(PanelAnchorOffset::new(
+            Px(3.99 + shadow.sides),
+            Px(tangent_gap + shadow.above + f32::midpoint(target.height(), height)),
+        ));
+    tooltip.text("unit unit unit unit unit unit unit unit");
+    let mut scene = orthographic_adjacent_card_scene(view, target, tooltip);
+    add_floating_panel(&mut scene, Rect::new(90.5, 0.0, view.x, target.max.y));
+    add_floating_panel(&mut scene, Rect::new(0.0, 115.0, target.max.x, view.y));
+    scene
+}
+
+fn adjacent_card_reflow_scene() -> Scene {
+    let view = Vec2::new(300.0, 100.0);
+    let world_per_pixel = 10.0 * (PerspectiveProjection::default().fov * 0.5).tan() / view.y;
+    let target_x = 70.0;
+    let position = Vec3::new(view.x.mul_add(-0.5, target_x) * world_per_pixel, 0.0, 0.0);
+    let mut tooltip = Tooltip::new(El::column())
+        .show_after(Duration::ZERO)
+        .with_label_size(Pt(18.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    tooltip.with(El::new().size(Pt(1.0), Pt(50.0)), |_| {});
+    tooltip.text("alpha beta gamma delta ".repeat(4));
+    let mut scene = Scene::with_view(view, position, tooltip);
+    let target = scene.bounds(scene.host);
+    let row_end = 142.0;
+    let row_width = row_end - target.max.x;
+    let mut tree = LayoutBuilder::new(Pt(row_width), Pt(target.height()));
+    tree.with(
+        El::new()
+            .size(Pt(row_width), Pt(target.height()))
+            .button("row control")
+            .background(Color::WHITE),
+        |_| {},
+    );
+    let row_control = DiegeticPanel::world()
+        .size(Pt(row_width), Pt(target.height()))
+        .world_width(row_width * world_per_pixel)
+        .anchor(Anchor::Center)
+        .with_tree(tree.build())
+        .build()
+        .expect("row control panel");
+    let row_x = (f32::midpoint(target.max.x, row_end) - target.center().x) * world_per_pixel;
+    scene.app.world_mut().spawn((
+        row_control,
+        ChildOf(scene.control),
+        Transform::from_xyz(row_x, 0.0, 0.0),
+        InheritedVisibility::VISIBLE,
+    ));
+    let card = Rect::from_center_size(Vec2::ZERO, Vec2::new(0.8, 0.4));
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.control)
+        .insert(TooltipCardOccupiedRegions::new(scene.host, card, Vec::new()).beside_target(&[]));
+    scene.screen_panel(Anchor::TopCenter, Vec2::new(view.x, 20.0));
+    // Keep room for the wrapped text and its shadow beside the target.
+    scene.screen_panel(Anchor::BottomCenter, Vec2::new(view.x, 16.0));
+    scene
 }
 
 #[test]
@@ -763,6 +1206,47 @@ fn orbiting_after_reveal_does_not_move_or_reveal_the_tooltip_again() {
         scene.app.world().get::<Visibility>(scene.tooltip),
         Some(&Visibility::Inherited)
     );
+}
+
+#[test]
+fn rotating_revealed_world_help_preserves_its_pose_during_view_changes() {
+    let mut scene = Scene::new(Vec3::ZERO, sized_tooltip(60.0, 20.0));
+    scene.show();
+    scene.assert_visible_inside_view();
+    let rotation = Quat::from_rotation_z(0.35);
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.tooltip)
+        .insert(AnchorPose {
+            rotation: hana_valence::Orientation::try_from(rotation).expect("valid rotation"),
+            ..default()
+        });
+    scene.app.update();
+    let turned = *scene
+        .app
+        .world()
+        .get::<GlobalTransform>(scene.tooltip)
+        .expect("turned tooltip pose");
+    assert!(turned.rotation().abs_diff_eq(rotation, 1e-5));
+
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Transform>(scene.camera)
+        .expect("camera transform")
+        .translation
+        .x += 2.5;
+    for _ in 0..4 {
+        scene.app.update();
+    }
+    let after = scene
+        .app
+        .world()
+        .get::<GlobalTransform>(scene.tooltip)
+        .expect("tooltip pose after the camera moves");
+    assert_eq!(after, &turned);
+    assert_eq!(scene.shown_count(), 1);
 }
 
 #[test]
@@ -1058,6 +1542,28 @@ fn world_reflows_into_room_before_far_floating_panel() {
         "tooltip overlaps floating panel: {tip:?}"
     );
     assert!(tip.width() > 100.0, "tooltip did not use the gap: {tip:?}");
+
+    let view = Vec2::splat(200.0);
+    let target = Rect::new(25.0, 95.0, 75.0, 105.0);
+    let mut tooltip = Tooltip::new(El::column())
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(11.0))
+        .ink_padding(Px(0.0))
+        .source_anchor(Anchor::BottomCenter)
+        .target_anchor(Anchor::TopCenter);
+    tooltip.text("unit unit unit unit unit");
+    let mut beside_panel = orthographic_adjacent_card_scene(view, target, tooltip);
+    add_floating_panel(&mut beside_panel, Rect::new(92.0, 0.0, 112.0, view.y));
+    let widths = measure_reflow_widths(&mut beside_panel);
+    assert!(
+        first_narrowed_width(&widths).is_some_and(|width| (35.0..=52.0).contains(&width)),
+        "reflow must preserve the room at the authored center: {widths:?}"
+    );
+    let tip = beside_panel.assert_visible_inside_view();
+    assert!(
+        tip.max.x < 92.0,
+        "reflow covers the floating panel: {tip:?}"
+    );
 }
 
 #[test]

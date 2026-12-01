@@ -578,8 +578,7 @@ where
 {
     world
         .get::<Source::RelationshipTarget>(entity)
-        .map(|target| target.iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|target| target.iter().collect())
 }
 
 fn retarget_source<Source>(world: &mut World, source: Entity, replacement: Entity)
@@ -612,8 +611,7 @@ fn preserve_registered_role_relationships(
         .insert(role.clone());
     let repairs = world
         .get_resource::<RiggingRoleRelationshipRepairs>()
-        .map(|repairs| repairs.0.clone())
-        .unwrap_or_default();
+        .map_or_default(|repairs| repairs.0.clone());
     let lost = repairs
         .into_iter()
         .flat_map(|repair| {
@@ -6166,8 +6164,7 @@ mod tests {
     fn resolved_binding_entities(world: &World, device: Entity) -> Vec<Entity> {
         world
             .get::<ResolvedBindings>(device)
-            .map(|resolved_bindings| resolved_bindings.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|resolved_bindings| resolved_bindings.iter().collect())
     }
 
     #[test]

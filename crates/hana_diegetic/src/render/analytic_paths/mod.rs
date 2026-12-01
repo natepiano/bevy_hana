@@ -13,12 +13,9 @@ mod geometry;
 mod material;
 mod packing;
 
-use std::collections::HashSet;
-
 pub use after_oit_resolve::PostOitResolveText3d;
 use after_oit_resolve::PostOitResolveTextPlugin;
 pub(crate) use atlas::AtlasPublication;
-pub(crate) use atlas::AtlasPublicationError;
 pub(crate) use atlas::AtlasState;
 pub(crate) use atlas::PathAtlas;
 pub(crate) use batching::GeometryDirty;
@@ -31,24 +28,11 @@ pub(crate) use batching::analytic_material_slot_candidate;
 pub(crate) use batching::path_render_record_relative_to_first_draw_order_index;
 use bevy::asset::load_internal_asset;
 use bevy::pbr::MaterialPlugin;
-use bevy::pbr::SpecializedMaterialPipelineCache;
-use bevy::pbr::SpecializedPrepassMaterialPipelineCache;
-use bevy::pbr::SpecializedShadowMaterialPipelineCache;
 use bevy::prelude::AlphaMode;
 use bevy::prelude::App;
 use bevy::prelude::Handle;
-use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Plugin;
-use bevy::prelude::Res;
-use bevy::prelude::ResMut;
-use bevy::prelude::Resource;
 use bevy::prelude::Shader;
-use bevy::prelude::resource_equals;
-use bevy::render::Render;
-use bevy::render::RenderApp;
-use bevy::render::RenderSystems;
-use bevy::render::render_resource::CachedPipelineState;
-use bevy::render::render_resource::PipelineCache;
 use bevy::render::render_resource::RenderPipelineDescriptor;
 use bevy::render::storage::ShaderBuffer;
 pub(crate) use geometry::Bounds;
@@ -130,53 +114,6 @@ pub(crate) struct PathAtlasHandles {
 
 pub(super) struct AnalyticPathPlugin;
 
-/// Whether the render world's first frame has waited for its analytic-path
-/// pipelines. Only that frame waits, so its text and shapes draw; every later
-/// frame runs without waiting, and a pipeline queued later compiles in the
-/// background while Bevy skips its items.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FirstFrameWait {
-    #[default]
-    Pending,
-    Done,
-}
-
-// Bevy queues render pipelines in this same Render set. Process that queue
-// here so every visible analytic-path pipeline has a task, then wait only for
-// those tasks before the first frame is submitted: text, shapes and their
-// shadows draw on the first frame. Bevy's own queue system can safely process
-// the now-empty queue again.
-fn wait_for_first_frame_analytic_path_pipelines(
-    mut pipeline_cache: ResMut<PipelineCache>,
-    main_pass: Res<SpecializedMaterialPipelineCache>,
-    prepass: Res<SpecializedPrepassMaterialPipelineCache>,
-    shadow: Res<SpecializedShadowMaterialPipelineCache>,
-    mut first_frame_wait: ResMut<FirstFrameWait>,
-) {
-    *first_frame_wait = FirstFrameWait::Done;
-    pipeline_cache.process_queue();
-    let main_pass_ids = main_pass.values().flat_map(|view| view.values().copied());
-    let prepass_ids = prepass
-        .values()
-        .flat_map(|view| view.values().map(|&(_, id, _)| id));
-    let shadow_ids = shadow
-        .values()
-        .flat_map(|view| view.values().map(|&(id, _, _)| id));
-    let compiling: HashSet<_> = main_pass_ids
-        .chain(prepass_ids)
-        .chain(shadow_ids)
-        .filter(|id| {
-            matches!(
-                pipeline_cache.get_render_pipeline_state(*id),
-                CachedPipelineState::Creating(_)
-            ) && draws_analytic_paths(pipeline_cache.get_render_pipeline_descriptor(*id))
-        })
-        .collect();
-    for id in compiling {
-        pipeline_cache.block_on_render_pipeline(id);
-    }
-}
-
 /// Whether a pipeline draws analytic paths: text runs, and the panel shapes
 /// that share their shaders.
 ///
@@ -211,25 +148,26 @@ impl Plugin for AnalyticPathPlugin {
         );
         app.add_plugins(MaterialPlugin::<PathExtendedMaterial>::default());
         app.add_plugins(PostOitResolveTextPlugin);
-        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.init_resource::<FirstFrameWait>().add_systems(
-                Render,
-                wait_for_first_frame_analytic_path_pipelines
-                    .run_if(resource_equals(FirstFrameWait::Pending))
-                    .in_set(RenderSystems::Render)
-                    .before(bevy::render::renderer::render_system),
-            );
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
     use bevy::prelude::AssetPlugin;
     use bevy::prelude::Assets;
     use bevy::prelude::MinimalPlugins;
+    use bevy::render::Render;
+    use bevy::render::RenderApp;
+    use bevy::render::RenderSystems;
+    use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+    use bevy::render::render_resource::CachedPipelineState;
+    use bevy::render::render_resource::CachedRenderPipelineId;
     use bevy::render::render_resource::FragmentState;
+    use bevy::render::render_resource::PipelineCache;
     use bevy::render::render_resource::VertexState;
+    use bevy::window::ExitCondition;
+    use bevy::winit::WinitPlugin;
 
     use super::*;
 
@@ -243,6 +181,75 @@ mod tests {
         let shaders = app.world().resource::<Assets<Shader>>();
         assert!(shaders.contains(ANALYTIC_PATH_SHADER_HANDLE.id()));
         assert!(shaders.contains(ANALYTIC_PATH_VERTEX_PULL_SHADER_HANDLE.id()));
+    }
+
+    #[test]
+    fn first_analytic_frame_leaves_compilation_to_the_renderer_queue() -> Result<(), String> {
+        use bevy::prelude::*;
+
+        #[derive(Resource)]
+        struct UncompiledPath(CachedRenderPipelineId);
+        fn queue_path(mut commands: Commands, cache: Res<PipelineCache>) {
+            commands.insert_resource(UncompiledPath(cache.queue_render_pipeline(
+                RenderPipelineDescriptor {
+                    vertex: VertexState {
+                        shader: ANALYTIC_PATH_VERTEX_PULL_SHADER_HANDLE,
+                        ..default()
+                    },
+                    ..default()
+                },
+            )));
+        }
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<WinitPlugin>()
+                .disable::<GilrsPlugin>()
+                .disable::<PipelinedRenderingPlugin>(),
+        );
+        // Isolate the analytic plugin's Render work from Bevy's queue processor.
+        // A first frame may enqueue paths; this plugin must perform zero compiler
+        // steps itself, leaving the normal asynchronous queue to service them.
+        app.sub_app_mut(RenderApp)
+            .add_schedule(Schedule::new(Render));
+        app.add_plugins(AnalyticPathPlugin);
+        app.sub_app_mut(RenderApp)
+            .configure_sets(
+                Render,
+                (RenderSystems::Queue, RenderSystems::Render).chain(),
+            )
+            .add_systems(Render, queue_path.in_set(RenderSystems::Queue));
+        // PBR also registers render systems during finish. Keep the isolated
+        // analytic schedule so those unrelated systems cannot enter this probe.
+        let analytic_schedule = app
+            .sub_app_mut(RenderApp)
+            .world_mut()
+            .resource_mut::<Schedules>()
+            .remove(Render)
+            .ok_or("analytic render schedule")?;
+        app.finish();
+        app.cleanup();
+        app.sub_app_mut(RenderApp).add_schedule(analytic_schedule);
+        app.update();
+        let render = app.sub_app(RenderApp).world();
+        let path = render
+            .get_resource::<UncompiledPath>()
+            .ok_or("first render did not queue its path")?;
+        assert!(
+            matches!(
+                render
+                    .resource::<PipelineCache>()
+                    .get_render_pipeline_state(path.0),
+                CachedPipelineState::Queued
+            ),
+            "analytic first-frame work must not synchronously process pending pipelines"
+        );
+        Ok(())
     }
 
     #[test]

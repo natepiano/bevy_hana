@@ -23,12 +23,13 @@ use crate::fit::geometry;
 use crate::fit::geometry::FitAnchor;
 use crate::fit::geometry::FitError;
 use crate::fit::geometry::FitMeshQuery;
+use crate::fit::geometry::FitNearPlane;
 use crate::fit::geometry::FitSolution;
 use crate::fit::geometry::FitViewportInsets;
 
 /// The camera family a facade request prepares through.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum HigherCameraRequestController {
+pub(in crate::fit) enum HigherCameraRequestController {
     Orbit,
     FreeFlight,
 }
@@ -121,24 +122,25 @@ pub(super) fn finish_higher_camera_request_preparation(
 }
 
 /// Parameters for a fit calculation request.
-pub(super) struct FitRequest<'a> {
-    pub(super) context:         &'a str,
-    pub(super) bounds:          &'a FitBoundsSource,
-    pub(super) target:          Entity,
-    pub(super) yaw:             f32,
-    pub(super) pitch:           f32,
-    pub(super) margin:          f32,
-    pub(super) anchor:          FitAnchor,
-    pub(super) offset_px:       Vec2,
-    pub(super) viewport_insets: FitViewportInsets,
-    pub(super) projection:      &'a Projection,
-    pub(super) camera:          &'a Camera,
+pub(in crate::fit) struct FitRequest<'a> {
+    pub(in crate::fit) controller:      HigherCameraRequestController,
+    pub(in crate::fit) context:         &'a str,
+    pub(in crate::fit) bounds:          &'a FitBoundsSource,
+    pub(in crate::fit) target:          Entity,
+    pub(in crate::fit) yaw:             f32,
+    pub(in crate::fit) pitch:           f32,
+    pub(in crate::fit) margin:          f32,
+    pub(in crate::fit) anchor:          FitAnchor,
+    pub(in crate::fit) offset_px:       Vec2,
+    pub(in crate::fit) viewport_insets: FitViewportInsets,
+    pub(in crate::fit) projection:      &'a Projection,
+    pub(in crate::fit) camera:          &'a Camera,
 }
 
 /// Shared fit preparation used by fit-family facade observers.
 /// Measures the hierarchy or reads request-owned world bounds, then solves for
 /// the requested camera orientation.
-pub(super) fn prepare_fit_for_target(
+pub(in crate::fit) fn prepare_fit_for_target(
     request: &FitRequest,
     mesh_query: &FitMeshQuery,
     children_query: &Query<&Children>,
@@ -187,6 +189,10 @@ pub(super) fn prepare_fit_for_target(
         request.offset_px,
         request.viewport_insets,
         request.projection,
+        match request.controller {
+            HigherCameraRequestController::Orbit => FitNearPlane::OrbitRadius,
+            HigherCameraRequestController::FreeFlight => FitNearPlane::Fixed,
+        },
         request.camera,
     )
     .map_err(|error| {

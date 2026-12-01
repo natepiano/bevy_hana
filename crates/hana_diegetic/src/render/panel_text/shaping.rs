@@ -26,6 +26,7 @@ use crate::constants::MILLISECONDS_PER_SECOND;
 use crate::layout::Anchor;
 use crate::layout::BoundingBox;
 use crate::layout::ShapedTextCache;
+use crate::layout::TextInkMeasurement;
 use crate::layout::TextStyle;
 use crate::panel::DiegeticPerfStats;
 use crate::panel::FrameWork;
@@ -218,7 +219,7 @@ fn build_panel_text(
     }
 
     let run_start = Instant::now();
-    let anchor = panel_layout_anchor(placement);
+    let anchor = panel_ink_anchor(placement, text, config, font_registry);
     let prepared = match backend.prepare_positioned_run_with_scale(
         &positioned_glyphs,
         anchor,
@@ -271,6 +272,22 @@ fn panel_layout_anchor(placement: &QuadPlacement) -> Vec2 {
         placement.anchor.x / placement.scale.x - placement.bounds.x,
         placement.anchor.y / placement.scale.y - placement.bounds.y,
     )
+}
+
+fn panel_ink_anchor(
+    placement: &QuadPlacement,
+    text: &str,
+    config: &TextStyle,
+    registry: &FontRegistry,
+) -> Vec2 {
+    let mut anchor = panel_layout_anchor(placement);
+    if config.aligns_panel_ink()
+        && let Ok(TextInkMeasurement::Visible(ink)) =
+            registry.measure_ink(text, &config.as_measure())
+    {
+        anchor.x -= config.panel_ink_offset(ink, placement.bounds.width);
+    }
+    anchor
 }
 
 fn panel_clip_rect_local(
@@ -350,6 +367,82 @@ fn drawn_text_bounds(
 )]
 mod bounds_tests {
     use super::*;
+    use crate::layout::TextAlign;
+
+    #[test]
+    fn panel_ink_alignment_moves_glyphs_without_moving_the_layout_frame() -> Result<(), String> {
+        let registry = FontRegistry::new().expect("embedded fonts");
+        let placement = QuadPlacement {
+            bounds:    BoundingBox {
+                x:      12.0,
+                y:      7.0,
+                width:  200.0,
+                height: 40.0,
+            },
+            scale:     Vec2::splat(0.008),
+            anchor:    Vec2::new(0.3, 0.2),
+            clip_rect: None,
+        };
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let authored = TextStyle::new(28.0).with_align(align);
+            let advances = authored.for_shaping(Anchor::Center);
+            let ink_edges = authored
+                .with_panel_ink_alignment()
+                .for_shaping(Anchor::Center);
+            assert!(
+                !advances.gating_eq(&ink_edges),
+                "glyph placement must invalidate prepared text"
+            );
+            for text in ["9.99", "10.00", "99.99", "100.00"] {
+                let TextInkMeasurement::Visible(ink) = registry
+                    .measure_ink(text, &advances.as_measure())
+                    .expect("measured glyph ink")
+                else {
+                    return Err("numeric text must have visible ink".into());
+                };
+                let expected_shift = match align {
+                    TextAlign::Left => -ink.left,
+                    TextAlign::Center => (placement.bounds.width - ink.left - ink.right) / 2.0,
+                    TextAlign::Right => placement.bounds.width - ink.right,
+                } * placement.scale.x;
+                let before = prepared_bounds(text, &advances, &placement, &registry);
+                let after = prepared_bounds(text, &ink_edges, &placement, &registry);
+                for (before_edge, after_edge) in
+                    [(before.min(), after.min()), (before.max(), after.max())]
+                {
+                    assert!(
+                        (after_edge.x - before_edge.x - expected_shift).abs() < 1.0e-5,
+                        "{text} {align:?}: glyph edge moved from {before_edge:?} to {after_edge:?}"
+                    );
+                    assert!((after_edge.y - before_edge.y).abs() < 1.0e-5);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepared_bounds(
+        text: &str,
+        style: &TextStyle,
+        placement: &QuadPlacement,
+        registry: &FontRegistry,
+    ) -> Aabb {
+        let (prepared, stats) = build_panel_text(
+            text,
+            style,
+            placement,
+            &mut GlyphCache::default(),
+            registry,
+            &TextShapingContext::default(),
+            &ShapedTextCache::default(),
+            PanelGlyphSource::Plain,
+        );
+        assert_eq!(stats.failed_glyphs, 0);
+        let prepared = prepared.expect("prepared text");
+        drawn_text_bounds(&prepared.prepared, prepared.clip_rect)
+            .expect("visible glyph bounds")
+            .local_aabb()
+    }
 
     #[test]
     fn drawn_bounds_follow_the_prepared_glyph_quads() {

@@ -17,6 +17,7 @@ pub(super) use projection::project_point;
 #[cfg(feature = "fit_overlay")]
 pub(super) use projection::projection_aspect_ratio;
 pub(super) use solve::FitError;
+pub(super) use solve::FitNearPlane;
 pub(super) use solve::FitSolution;
 pub(super) use solve::calculate_fit;
 pub use viewport_insets::FitViewportInsets;

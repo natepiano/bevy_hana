@@ -13,6 +13,8 @@ impl VisualSlotId {
     /// element carrying the widget. Button state presentation writes this slot
     /// and resolved part-element overrides for owned descendant visual recipients.
     pub(crate) const BUTTON_ROOT: Self = Self(u32::MAX);
+    /// Glyph slot authored by [`Button::choice_icon`](crate::Button::choice_icon).
+    pub(crate) const BUTTON_GLYPH: Self = Self(u32::MAX - 12);
     /// Root slot authored by [`El::slider`](crate::El::slider) on the element
     /// carrying the widget. Pointer projection reads its solved content box.
     pub(crate) const SLIDER_ROOT: Self = Self(u32::MAX - 1);

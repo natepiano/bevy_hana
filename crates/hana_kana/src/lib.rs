@@ -25,6 +25,8 @@
 //! ```
 
 #[cfg(feature = "bevy")]
+mod brightness;
+#[cfg(feature = "bevy")]
 mod cascade;
 #[cfg(feature = "bevy")]
 mod easing;
@@ -38,6 +40,8 @@ mod sequence;
 #[cfg(all(feature = "bevy", any(feature = "tween", test)))]
 mod tween;
 
+#[cfg(feature = "bevy")]
+pub use brightness::Brightness;
 #[cfg(feature = "bevy")]
 pub use cascade::CASCADE_DEPTH_LIMIT;
 #[cfg(feature = "bevy")]

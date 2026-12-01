@@ -2,6 +2,8 @@
 
 use std::sync::LazyLock;
 
+use bevy::color::LinearRgba;
+use bevy::color::Luminance;
 use bevy::color::Mix;
 use bevy::prelude::Color;
 use bevy::prelude::Component;
@@ -34,7 +36,14 @@ use crate::Unit;
 static TITLE_FONTS: LazyLock<Result<FontRegistry, FontRegistryError>> =
     LazyLock::new(FontRegistry::new);
 
-const NEUTRAL_HOVER_HINT_LABEL_WEIGHT: f32 = 0.3;
+/// The share of label ink in a hovered key hint.
+const HOVER_HINT_LABEL_WEIGHT: f32 = 0.3;
+/// The default fill retains this share of each accent channel to preserve its hue.
+const DEFAULT_FILL_ACCENT_WEIGHT: f32 = 0.78;
+/// The contrast target leaves room for partial glyph coverage.
+const HINT_CONTRAST_TARGET: f32 = 4.9;
+/// The luminance offset in the contrast ratio.
+const CONTRAST_LUMINANCE_OFFSET: f32 = 0.05;
 
 fn title_cap_ink(size: Pt) -> TextInkMeasurement {
     let style = TextStyle::new(size).bold();
@@ -253,13 +262,18 @@ fn append_choice<L: ControlLength>(
         .clone()
         .push_face(choice.id.clone(), metrics)
         .gap(metrics.button.hint_gap);
-    let face = match role {
-        ConfirmRole::Cancel => face,
-        ConfirmRole::Destructive => {
-            button::tinted_button_face(face, metrics, palette.warning_behind_text)
-        },
+    let (face, hint_ink) = match role {
+        ConfirmRole::Cancel => (face, palette.confirm_hint.to_linear()),
+        ConfirmRole::Destructive => (
+            button::tinted_button_face(face, metrics, palette.warning_behind_text),
+            palette.confirm_hint.to_linear(),
+        ),
         ConfirmRole::Default | ConfirmRole::SafeDefault => {
-            button::default_button_face(face, metrics, palette.accent_behind_text, palette.knob)
+            let fill = default_fill(palette.accent_behind_text);
+            (
+                button::default_button_face(face, metrics, fill, palette.knob),
+                default_hint_ink(palette, fill),
+            )
         },
     };
     builder.with(face, |builder| {
@@ -268,29 +282,44 @@ fn append_choice<L: ControlLength>(
             TextStyle::new(metrics.label_size).with_color(palette.knob),
         ));
         let hint = role.hint();
-        let style = TextStyle::new(metrics.label_size);
-        match role {
-            ConfirmRole::Cancel => {
-                let hover_ink = Color::LinearRgba(
-                    palette
-                        .confirm_hint
-                        .to_linear()
-                        .mix(&palette.knob.to_linear(), NEUTRAL_HOVER_HINT_LABEL_WEIGHT),
-                );
-                let appearance = builder
-                    .child(El::new())
-                    .hovered(Appearance::new().text_color(hover_ink))
-                    .pressed(Appearance::new().text_color(palette.confirm_hint));
-                builder.text(
-                    Text::new(hint, style.with_color(palette.confirm_hint)).layout(appearance),
-                );
-            },
-            ConfirmRole::Default | ConfirmRole::SafeDefault => {
-                builder.text(Text::new(hint, style.with_color(palette.knob)));
-            },
-            ConfirmRole::Destructive => {},
+        if !hint.is_empty() {
+            let hover_ink = hint_ink.mix(&palette.knob.to_linear(), HOVER_HINT_LABEL_WEIGHT);
+            let appearance = builder
+                .child(El::new())
+                .hovered(Appearance::new().text_color(Color::LinearRgba(hover_ink)))
+                .pressed(Appearance::new().text_color(Color::LinearRgba(hint_ink)));
+            let style = TextStyle::new(metrics.label_size)
+                .with_color(Color::LinearRgba(hint_ink))
+                .with_cap_baseline_pixel_alignment();
+            builder.text(Text::new(hint, style).layout(appearance));
         }
     });
+}
+
+fn default_fill(accent: Color) -> Color {
+    let accent = accent.to_srgba();
+    Color::srgba(
+        accent.red * DEFAULT_FILL_ACCENT_WEIGHT,
+        accent.green * DEFAULT_FILL_ACCENT_WEIGHT,
+        accent.blue * DEFAULT_FILL_ACCENT_WEIGHT,
+        accent.alpha,
+    )
+}
+
+fn default_hint_ink(palette: &ControlPalette, fill: Color) -> LinearRgba {
+    let hint = palette.confirm_hint.to_linear();
+    let label = palette.knob.to_linear();
+    let fill_luminance = fill.to_linear().luminance();
+    let minimum = HINT_CONTRAST_TARGET.mul_add(
+        fill_luminance + CONTRAST_LUMINANCE_OFFSET,
+        -CONTRAST_LUMINANCE_OFFSET,
+    );
+    let hint_luminance = hint.luminance();
+    let label_range = label.luminance() - hint_luminance;
+    if minimum <= hint_luminance || label_range <= 0.0 {
+        return hint;
+    }
+    hint.mix(&label, ((minimum - hint_luminance) / label_range).min(1.0))
 }
 
 #[cfg(test)]

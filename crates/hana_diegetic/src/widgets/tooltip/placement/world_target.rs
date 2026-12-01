@@ -15,7 +15,6 @@ use bevy::prelude::GlobalTransform;
 use bevy::prelude::InheritedVisibility;
 use bevy::prelude::Query;
 use bevy::prelude::Rect;
-use bevy::prelude::Res;
 #[cfg(test)]
 use bevy::prelude::Transform;
 use bevy::prelude::Vec2;
@@ -47,7 +46,6 @@ use super::world::WorldTooltipHelpGaps;
 use crate::layout::Anchor;
 use crate::layout::BoundingBox;
 use crate::layout::RenderCommandKind;
-use crate::layout::TextInkMeasurement;
 use crate::layout::Unit;
 use crate::panel::ComputedDiegeticPanel;
 use crate::panel::DiegeticPanel;
@@ -63,7 +61,6 @@ use crate::panel::PanelSpace;
 use crate::panel::WidgetEntity;
 #[cfg(test)]
 use crate::panel::World;
-use crate::text::FontRegistry;
 use crate::widgets::PanelWidget;
 use crate::widgets::TooltipBoundary;
 use crate::widgets::WidgetAnchorRect;
@@ -157,13 +154,12 @@ impl TooltipCardOccupiedRegions {
 /// tooltip boundary.
 #[derive(SystemParam)]
 pub(in crate::widgets::tooltip) struct WorldTooltipCardSources<'w, 's> {
-    fonts:              Option<Res<'w, FontRegistry>>,
     card_regions:       Query<'w, 's, &'static TooltipCardOccupiedRegions>,
     transforms:         Query<'w, 's, &'static GlobalTransform>,
     tooltip_boundaries: Query<'w, 's, &'static TooltipBoundary>,
     panel_layouts:      Query<'w, 's, &'static ComputedDiegeticPanel>,
     children:           Query<'w, 's, &'static Children>,
-    text_panels: Query<
+    content_panels: Query<
         'w,
         's,
         (
@@ -250,18 +246,19 @@ impl WorldTooltipCardSources<'_, '_> {
                 !(centre.cmpge(min).all() && centre.cmple(max).all())
             })
             .collect::<Vec<_>>();
-        obstacles.extend(self.card_text_obstacles(regions.card, camera));
+        obstacles.extend(self.card_content_obstacles(regions.card, camera));
         Some(obstacles)
     }
 
-    fn card_text_obstacles(
+    pub(super) fn card_content_obstacles(
         &self,
-        card: Entity,
+        parent: Entity,
         camera: &TooltipCameraView<'_>,
     ) -> Vec<PanelScreenBounds> {
         let mut obstacles = Vec::new();
-        for descendant in self.children.iter_descendants(card) {
-            let Ok((panel, computed, transform, visible)) = self.text_panels.get(descendant) else {
+        for descendant in self.children.iter_descendants(parent) {
+            let Ok((panel, computed, transform, visible)) = self.content_panels.get(descendant)
+            else {
                 continue;
             };
             if !visible.get() {
@@ -276,30 +273,20 @@ impl WorldTooltipCardSources<'_, '_> {
             let scale = plane.size()
                 / (Vec2::new(panel.width(), panel.height()) * panel.layout_unit().to_points());
             let origin = plane.point(Anchor::TopLeft);
-            for command in &layout.commands {
-                let RenderCommandKind::Text { text, config } = &command.kind else {
-                    continue;
-                };
-                let bounds = command.bounds;
-                // Line boxes include blank leading. Protect the glyphs without
-                // rejecting an adjacent tooltip that uses that empty space.
-                let ink = self
-                    .fonts
-                    .as_ref()
-                    .and_then(|fonts| fonts.measure_ink(text, &config.as_measure()).ok());
-                let (min, max) = match ink {
-                    Some(TextInkMeasurement::Visible(ink)) => (
-                        Vec2::new(bounds.x + ink.left, bounds.y + ink.top),
-                        Vec2::new(bounds.x + ink.right, bounds.y + ink.bottom),
-                    ),
-                    Some(TextInkMeasurement::NoVisibleInk) => continue,
-                    None => (
-                        Vec2::new(bounds.x, bounds.y),
-                        Vec2::new(bounds.x + bounds.width, bounds.y + bounds.height),
-                    ),
-                };
-                let min = min * scale;
-                let max = max * scale;
+            for (command, bounds) in panel.visible_command_bounds(layout) {
+                match &command.kind {
+                    RenderCommandKind::Text { text, .. } if !text.trim().is_empty() => {},
+                    RenderCommandKind::Rectangle { .. }
+                        if computed.widget_records().iter().any(|widget| {
+                            widget
+                                .visual_elements()
+                                .binary_search_by_key(&command.element_idx, |(index, _)| *index)
+                                .is_ok()
+                        }) => {},
+                    _ => continue,
+                }
+                let min = Vec2::new(bounds.x, bounds.y) * scale;
+                let max = Vec2::new(bounds.x + bounds.width, bounds.y + bounds.height) * scale;
                 let points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
                     .map(|point| origin + plane.right() * point.x - plane.up() * point.y);
                 if let Some(bounds) = projected_points_bounds(points, camera) {
@@ -703,6 +690,7 @@ mod tests {
     use bevy::camera::Projection;
     use bevy::camera::RenderTargetInfo;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::prelude::ChildOf;
     use bevy::prelude::MinimalPlugins;
     use bevy::transform::TransformPlugin;
     use hana_valence::AnchoredTo;
@@ -715,6 +703,9 @@ mod tests {
     use crate::PanelElementId;
     use crate::PanelWidgetReader;
     use crate::Pt;
+    use crate::Text;
+    use crate::TextStyle;
+    use crate::TextWrap;
     use crate::layout::El;
     use crate::screen_space::ScreenSpacePlugin;
     use crate::text::DiegeticTextMeasurer;
@@ -741,6 +732,82 @@ mod tests {
         for _ in 0..MATERIALIZATION_UPDATES {
             app.update();
         }
+    }
+
+    #[test]
+    fn card_content_obstacles_count_drawn_words_and_controls() -> Result<(), String> {
+        use bevy::prelude::Color;
+
+        let mut mismatches = Vec::new();
+        for (name, background, words, expected) in [
+            ("panel background", Some(Color::WHITE), None, 1),
+            ("whitespace", None, Some("   "), 1),
+            ("visible words", None, Some("On"), 2),
+        ] {
+            let mut app = materialization_app();
+            let card = app.world_mut().spawn(Transform::IDENTITY).id();
+            let root = El::column().size(Pt(100.0), Pt(50.0));
+            let root = if let Some(color) = background {
+                root.background(color)
+            } else {
+                root
+            };
+            let mut tree = LayoutBuilder::with_root(root);
+            tree.with(
+                El::new()
+                    .size(Pt(20.0), Pt(10.0))
+                    .button("action")
+                    .background(Color::WHITE),
+                |_| {},
+            );
+            if let Some(words) = words {
+                tree.text(Text::new(words, TextStyle::new(Pt(10.0))).wrap(TextWrap::None));
+            }
+            let panel = DiegeticPanel::world()
+                .size(Pt(100.0), Pt(50.0))
+                .world_width(1.0)
+                .with_tree(tree.build())
+                .build()
+                .map_err(|error| error.to_string())?;
+            let entity = app
+                .world_mut()
+                .spawn((
+                    panel,
+                    ChildOf(card),
+                    Transform::IDENTITY,
+                    InheritedVisibility::VISIBLE,
+                ))
+                .id();
+            update_materialization(&mut app);
+            assert!(
+                app.world()
+                    .get::<crate::widgets::PanelWidgets>(entity)
+                    .is_some()
+            );
+            let camera = seeded_perspective_camera();
+            let pose = GlobalTransform::from(Transform::from_xyz(0.0, 0.0, TEST_CAMERA_DISTANCE));
+            let obstacles = app
+                .world_mut()
+                .run_system_once(move |sources: WorldTooltipCardSources| {
+                    let view = TooltipCameraView {
+                        camera:           &camera,
+                        global_transform: &pose,
+                        window:           None,
+                        viewport:         Rect::from_corners(Vec2::ZERO, TEST_VIEWPORT),
+                        inputs_changed:   false,
+                    };
+                    sources.card_content_obstacles(card, &view)
+                })
+                .map_err(|error| error.to_string())?;
+            if obstacles.len() != expected {
+                mismatches.push((name, expected, obstacles.len()));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "obstacle counts (case, expected, actual): {mismatches:?}"
+        );
+        Ok(())
     }
 
     fn prepare_tooltip(app: &mut App, controller: Entity) {

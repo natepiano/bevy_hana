@@ -83,10 +83,7 @@ pub(super) fn inject_adapter_actions(
     #[cfg(test)] touch_override: Option<Res<OrbitCamTouchAdapterOverride>>,
 ) {
     let scroll = scroll.accumulated();
-    let motion = motion
-        .as_deref()
-        .map(|motion| motion.delta)
-        .unwrap_or_default();
+    let motion = motion.as_deref().map_or_default(|motion| motion.delta);
     let pinch = pinch_events.read().map(|event| event.0).sum::<f32>();
     let touch_gestures = {
         #[cfg(test)]

@@ -18,6 +18,12 @@ pub(super) const TONY_LUT_SIZE: u32 = 48;
 /// A batch material uses its `DrawZIndexRank` times this value, so the hardware
 /// depth-bias integer changes once per authored z-index band.
 pub(super) const LAYER_DEPTH_BIAS: f32 = 1.0;
+/// Relative depth step per `clip_depth_nudge` layer and the relative OIT
+/// occlusion slack: 2^-17 of the depth value, 64 to 128 f32 ulps, so the world
+/// offset is a fixed share of the view distance. Mirrors the panel shaders for
+/// tests; only the shaders apply it.
+#[cfg(test)]
+pub(super) const RELATIVE_DEPTH_STEP: f32 = 1.0 / 131_072.0;
 /// Range used to upload a normalized panel-local OIT paint rank.
 /// The shader stores this rank separately from physical depth.
 pub(super) const OIT_PACKED_PAINT_RANGE: f32 = 16_777_215.0;

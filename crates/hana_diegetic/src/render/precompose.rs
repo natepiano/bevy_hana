@@ -35,6 +35,7 @@ use hana_kana::ToU32;
 use super::PrivateViewLayer;
 use super::PrivateViewLayerAllocator;
 use super::PrivateViewLayers;
+use crate::cascade::Brightness;
 use crate::cascade::Cascade;
 use crate::cascade::CascadeFrom;
 use crate::cascade::FontUnit;
@@ -367,6 +368,7 @@ fn sync_existing_entry(input: ExistingEntrySync<'_, '_, '_>) {
         Transform::IDENTITY,
         CascadeFrom::new(panel_entity),
         Cascade::Override(Lighting::Unlit),
+        Cascade::Override(Brightness::FULL),
         Cascade::Override(PRECOMPOSE_TEXT_COVERAGE_BIAS),
         update.layer.render_layers(),
     ));
@@ -442,6 +444,8 @@ fn spawn_precompose_entry(
                 Transform::IDENTITY,
                 CascadeFrom::new(panel_entity),
                 Cascade::Override(Lighting::Unlit),
+                // The image record applies brightness when it draws the cached pixels.
+                Cascade::Override(Brightness::FULL),
                 Cascade::Override(PRECOMPOSE_TEXT_COVERAGE_BIAS),
                 layer.render_layers(),
             ))

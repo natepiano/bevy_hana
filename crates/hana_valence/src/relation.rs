@@ -157,8 +157,7 @@ mod tests {
         world
             .get::<AnchoredHere>(target)
             .map(AnchoredHere::iter)
-            .map(Iterator::collect)
-            .unwrap_or_default()
+            .map_or_default(Iterator::collect)
     }
 
     fn exercise_relationship_hooks(world: &mut World) {

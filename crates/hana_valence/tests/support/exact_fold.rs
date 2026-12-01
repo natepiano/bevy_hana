@@ -328,9 +328,19 @@ fn spawned_squares(
             let &index = indices
                 .get(&entity)
                 .expect("every sequence member is a modeled square");
-            let [segment] = track.segments() else {
-                panic!("each strip member should move in exactly one segment");
-            };
+            // Global schedules may hold a member before and after its turn.
+            // Those constant segments do not change its continuous geometry.
+            let mut moving = track
+                .segments()
+                .iter()
+                .filter(|segment| changes_fold_target(segment));
+            let segment = moving
+                .next()
+                .expect("each fold member must have a moving segment");
+            assert!(
+                moving.next().is_none(),
+                "each fold member must move in exactly one segment"
+            );
             modeled[index].joint = Some(spawned_joint(world, entity, indices, segment));
             turns.push(index);
         }
@@ -348,6 +358,9 @@ fn spawned_squares(
     }
     (modeled, letters)
 }
+
+// Equal authored targets are a hold; any distinct target is movement.
+fn changes_fold_target(segment: &FoldSegment) -> bool { segment.from() != segment.to() }
 
 fn spawned_joint(
     world: &World,

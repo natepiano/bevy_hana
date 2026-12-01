@@ -14,6 +14,9 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::ecs::query::Allow;
+use bevy::ecs::system::SystemParam;
 use bevy::image::Image;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::Indices;
@@ -22,7 +25,6 @@ use bevy::picking::Pickable;
 use bevy::prelude::App;
 use bevy::prelude::Assets;
 use bevy::prelude::Changed;
-use bevy::prelude::ChildOf;
 use bevy::prelude::Children;
 use bevy::prelude::Color;
 use bevy::prelude::Commands;
@@ -50,6 +52,7 @@ use bevy::prelude::Vec3;
 use bevy::prelude::Vec4;
 use bevy::prelude::Vec4Swizzles;
 use bevy::prelude::Visibility;
+use bevy::prelude::With;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::render_resource::ShaderSize;
 use bevy::render::render_resource::ShaderType;
@@ -66,6 +69,7 @@ use super::CommandIndex;
 use super::Dirty;
 use super::PanelGeometryBuild;
 use super::VisualShadow;
+use super::ancestor_visibility::BatchVisibilityChanges;
 use super::batch_store;
 use super::batch_store::Batch;
 use super::batch_store::BatchEntry;
@@ -86,6 +90,9 @@ use super::material_table::BatchAssetWrites;
 use super::material_table::BatchResourcesReady;
 use super::material_table::RetainedBatchBufferUploads;
 use super::precompose;
+use crate::cascade::Brightness;
+use crate::cascade::BrightnessDefault;
+use crate::cascade::CascadeSet;
 use crate::cascade::Resolved;
 use crate::layout::BoundingBox;
 use crate::layout::DrawZIndex;
@@ -172,6 +179,8 @@ pub(super) struct ResolvedImageRecord {
     pub size:            Vec2,
     /// Linear RGBA tint multiplied after texture sRGB decode.
     pub tint:            Vec4,
+    /// Brightness of the source panel.
+    pub brightness:      Brightness,
     /// Source UV rectangle, defaulting to the full texture.
     pub uv_rect:         ImageUvRect,
     /// `DrawCommandDepth` for this command.
@@ -190,6 +199,7 @@ impl ResolvedImageRecord {
         local_transform: Transform,
         size: Vec2,
         tint: Vec4,
+        brightness: Brightness,
         uv_rect: ImageUvRect,
         draw_depth: DrawCommandDepth,
     ) -> Self {
@@ -198,6 +208,7 @@ impl ResolvedImageRecord {
             local_transform,
             size,
             tint,
+            brightness,
             uv_rect,
             draw_depth,
             transform: Mat4::IDENTITY,
@@ -242,8 +253,10 @@ struct ImageRenderRecord {
     clip_depth_nudge: f32,
     /// Normalized local paint order used only at equal physical OIT depth.
     oit_paint_order:  f32,
+    /// Brightness of the source panel.
+    brightness:       f32,
     /// Initializes the storage-array stride tail.
-    tail_padding:     Vec2,
+    tail_padding:     f32,
 }
 
 impl ImageRenderRecord {
@@ -260,7 +273,8 @@ impl ImageRenderRecord {
             clip_depth_nudge: record.draw_depth.clip_depth_nudge().get()
                 - first_draw_order_index.clip_depth_nudge().get(),
             oit_paint_order:  record.draw_depth.oit_paint_order().get(),
-            tail_padding:     Vec2::ZERO,
+            brightness:       record.brightness.factor(),
+            tail_padding:     0.0,
         }
     }
 
@@ -276,7 +290,8 @@ impl ImageRenderRecord {
             tint:             Vec4::ZERO,
             clip_depth_nudge: 0.0,
             oit_paint_order:  0.0,
-            tail_padding:     Vec2::ZERO,
+            brightness:       Brightness::FULL.factor(),
+            tail_padding:     0.0,
         }
     }
 }
@@ -572,9 +587,8 @@ type ChangedImageRouteInput = Or<(
     Changed<Transform>,
     Changed<RenderLayers>,
     Changed<Resolved<ShadowCasting>>,
+    (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
 )>;
-
-type ChangedImageAncestryInput = Or<(Changed<Visibility>, Changed<ChildOf>)>;
 
 #[cfg(test)]
 #[derive(Debug, Default, Eq, PartialEq, Resource)]
@@ -588,28 +602,34 @@ fn reset_image_batch_route_counts(mut counts: ResMut<ImageBatchRouteCounts>) {
     *counts = ImageBatchRouteCounts::default();
 }
 
+#[derive(SystemParam)]
+struct ImageBatchAppearance<'w, 's> {
+    visual_overrides:   Res<'w, VisualOverrideIndex>,
+    brightness_default: BrightnessDefault<'w>,
+    removed_brightness: RemovedComponents<'w, 's, Resolved<Brightness>>,
+}
+
 fn image_batch_route_inputs_changed(
     changed_panels: Query<(), ChangedImageRouteInput>,
-    changed_ancestry: Query<(), ChangedImageAncestryInput>,
-    visual_overrides: Res<VisualOverrideIndex>,
+    mut changed_visibility: BatchVisibilityChanges,
+    mut appearance: ImageBatchAppearance,
     mut removed_panels: RemovedComponents<DiegeticPanel>,
     mut removed_computed: RemovedComponents<ComputedDiegeticPanel>,
     mut removed_precompose: RemovedComponents<PanelPrecomposeCache>,
     mut removed_layers: RemovedComponents<RenderLayers>,
     mut removed_shadow: RemovedComponents<Resolved<ShadowCasting>>,
-    mut removed_visibility: RemovedComponents<Visibility>,
-    mut removed_parent_links: RemovedComponents<ChildOf>,
 ) -> bool {
+    let brightness_removed = appearance.removed_brightness.read().count() != 0;
     !changed_panels.is_empty()
-        || !changed_ancestry.is_empty()
-        || visual_overrides.is_changed()
+        || changed_visibility.has_changes()
+        || appearance.visual_overrides.is_changed()
+        || appearance.brightness_default.is_changed()
+        || brightness_removed
         || removed_panels.read().next().is_some()
         || removed_computed.read().next().is_some()
         || removed_precompose.read().next().is_some()
         || removed_layers.read().next().is_some()
         || removed_shadow.read().next().is_some()
-        || removed_visibility.read().next().is_some()
-        || removed_parent_links.read().next().is_some()
 }
 
 /// Plugin that routes computed image commands into [`ImageBatchStore`].
@@ -637,6 +657,7 @@ impl Plugin for ImageBatchPlugin {
                     .run_if(image_batch_route_inputs_changed)
                     .after(precompose::cleanup_retired_precompose_images)
                     .after(PanelGeometryBuild)
+                    .after(CascadeSet::Propagate)
                     .before(TransformSystems::Propagate)
                     .before(BatchResourcesReady),
             )
@@ -685,19 +706,18 @@ fn route_image_batch_records(
         &PanelPrecomposeCache,
         Option<&RenderLayers>,
         Option<&Resolved<ShadowCasting>>,
+        Option<&Resolved<Brightness>>,
     )>,
     changed_panels: Query<Entity, ChangedImageRouteInput>,
-    changed_ancestry: Query<Entity, ChangedImageAncestryInput>,
-    children: Query<&Children>,
+    mut changed_visibility: BatchVisibilityChanges,
+    children: Query<&Children, Allow<Disabled>>,
     mut ancestor_visibility: AncestorVisibility,
-    visual_overrides: Res<VisualOverrideIndex>,
+    mut appearance: ImageBatchAppearance,
     mut removed_panels: RemovedComponents<DiegeticPanel>,
     mut removed_computed: RemovedComponents<ComputedDiegeticPanel>,
     mut removed_precompose: RemovedComponents<PanelPrecomposeCache>,
     mut removed_layers: RemovedComponents<RenderLayers>,
     mut removed_shadow: RemovedComponents<Resolved<ShadowCasting>>,
-    mut removed_visibility: RemovedComponents<Visibility>,
-    mut removed_parent_links: RemovedComponents<ChildOf>,
     mut store: ResMut<ImageBatchStore>,
     #[cfg(test)] mut counts: Option<ResMut<ImageBatchRouteCounts>>,
 ) {
@@ -711,27 +731,47 @@ fn route_image_batch_records(
     dirty_panels.extend(removed_precompose.read());
     dirty_panels.extend(removed_layers.read());
     dirty_panels.extend(removed_shadow.read());
-    for root in changed_ancestry
-        .iter()
-        .chain(removed_visibility.read())
-        .chain(removed_parent_links.read())
-    {
+    dirty_panels.extend(
+        appearance
+            .removed_brightness
+            .read()
+            .filter(|&entity| panels.contains(entity)),
+    );
+    for root in changed_visibility.read() {
+        // A disabled panel can still own records after it leaves the panel query.
         dirty_panels.extend(
             std::iter::once(root)
                 .chain(children.iter_descendants(root))
-                .filter(|&entity| panels.contains(entity)),
+                .filter(|&entity| {
+                    panels.contains(entity) || store.panel_members.contains_key(&entity)
+                }),
         );
     }
-    if visual_overrides.is_changed() {
+    if appearance.visual_overrides.is_changed() {
         dirty_panels.extend(panels.iter().map(|(entity, ..)| entity));
+    } else if appearance.brightness_default.is_changed() {
+        dirty_panels.extend(
+            panels
+                .iter()
+                .filter_map(|(entity, _, _, _, _, _, brightness)| {
+                    brightness.is_none().then_some(entity)
+                }),
+        );
     }
     for panel_entity in dirty_panels {
         #[cfg(test)]
         if let Some(counts) = counts.as_deref_mut() {
             counts.visits += 1;
         }
-        let Ok((_, panel, computed, precompose_cache, panel_layers, panel_shadow_casting)) =
-            panels.get(panel_entity)
+        let Ok((
+            _,
+            panel,
+            computed,
+            precompose_cache,
+            panel_layers,
+            panel_shadow_casting,
+            resolved_brightness,
+        )) = panels.get(panel_entity)
         else {
             store.remove_panel(panel_entity);
             continue;
@@ -746,15 +786,17 @@ fn route_image_batch_records(
         }
         let layers = panel_layers.cloned().unwrap_or(RenderLayers::layer(0));
         let shadow_casting = panel_shadow_casting.map_or(ShadowCasting::On, |resolved| resolved.0);
+        let brightness = appearance.brightness_default.resolve(resolved_brightness);
         let records = collect_panel_image_records(
             panel_entity,
             panel,
             result.commands.as_slice(),
             computed,
             precompose_cache,
-            layers.clone(),
+            layers,
             shadow_casting,
-            &visual_overrides,
+            brightness,
+            &appearance.visual_overrides,
         );
         store.upsert_panel(panel_entity, records);
     }
@@ -768,6 +810,7 @@ fn collect_panel_image_records(
     precompose_cache: &PanelPrecomposeCache,
     layers: RenderLayers,
     shadow_casting: ShadowCasting,
+    brightness: Brightness,
     visual_overrides: &VisualOverrideIndex,
 ) -> Vec<(ImageBatchKey, ResolvedImageRecord)> {
     let clip_rects = clip::compute_clip_rects(commands);
@@ -806,6 +849,7 @@ fn collect_panel_image_records(
                     local_transform,
                     image_size_from_bounds(command.bounds, points_to_world),
                     tint,
+                    brightness,
                     ImageUvRect::default(),
                     draw_depth,
                 ),
@@ -1191,7 +1235,8 @@ mod tests {
             tint:             Vec4::new(0.3, 0.4, 0.5, 0.6),
             clip_depth_nudge: 0.001,
             oit_paint_order:  0.75,
-            tail_padding:     Vec2::ZERO,
+            brightness:       0.5,
+            tail_padding:     0.0,
         };
         assert_eq!(size_of::<ImageRenderRecord>(), 144);
         assert_eq!(std::mem::offset_of!(ImageRenderRecord, uv_rect), 96);
@@ -2308,6 +2353,7 @@ mod tests {
             Transform::IDENTITY,
             Vec2::ONE,
             tint,
+            crate::Brightness::FULL,
             ImageUvRect::default(),
             test_draw_depth(command_index),
         )

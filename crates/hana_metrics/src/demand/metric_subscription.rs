@@ -1,16 +1,13 @@
 //! Consumer subscriptions, selection validation and release on drop.
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt::Display;
-use std::fmt::Formatter;
-use std::fmt::{self};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use bevy_diagnostic::DiagnosticPath;
 use bevy_diagnostic::DiagnosticsStore;
 use bevy_ecs::prelude::World;
+use thiserror::Error;
 
 use super::ActiveMetricSource;
 use super::ActiveSubscription;
@@ -21,8 +18,8 @@ use super::RetentionCapacity;
 use super::SourceKey;
 use super::SubscriptionBoundaries;
 use super::SubscriptionId;
-use crate::MeasurementFailure;
-use crate::MetricCapabilityFailure;
+use crate::MeasurementError;
+use crate::MetricCapabilityError;
 use crate::MetricSelection;
 use crate::MetricStatistic;
 use crate::SampleWindow;
@@ -44,35 +41,25 @@ pub enum SubscriptionStatus {
     /// The consumer has released this subscription.
     Ended,
     /// The service cannot provide the requested evidence.
-    Failed(MeasurementFailure),
+    Failed(MeasurementError),
 }
 
 /// Why a subscription could not acquire demand.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum MetricSubscriptionError {
     /// The shared metrics plugin has not been installed.
+    #[error("metrics service is not installed")]
     ServiceNotInstalled,
     /// No descriptor is registered for a requested path.
+    #[error("unknown metric path")]
     UnknownPath,
     /// The requested statistic is incompatible with the source declaration.
-    Capability(MetricCapabilityFailure),
+    #[error(transparent)]
+    Capability(MetricCapabilityError),
     /// A requested sample capacity or trailing duration exceeds service limits.
+    #[error("requested retention exceeds service limits")]
     RetentionExceeded,
 }
-
-impl Display for MetricSubscriptionError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ServiceNotInstalled => formatter.write_str("metrics service is not installed"),
-            Self::UnknownPath => formatter.write_str("unknown metric path"),
-            Self::Capability(failure) => Display::fmt(failure, formatter),
-            Self::RetentionExceeded => {
-                formatter.write_str("requested retention exceeds service limits")
-            },
-        }
-    }
-}
-impl Error for MetricSubscriptionError {}
 
 /// Consumer-owned demand that is released on drop at the next first boundary.
 pub struct MetricSubscription {

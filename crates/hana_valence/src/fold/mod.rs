@@ -22,6 +22,7 @@ use bevy_app::Plugin;
 use bevy_app::Update;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::schedule::SystemSet;
+use bevy_ecs::schedule::common_conditions::any_with_component;
 pub use error::FoldAuthorError;
 pub use evaluate::EasedFoldFraction;
 pub use evaluate::FoldEvaluationError;
@@ -78,6 +79,8 @@ use crate::ArrangementPlugin;
 /// shared easing service with it. Both compositions are idempotent, so an
 /// application may add either plugin itself first.
 ///
+/// The fold systems do no work when the world has no fold sequence or playback.
+///
 /// The plugin does not install anchor geometry providers, anchor resolution, or
 /// transform propagation. Consumers continue to own those systems, and
 /// [`ArrangementPlugin`] remains the sole registrar of
@@ -103,9 +106,14 @@ impl Plugin for FoldPlugin {
                 Update,
                 (
                     playback::rebuild_fold_playback
+                        .run_if(any_with_component::<FoldSequence>)
                         .before(SequencePlaybackSystems::ArbitrateDrivers),
-                    playback::apply_fold_movement.in_set(SequencePlaybackSystems::ApplyMovement),
-                    playback::evaluate_fold_sequences.in_set(FoldSystems::Advance),
+                    playback::apply_fold_movement
+                        .run_if(any_with_component::<FoldSequencePlayback>)
+                        .in_set(SequencePlaybackSystems::ApplyMovement),
+                    playback::evaluate_fold_sequences
+                        .run_if(any_with_component::<FoldSequencePlayback>)
+                        .in_set(FoldSystems::Advance),
                 ),
             );
     }

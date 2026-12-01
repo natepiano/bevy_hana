@@ -1,6 +1,7 @@
 mod callback;
 mod events;
 mod face;
+mod icon;
 mod pop_up;
 mod presentation;
 mod press;
@@ -68,6 +69,15 @@ enum ButtonPaintBounds {
     #[default]
     Antialiased,
     InsideLayout,
+}
+
+/// Marks whether a choice icon button is the current choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IconMark {
+    /// Shows the accent glyph and bar for the current choice.
+    Current,
+    /// Shows the glyph as a choice that is not current.
+    Other,
 }
 
 /// Whether a button returns to rest after activation or retains its state.

@@ -1,3 +1,4 @@
+import hana_diegetic::display_compensation::compensated_unlit_rgb;
 import bevy_pbr::render::{
     mesh_bindings::mesh,
     mesh_functions,
@@ -22,6 +23,8 @@ import bevy_pbr::render::pbr_types::{
 };
 import hana_diegetic::sdf_material_table::pbr_input_from_material_table;
 import hana_diegetic::material_table::INVALID_GPU_MATERIAL_SLOT;
+@if(!PREPASS_PIPELINE && !SDF_STRIPPED_MATERIAL_GROUP)
+import hana_diegetic::material_table::apply_panel_brightness;
 import hana_diegetic::sdf_stroke::{
     centered_stroke_alpha,
     distance_field_band,
@@ -33,10 +36,11 @@ import bevy_core_pipeline::oit::draw::{oit_draw_layer, oit_plane_depth};
 import bevy_pbr::prepass::utils as prepass_utils;
 
 @if(MATERIAL_OIT_ENABLED)
-// One layer step permits a fragment on its own opaque surface.
-const OIT_OCCLUSION_TOLERANCE: f32 = 0.0000001192092967;
+// Relative slack (2^-17 of depth) covers rasterisation error against coplanar opaque depth.
+const OIT_OCCLUSION_SLACK: f32 = 0.00000762939453125;
 
-const CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.00000002;
+// Relative depth step per clip_depth_nudge layer: 2^-17 of depth, 64 to 128 f32 ulps.
+const CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.00000762939453125;
 const SDF_PAINT_FILL: u32 = 1u;
 const SDF_PAINT_BORDER: u32 = 2u;
 const TOOLTIP_DEPTH_PRIORITY_FLAG: u32 = 1u;
@@ -145,6 +149,7 @@ struct SdfRenderRecord {
     oit_paint_order: f32,
     // Tooltip shadow (blur support, downward offset) in local record space.
     tooltip_shadow: vec2<f32>,
+    brightness: f32,
 }
 
 struct SdfMeshRecord {
@@ -153,18 +158,7 @@ struct SdfMeshRecord {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var<storage, read> sdf_records: array<SdfRenderRecord>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(108) var<storage, read> sdf_mesh_records: array<SdfMeshRecord>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(109) var display_table: texture_3d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(110) var display_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(111) var<uniform> device_pixels_per_logical_pixel: f32;
-
-fn compensated_unlit_rgb(color: vec3<f32>) -> vec3<f32> {
-    let size = vec3<f32>(textureDimensions(display_table));
-    let linear = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-    let encoded = select(1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055,
-        12.92 * linear, linear <= vec3<f32>(0.0031308));
-    let uv = (encoded * (size - 1.0) + 0.5) / size;
-    return textureSampleLevel(display_table, display_sampler, uv, 0.0).rgb;
-}
 
 struct PulledSdfVertex {
     clip_position: vec4<f32>,
@@ -287,13 +281,11 @@ fn pull_sdf_vertex(vertex_index: u32, instance_index: u32) -> PulledSdfVertex {
     let world = record.transform * vec4<f32>(local, 0.0, 1.0);
     var clip = position_world_to_clip(world.xyz);
 @if(!MATERIAL_OIT_ENABLED) {
-    clip.z += record.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.w;
+    clip.z += record.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.z;
 }
-@if(MATERIAL_OIT_ENABLED) {
     if (record.flags & TOOLTIP_DEPTH_PRIORITY_FLAG) != 0u {
         clip.z += TOOLTIP_NDC_DEPTH_PRIORITY * clip.w;
     }
-}
 
     out.clip_position = clip;
     out.world_position = world;
@@ -561,6 +553,7 @@ fn fragment(
             || record.border_widths.z > 0.0
             || record.border_widths.w > 0.0);
     if has_fill && (fill_pbr.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        fill = apply_panel_brightness(fill, record.brightness);
         fill = vec4<f32>(compensated_unlit_rgb(fill.rgb), fill.a);
     }
     let border_widths = select(
@@ -599,6 +592,7 @@ fn fragment(
     }
     if has_border && border_alpha > 0.0
         && (border_pbr.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        border = apply_panel_brightness(border, record.brightness);
         border = vec4<f32>(compensated_unlit_rgb(border.rgb), border.a);
     }
 
@@ -657,7 +651,7 @@ fn fragment(
 @if(!SDF_TOOLTIP_SHADOW) {
 @if(SDF_PBR_LIGHTING) {
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
-        out.color = apply_pbr_lighting(pbr_input);
+        out.color = apply_panel_brightness(apply_pbr_lighting(pbr_input), record.brightness);
     } else {
         out.color = pbr_input.material.base_color;
     }
@@ -673,7 +667,7 @@ fn fragment(
     if alpha_mode != STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE {
         var oit_pos = in.position;
 @if(DEPTH_PREPASS) {
-        if oit_pos.z + OIT_OCCLUSION_TOLERANCE < prepass_utils::prepass_depth(oit_pos, 0u) {
+        if oit_pos.z * (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(oit_pos, 0u) {
             discard;
         }
 }
@@ -718,7 +712,7 @@ fn tooltip_shadow_pbr_input(
         role_present(record.paint_mask, SDF_PAINT_FILL),
         record.fill_material,
     );
-    let shadow = pbr_input.material.base_color;
+    let shadow = apply_panel_brightness(pbr_input.material.base_color, record.brightness);
     let alpha = shadow.a * coverage;
     if alpha < 0.001 {
         discard;

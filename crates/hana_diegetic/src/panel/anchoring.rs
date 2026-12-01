@@ -1443,8 +1443,7 @@ mod tests {
     fn reverse_targets(world: &World, target: Entity) -> Vec<Entity> {
         world
             .get::<AnchoredHere>(target)
-            .map(|targets| targets.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|targets| targets.iter().collect())
     }
 
     #[test]

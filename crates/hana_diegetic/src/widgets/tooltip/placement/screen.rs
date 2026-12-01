@@ -89,6 +89,7 @@ use crate::widgets::tooltip::TooltipReadiness;
 use crate::widgets::tooltip::TooltipWidthConstraint;
 use crate::widgets::tooltip::TooltipWidthConstraintRequest;
 use crate::widgets::tooltip::attachment;
+use crate::widgets::tooltip::declaration::TooltipPhase;
 
 #[derive(Clone)]
 pub(in crate::widgets::tooltip) struct ScreenTooltipTarget {
@@ -121,7 +122,7 @@ pub(in crate::widgets::tooltip) fn resolve_screen_tooltip_placements(
         Entity,
         &TooltipFor,
         &MaterializedTooltip,
-        &super::super::declaration::TooltipPhase,
+        &TooltipPhase,
         &DiegeticPanel,
         &ComputedDiegeticPanel,
         &Transform,

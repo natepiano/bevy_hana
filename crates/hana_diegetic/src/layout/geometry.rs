@@ -22,7 +22,10 @@ impl BoundingBox {
     /// Returns the center point of this bounding box.
     #[must_use]
     pub const fn center(&self) -> (f32, f32) {
-        (self.x + self.width * 0.5, self.y + self.height * 0.5)
+        (
+            self.width.mul_add(0.5, self.x),
+            self.height.mul_add(0.5, self.y),
+        )
     }
 
     /// Returns `true` when `point` is inside this box.

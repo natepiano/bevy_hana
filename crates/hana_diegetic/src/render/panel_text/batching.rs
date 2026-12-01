@@ -22,6 +22,8 @@ use bevy::core_pipeline::core_3d::AlphaMask3d;
 use bevy::core_pipeline::core_3d::Opaque3d;
 use bevy::core_pipeline::core_3d::Transparent3d;
 use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::ecs::query::Allow;
 use bevy::ecs::system::SystemParam;
 use bevy::ecs::world::World;
 use bevy::extract::Extract;
@@ -98,6 +100,8 @@ use super::PreparedPanelText;
 use super::layout::PanelTextDrawZIndex;
 use super::layout::PanelTextDrawZIndexRank;
 use crate::ReadableBackFrame;
+use crate::cascade::Brightness;
+use crate::cascade::BrightnessDefault;
 use crate::cascade::Cascade;
 use crate::cascade::HdrTextCoverageBias;
 use crate::cascade::Resolved;
@@ -121,6 +125,7 @@ use crate::render::PathExtendedMaterial;
 use crate::render::PathMaterialBuffers;
 use crate::render::PathQuadRecord;
 use crate::render::PathRenderRecord;
+use crate::render::ReadableBackPlacement;
 use crate::render::RenderMode;
 use crate::render::TextFitMode;
 use crate::render::TooltipDepthPriority;
@@ -128,6 +133,7 @@ use crate::render::VisualShadow;
 use crate::render::analytic_paths::AtlasPublication;
 use crate::render::analytic_paths::PathAtlasHandles;
 use crate::render::analytic_paths::PostOitResolveText3d;
+use crate::render::ancestor_visibility::BatchVisibilityChanges;
 use crate::render::batch_key;
 use crate::render::batch_key::PipelineCompatibility;
 use crate::render::batch_key::ResourceCompatibility;
@@ -566,6 +572,7 @@ impl TextRunPanels<'_, '_> {
 pub(super) struct PathBatchKeyCascades<'w, 's> {
     alphas:                         Query<'w, 's, &'static Resolved<TextAlpha>, With<TextContent>>,
     lightings:                      Query<'w, 's, &'static Resolved<Lighting>, With<TextContent>>,
+    panel_brightnesses: Query<'w, 's, &'static Resolved<Brightness>, With<DiegeticPanel>>,
     shadow_castings: Query<'w, 's, &'static Resolved<ShadowCasting>, With<TextContent>>,
     glyph_shadow_modes: Query<'w, 's, &'static Resolved<GlyphShadowMode>, With<TextContent>>,
     anti_aliases:                   Query<'w, 's, &'static Resolved<AntiAlias>, With<TextContent>>,
@@ -574,6 +581,7 @@ pub(super) struct PathBatchKeyCascades<'w, 's> {
         Query<'w, 's, &'static Resolved<HdrTextCoverageBias>, With<TextContent>>,
     alpha_default:                  Res<'w, TextAlpha>,
     lighting_default:               Res<'w, Lighting>,
+    brightness_default:             BrightnessDefault<'w>,
     shadow_casting_default:         Res<'w, ShadowCasting>,
     glyph_shadow_mode_default:      Res<'w, GlyphShadowMode>,
     anti_alias_default:             Res<'w, AntiAlias>,
@@ -620,6 +628,11 @@ impl PathBatchKeyCascades<'_, '_> {
             .map_or(*self.hdr_text_coverage_bias_default, |resolved| resolved.0)
     }
 
+    fn brightness(&self, panel: Entity) -> Brightness {
+        self.brightness_default
+            .resolve(self.panel_brightnesses.get(panel).ok())
+    }
+
     fn material(&self, label: Entity, default: &TextMaterial) -> Handle<StandardMaterial> {
         self.materials
             .get(label)
@@ -629,15 +642,22 @@ impl PathBatchKeyCascades<'_, '_> {
     fn defaults_changed(&self) -> bool {
         self.alpha_default.is_changed()
             || self.lighting_default.is_changed()
+            || self.brightness_default.is_changed()
             || self.shadow_casting_default.is_changed()
             || self.glyph_shadow_mode_default.is_changed()
             || self.anti_alias_default.is_changed()
             || self.hdr_text_coverage_bias_default.is_changed()
     }
 
-    fn default_changed_for_run(&self, run: Entity, material_default_changed: bool) -> bool {
+    fn default_changed_for_run(
+        &self,
+        run: Entity,
+        panel: Entity,
+        material_default_changed: bool,
+    ) -> bool {
         (self.alpha_default.is_changed() && self.alphas.get(run).is_err())
             || (self.lighting_default.is_changed() && self.lightings.get(run).is_err())
+            || (self.brightness_default.is_changed() && self.panel_brightnesses.get(panel).is_err())
             || (self.shadow_casting_default.is_changed() && self.shadow_castings.get(run).is_err())
             || (self.glyph_shadow_mode_default.is_changed()
                 && self.glyph_shadow_modes.get(run).is_err())
@@ -672,9 +692,11 @@ type ChangedTextPanelInput = Or<(
     Changed<GlobalTransform>,
     Changed<TooltipDepthPriority>,
     Changed<ReadableBackFrame>,
+    (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
 )>;
 
 type PanelTextEntityFilter = (
+    Allow<Disabled>,
     With<TextContent>,
     Or<(With<PanelTextLayout>, With<PreparedPanelText>)>,
 );
@@ -696,11 +718,9 @@ pub(super) fn reset_text_batch_route_counts(mut counts: ResMut<TextBatchRouteCou
 pub(super) struct TextBatchWakeInputs<'w, 's> {
     changed_runs:       Query<'w, 's, Entity, (PanelTextEntityFilter, ChangedTextRunInput)>,
     changed_panels:     Query<'w, 's, &'static Children, ChangedTextPanelInput>,
-    changed_visibility: Query<'w, 's, Entity, Or<(Changed<Visibility>, Changed<ChildOf>)>>,
-    subtree_children:   Query<'w, 's, &'static Children>,
+    changed_visibility: BatchVisibilityChanges<'w, 's>,
+    subtree_children:   Query<'w, 's, &'static Children, Allow<Disabled>>,
     text_entities:      PanelTextEntities<'w, 's>,
-    removed_visibility: RemovedComponents<'w, 's, Visibility>,
-    removed_parents:    RemovedComponents<'w, 's, ChildOf>,
     removed_runs:       RemovedTextRunInputs<'w, 's>,
     removed_panels:     RemovedTextPanelInputs<'w, 's>,
     emptied_runs:       RemovedComponents<'w, 's, PreparedPanelText>,
@@ -770,6 +790,7 @@ struct RemovedTextPanelInputs<'w, 's> {
     layers:          RemovedComponents<'w, 's, RenderLayers>,
     tooltip:         RemovedComponents<'w, 's, TooltipDepthPriority>,
     back_frame:      RemovedComponents<'w, 's, ReadableBackFrame>,
+    brightness:      RemovedComponents<'w, 's, Resolved<Brightness>>,
 }
 
 impl RemovedTextPanelInputs<'_, '_> {
@@ -781,6 +802,7 @@ impl RemovedTextPanelInputs<'_, '_> {
             self.layers.read().count(),
             self.tooltip.read().count(),
             self.back_frame.read().count(),
+            self.brightness.read().count(),
         ]
         .into_iter()
         .any(|count| count != 0)
@@ -794,6 +816,7 @@ impl RemovedTextPanelInputs<'_, '_> {
         panels.extend(self.layers.read());
         panels.extend(self.tooltip.read());
         panels.extend(self.back_frame.read());
+        panels.extend(self.brightness.read());
         panels
     }
 }
@@ -1008,7 +1031,7 @@ fn collect_dirty_text_runs(
 /// authored visibility or parent transition, or a removed layer override.
 fn collect_changed_subtree_text_runs(
     changed: impl Iterator<Item = Entity>,
-    children: &Query<&Children>,
+    children: &Query<&Children, Allow<Disabled>>,
     texts: &PanelTextEntities,
 ) -> EntityHashSet {
     let mut pending: Vec<_> = changed.collect();
@@ -1030,7 +1053,7 @@ fn collect_changed_subtree_text_runs(
 
 fn collect_owned_text_runs(
     owners: impl Iterator<Item = Entity>,
-    children: &Query<&Children>,
+    children: &Query<&Children, Allow<Disabled>>,
     texts: &PanelTextEntities,
 ) -> EntityHashSet {
     owners
@@ -1051,15 +1074,13 @@ pub(super) fn panel_text_batch_inputs_changed(
 ) -> bool {
     !wake.changed_runs.is_empty()
         || !wake.changed_panels.is_empty()
-        || !wake.changed_visibility.is_empty()
+        || wake.changed_visibility.has_changes()
         || standard_materials.is_changed()
         || text_material_default.is_changed()
         || anti_alias.is_changed()
         || visual_overrides.is_changed()
         || !invalidation.pending.is_empty()
         || cascades.defaults_changed()
-        || wake.removed_visibility.read().next().is_some()
-        || wake.removed_parents.read().next().is_some()
         || wake.removed_runs.has_removals()
         || wake.removed_panels.has_removals()
         || wake.emptied_runs.read().next().is_some()
@@ -1166,10 +1187,7 @@ fn collect_routed_text_changes(
             .filter(|&entity| wake.text_entities.contains(entity)),
     );
     dirty_runs.extend(collect_changed_subtree_text_runs(
-        wake.changed_visibility
-            .iter()
-            .chain(wake.removed_visibility.read())
-            .chain(wake.removed_parents.read()),
+        wake.changed_visibility.read(),
         &wake.subtree_children,
         &wake.text_entities,
     ));
@@ -1190,9 +1208,13 @@ fn collect_routed_text_changes(
         );
     }
     if cascades.defaults_changed() || route.text_material_default.is_changed() {
-        dirty_runs.extend(runs.iter().filter_map(|(entity, ..)| {
+        dirty_runs.extend(runs.iter().filter_map(|(entity, _, _, _, _, parent, ..)| {
             cascades
-                .default_changed_for_run(entity, route.text_material_default.is_changed())
+                .default_changed_for_run(
+                    entity,
+                    parent.parent(),
+                    route.text_material_default.is_changed(),
+                )
                 .then_some(entity)
         }));
     }
@@ -1302,6 +1324,8 @@ fn route_changed_text_run(
             depth_band: TextDepthBand::from(tooltip_depth_priority),
             anti_alias: cascades.anti_alias(label_entity),
             hdr_text_coverage_bias: cascades.hdr_text_coverage_bias(label_entity),
+            // The panel cache updates when PostUpdate authors brightness.
+            brightness: cascades.brightness(child_of.parent()),
             material_candidate,
         },
         &prepared,
@@ -1425,6 +1449,7 @@ struct TextRunUpdate<'a> {
     depth_band:             TextDepthBand,
     anti_alias:             AntiAlias,
     hdr_text_coverage_bias: HdrTextCoverageBias,
+    brightness:             Brightness,
     material_candidate:     MaterialSlotCandidate,
 }
 
@@ -1471,6 +1496,7 @@ fn apply_text_run_update(
             depth_band:             input.depth_band,
             anti_alias:             input.anti_alias,
             hdr_text_coverage_bias: input.hdr_text_coverage_bias,
+            brightness:             input.brightness,
             material_candidate:     input.material_candidate,
         });
     } else {
@@ -1496,6 +1522,7 @@ fn upsert_rebuilt_text_run(input: TextRunUpdate<'_>) {
         depth_band,
         anti_alias,
         hdr_text_coverage_bias,
+        brightness,
         material_candidate,
         ..
     } = input;
@@ -1532,6 +1559,7 @@ fn upsert_rebuilt_text_run(input: TextRunUpdate<'_>) {
         depth_band,
         anti_alias,
         hdr_text_coverage_bias,
+        brightness,
         material_slot,
     );
     match back_placement {
@@ -1549,6 +1577,7 @@ fn upsert_rebuilt_text_run(input: TextRunUpdate<'_>) {
                 depth_band,
                 anti_alias,
                 hdr_text_coverage_bias,
+                brightness,
                 material_slot,
             );
             backend.batch_store_mut().upsert_run(
@@ -1580,6 +1609,7 @@ struct RenderOnlyTextRunInput<'a> {
     depth_band:             TextDepthBand,
     anti_alias:             AntiAlias,
     hdr_text_coverage_bias: HdrTextCoverageBias,
+    brightness:             Brightness,
     material_candidate:     MaterialSlotCandidate,
 }
 
@@ -1597,6 +1627,7 @@ fn refresh_text_run_record(input: RenderOnlyTextRunInput<'_>) {
         depth_band,
         anti_alias,
         hdr_text_coverage_bias,
+        brightness,
         material_candidate,
     } = input;
     let Some(material_slot) = append_text_material_row(builder, storage_key, material_candidate)
@@ -1611,6 +1642,7 @@ fn refresh_text_run_record(input: RenderOnlyTextRunInput<'_>) {
         depth_band,
         anti_alias,
         hdr_text_coverage_bias,
+        brightness,
         material_slot,
     );
     backend
@@ -1629,6 +1661,7 @@ fn refresh_text_run_record(input: RenderOnlyTextRunInput<'_>) {
                 depth_band,
                 anti_alias,
                 hdr_text_coverage_bias,
+                brightness,
                 material_slot,
             );
             backend
@@ -1691,20 +1724,13 @@ fn readable_back_placement(
 ) -> TextRunPlacement {
     let mut transform = front.transform;
     let physical_plane = if let Some(frame) = frame {
+        let back = ReadableBackPlacement::from(frame);
         let world_centre = front
             .transform
             .transform_point3(Vec3::new(ink_centre, 0.0, 0.0));
-        let frame_matrix = frame.to_matrix();
-        let in_frame = frame_matrix.inverse().transform_point3(world_centre);
-        let back_centre =
-            frame_matrix.transform_point3(Vec3::new(-in_frame.x, in_frame.y, -in_frame.z));
+        let back_centre = back.point(world_centre);
         transform.w_axis += (back_centre - world_centre).extend(0.0);
-        let mut plane = front.physical_plane;
-        plane.coefficients.w = 2.0f32.mul_add(
-            -plane.coefficients.truncate().dot(frame.translation()),
-            -plane.coefficients.w,
-        );
-        plane
+        back.plane(front.physical_plane)
     } else {
         let centre_x = panel.world_width().mul_add(0.5, -panel.anchor_offsets().0);
         transform.w_axis += front.transform.x_axis * (2.0 * (centre_x - ink_centre));
@@ -1823,6 +1849,7 @@ fn run_record_for(
     depth_band: TextDepthBand,
     anti_alias: AntiAlias,
     hdr_text_coverage_bias: HdrTextCoverageBias,
+    brightness: Brightness,
     material: MaterialSlotId,
 ) -> PathRenderRecord {
     PathRenderRecord {
@@ -1836,8 +1863,8 @@ fn run_record_for(
         oit_paint_order:        panel_text_child.oit_paint_order,
         aa_flags:               anti_alias.aa_flags(),
         text_coverage_bias:     hdr_text_coverage_bias.shader_value(),
-        padding:                0,
         tooltip_depth_priority: depth_band.shader_flag(),
+        brightness:             brightness.factor(),
     }
 }
 
@@ -2135,8 +2162,8 @@ fn padded_run_records(records: &[PathRenderRecord], run_capacity: u32) -> Vec<Pa
             oit_paint_order:        0.0,
             aa_flags:               0,
             text_coverage_bias:     0.0,
-            padding:                0,
             tooltip_depth_priority: 0,
+            brightness:             Brightness::FULL.factor(),
         },
     );
     padded
@@ -2601,6 +2628,7 @@ mod tests {
     use bevy::core_pipeline::core_3d::TransparentSortingInfo3d;
     use bevy::core_pipeline::prepass::OpaqueNoLightmap3dBatchSetKey;
     use bevy::core_pipeline::prepass::OpaqueNoLightmap3dBinKey;
+    use bevy::ecs::entity_disabling::Disabled;
     use bevy::material::labels::DrawFunctionId;
     use bevy::render::batching::gpu_preprocessing::GpuPreprocessingMode;
     use bevy::render::mesh::allocator::MeshSlabs;
@@ -3859,6 +3887,40 @@ mod tests {
     }
 
     #[test]
+    fn disabled_panel_batch_records_restore_after_reenabling() {
+        let mut app = pipeline_app();
+        let panel = spawn_panel(&mut app, two_text_tree());
+        let tool = app.world_mut().spawn(Visibility::Inherited).id();
+        app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        settle(&mut app);
+        let shown = store_stats(&app);
+        assert_eq!(shown.1, 2, "the face must draw both labels first");
+        for owner in [panel, tool] {
+            app.world_mut().entity_mut(owner).insert(Disabled);
+            app.update();
+            assert_eq!(
+                store_stats(&app),
+                (0, 0, 0),
+                "disabled owners leave no text"
+            );
+            app.world_mut().entity_mut(owner).remove::<Disabled>();
+            app.update();
+            assert_eq!(
+                store_stats(&app),
+                shown,
+                "reenabling restores existing text"
+            );
+        }
+        app.world_mut().entity_mut(panel).despawn();
+        app.update();
+        assert_eq!(
+            store_stats(&app),
+            (0, 0, 0),
+            "tool despawn retires its text"
+        );
+    }
+
+    #[test]
     fn hidden_panel_retains_text_material_rows_without_batched_runs() {
         let mut app = pipeline_app();
         let panel = spawn_panel(&mut app, two_text_tree());
@@ -3938,7 +4000,7 @@ mod tests {
             .id();
         let holder = app
             .world_mut()
-            .spawn((Transform::default(), ChildOf(tool)))
+            .spawn((Transform::default(), Visibility::Inherited, ChildOf(tool)))
             .id();
         app.world_mut().entity_mut(panel).insert(ChildOf(holder));
         settle(&mut app);
@@ -4492,7 +4554,9 @@ mod tests {
         ));
 
         let panel_depth = 0.5_f32;
-        let background_depth = panel_depth + render::TOOLTIP_NDC_DEPTH_PRIORITY;
+        // The opaque tooltip background sits one relative layer behind its plane.
+        let background_depth = panel_depth.mul_add(-constants::RELATIVE_DEPTH_STEP, panel_depth)
+            + render::TOOLTIP_NDC_DEPTH_PRIORITY;
         let text_depth_separation = 0.000_001_f32;
         let text_before_oit_offset = panel_depth
             + if tooltip_record.tooltip_depth_priority == 1 {
@@ -4501,7 +4565,7 @@ mod tests {
                 0.0
             };
         assert!(
-            text_before_oit_offset > background_depth + constants::OIT_PAINT_STEP,
+            text_before_oit_offset > background_depth * (1.0 + constants::RELATIVE_DEPTH_STEP),
             "tooltip text must survive the opaque comparison against its own banded background"
         );
         assert!(
@@ -4825,8 +4889,8 @@ mod tests {
             oit_paint_order:        0.0,
             aa_flags:               AntiAlias::Both.aa_flags(),
             text_coverage_bias:     0.0,
-            padding:                0,
             tooltip_depth_priority: 0,
+            brightness:             Brightness::FULL.factor(),
         };
 
         for count in 0..=8_usize {

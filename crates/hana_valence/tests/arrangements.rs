@@ -364,8 +364,7 @@ fn member_entities(app: &mut App, arrangement: Entity) -> Vec<Entity> {
     app.world_mut()
         .get::<Members>(arrangement)
         .map(Members::iter)
-        .map(Iterator::collect)
-        .unwrap_or_default()
+        .map_or_default(Iterator::collect)
 }
 
 fn queue_late_arrangement(mut commands: Commands) {
@@ -814,6 +813,18 @@ fn member_and_attachment_retargeting_update_independent_reverse_relationships() 
 }
 
 #[test]
+fn fold_plugin_updates_without_virtual_time_when_no_fold_exists() {
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        AssetPlugin::default(),
+        FoldPlugin,
+    ));
+    assert!(!app.world().contains_resource::<Time<Virtual>>());
+    app.update();
+}
+
+#[test]
 fn arrangement_and_fold_plugins_leave_one_application_owned_resolver_for_late_inputs() {
     let mut app = App::new();
     app.add_plugins((
@@ -861,12 +872,11 @@ fn arrangement_and_fold_plugins_leave_one_application_owned_resolver_for_late_in
     let resolver_count = app
         .get_schedule(PostUpdate)
         .and_then(|schedule| schedule.systems().ok())
-        .map(|systems| {
+        .map_or_default(|systems| {
             systems
                 .filter(|(_, system)| system.name().contains("resolve_anchors"))
                 .count()
-        })
-        .unwrap_or_default();
+        });
     assert_eq!(resolver_count, 1);
     assert_eq!(
         app.world()
@@ -2842,8 +2852,7 @@ fn unfilled_geometry_stays_silent_while_an_authoring_gap_warns_once() {
     let rotation = app
         .world()
         .get::<AnchorPose>(without_relationship)
-        .map(|pose| pose.rotation.into_inner())
-        .unwrap_or_default();
+        .map_or_default(|pose| pose.rotation.into_inner());
     let expected = Quat::from_axis_angle(Vec3::Y, QUARTER_TURN);
     assert!(
         rotation.dot(expected).abs() >= 1.0 - POSE_EPSILON,

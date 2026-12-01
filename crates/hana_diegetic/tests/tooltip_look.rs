@@ -245,7 +245,7 @@ fn unstyled_text_uses_the_drawn_row_label_size_and_palette() {
     let tooltip_size = style_size(&text);
     let ratio = tooltip_size / row_size;
     assert!(
-        (0.8..=0.9).contains(&ratio),
+        (ratio - 1.0).abs() <= 0.001,
         "tooltip size {tooltip_size} / drawn row-label size {row_size} = {ratio}"
     );
     let palette = ControlPalette::system_dark();
@@ -283,7 +283,7 @@ fn world_tooltip_text_matches_source_label_in_world_units() {
     let tooltip = world_text_height(scene.tooltip, "Text { text: \"tooltip look\"");
     let ratio = tooltip / source;
     assert!(
-        (0.8..=0.9).contains(&ratio),
+        (ratio - 1.0).abs() <= 0.001,
         "world tooltip text height {tooltip} / source label height {source} = {ratio}; local {:?}; global {:?}",
         scene.app.world().get::<Transform>(scene.tooltip),
         scene.app.world().get::<GlobalTransform>(scene.tooltip)
@@ -318,7 +318,7 @@ fn world_tooltip_uses_the_cube_label_size_in_meters() {
     let world_size = font_size
         * panel.points_to_world()
         * transform.affine().transform_vector3(Vec3::Y).length();
-    let expected_text_height = CUBE_TOOLTIP_LABEL_SIZE_METERS * 0.85;
+    let expected_text_height = CUBE_TOOLTIP_LABEL_SIZE_METERS;
     assert!(
         (world_size - expected_text_height).abs() < 0.0001,
         "cube tooltip text height {world_size} m; expected {expected_text_height} m"
@@ -337,7 +337,7 @@ fn unstyled_text_without_a_label_size_uses_the_default_text_style_baseline() {
     let tooltip_size = style_size(&text);
     let ratio = tooltip_size / baseline;
     assert!(
-        (0.8..=0.9).contains(&ratio),
+        (ratio - 1.0).abs() <= 0.001,
         "tooltip size {tooltip_size} / default TextStyle size {baseline} = {ratio}"
     );
 }

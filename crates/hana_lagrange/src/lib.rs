@@ -62,9 +62,11 @@ use fit::FitPlugin;
 #[cfg(feature = "fit_overlay")]
 pub use fit::FitTargetOverlayConfig;
 pub use fit::FitViewportInsets;
+pub use fit::FitViews;
 pub use fit::LookAt;
 pub use fit::LookAtAndZoomToFit;
 pub use fit::OutsideFitBounds;
+pub use fit::ResolvedFitView;
 pub use fit::SetFitTarget;
 pub use fit::ZoomBegin;
 pub use fit::ZoomContext;

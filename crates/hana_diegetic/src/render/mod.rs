@@ -44,7 +44,6 @@ pub use analytic_line_probe::AnalyticLineProbe;
 pub use analytic_line_probe::AnalyticLineProbePlugin;
 use analytic_paths::AnalyticPathPlugin;
 pub(crate) use analytic_paths::AtlasPublication;
-pub(crate) use analytic_paths::AtlasPublicationError;
 pub(crate) use analytic_paths::AtlasState;
 pub(crate) use analytic_paths::BandRecord;
 pub(crate) use analytic_paths::Bounds;
@@ -128,6 +127,7 @@ pub(crate) fn glyph_atlas_test_batch(
         }],
         PathRenderRecord {
             transform: Mat4::IDENTITY,
+            brightness: crate::Brightness::FULL.factor(),
             ..PathRenderRecord::zeroed()
         },
     );
@@ -163,10 +163,10 @@ use bevy::prelude::Component;
 use bevy::prelude::DetectChanges;
 #[cfg(test)]
 use bevy::prelude::Entity;
+use bevy::prelude::GlobalTransform;
 use bevy::prelude::Handle;
 use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Local;
-#[cfg(test)]
 use bevy::prelude::Mat4;
 use bevy::prelude::MessageReader;
 use bevy::prelude::Plugin;
@@ -183,6 +183,7 @@ use bevy::prelude::SystemSet;
 use bevy::prelude::Update;
 #[cfg(test)]
 use bevy::prelude::Vec2;
+use bevy::prelude::Vec3;
 use bevy::prelude::Window;
 use bevy::prelude::With;
 use bevy::render::Render;
@@ -192,6 +193,7 @@ use bevy::window::PrimaryWindow;
 #[cfg(test)]
 use bytemuck::Zeroable;
 pub(crate) use dirty::Dirty;
+pub use display_compensation::DisplayCompensatedVertexColors;
 use display_compensation::DisplayCompensationPlugin;
 pub use display_compensation::DisplayCompensationReadiness;
 pub(crate) use draw_order::CommandIndex;
@@ -213,6 +215,7 @@ pub(crate) use draw_order::PrimitiveOrdinal;
 pub(crate) use draw_order::ShapeOrdinal;
 use fill_batch::FillBatchPlugin;
 pub(crate) use fill_batch::SdfExtendedMaterial;
+use fill_batch::WorldPanelPlane;
 pub(crate) use fill_batch::set_sdf_material_table_buffer;
 use hana_kana::CascadeRootResource;
 use image_batch::ImageBatchPlugin;
@@ -270,16 +273,63 @@ use crate::constants::DIAGNOSTIC_LOG_TARGET;
 #[cfg(test)]
 use crate::layout::DrawBatchFamily;
 
+/// Places readable content on the opposite face of its stock.
+#[derive(Clone, Copy)]
+struct ReadableBackPlacement {
+    stock_to_world: Mat4,
+    world_to_stock: Mat4,
+}
+
+impl From<&GlobalTransform> for ReadableBackPlacement {
+    fn from(stock: &GlobalTransform) -> Self {
+        let stock_to_world = stock.to_matrix();
+        Self {
+            stock_to_world,
+            world_to_stock: stock_to_world.inverse(),
+        }
+    }
+}
+
+impl ReadableBackPlacement {
+    fn point(self, world: Vec3) -> Vec3 {
+        let stock = self.world_to_stock.transform_point3(world);
+        self.stock_to_world
+            .transform_point3(turn_about_stock_up(stock))
+    }
+
+    fn vector(self, world: Vec3) -> Vec3 {
+        let stock = self.world_to_stock.transform_vector3(world);
+        self.stock_to_world
+            .transform_vector3(turn_about_stock_up(stock))
+    }
+
+    fn transform(self, front: Mat4) -> Mat4 {
+        Mat4::from_cols(
+            self.vector(front.x_axis.truncate()).extend(0.0),
+            self.vector(front.y_axis.truncate()).extend(0.0),
+            self.vector(front.z_axis.truncate()).extend(0.0),
+            self.point(front.w_axis.truncate()).extend(1.0),
+        )
+    }
+
+    fn plane(self, mut front: WorldPanelPlane) -> WorldPanelPlane {
+        let stock_origin = self.stock_to_world.w_axis.truncate();
+        front.coefficients.w = 2.0f32.mul_add(
+            -front.coefficients.truncate().dot(stock_origin),
+            -front.coefficients.w,
+        );
+        front
+    }
+}
+
+const fn turn_about_stock_up(point: Vec3) -> Vec3 { Vec3::new(-point.x, point.y, -point.z) }
+
 /// Marks a world tooltip whose SDF, text, and OIT draws share a front depth band.
 #[derive(Component)]
 pub(crate) struct TooltipDepthPriority;
 
 /// Reverse-Z depth added to world tooltip draws after panel-local ordering.
 const TOOLTIP_NDC_DEPTH_PRIORITY: f32 = 0.000_1;
-
-/// Mirrors the non-OIT path shader's per-layer clip-depth spacing in tests.
-#[cfg(test)]
-const TEXT_CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.000_002;
 
 /// `PostUpdate` phase that spawns and despawns a panel's child entities —
 /// text runs, glyph meshes, and SDF geometry.

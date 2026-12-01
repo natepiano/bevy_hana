@@ -8,16 +8,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::MeasurementFailure;
+use super::ClockOrderCause;
+use super::MeasurementError;
 use super::ObservationClock;
 use super::ObservationExtent;
+use crate::ClockOrderError;
 use crate::Counter;
 use crate::CumulativeCounterSample;
 use crate::FrameContext;
 use crate::Gauge;
 use crate::IntervalGaugeSample;
-use crate::InvalidMetricSample;
 use crate::MetricKind;
+use crate::MetricSampleError;
 use crate::ObservationContext;
 use crate::ObservationEpoch;
 use crate::ObservationInterval;
@@ -75,7 +77,7 @@ impl<K: MetricKind> MetricRecorder<K> {
 
     fn epoch(&self) -> ObservationEpoch { lock(&self.shared.pending).epoch }
 
-    fn invalid(&self, epoch: ObservationEpoch, failure: MeasurementFailure) {
+    fn invalid(&self, epoch: ObservationEpoch, failure: MeasurementError) {
         self.push(
             epoch,
             ObservationExtent::Instant(self.shared.clock.now()),
@@ -102,7 +104,7 @@ impl MetricRecorder<Gauge> {
     /// Records a summary with its actual source endpoints while enabled.
     pub fn record_interval_with(
         &self,
-        value: impl FnOnce(&ObservationClock) -> Result<IntervalGaugeSample, InvalidMetricSample>,
+        value: impl FnOnce(&ObservationClock) -> Result<IntervalGaugeSample, MetricSampleError>,
     ) {
         if !self.shared.enabled.load(Ordering::Acquire) {
             return;
@@ -114,7 +116,7 @@ impl MetricRecorder<Gauge> {
                 ObservationExtent::Interval(sample.interval()),
                 PendingValue::Gauge(sample.value()),
             ),
-            Err(error) => self.invalid(epoch, MeasurementFailure::InvalidSample(error)),
+            Err(error) => self.invalid(epoch, MeasurementError::InvalidSample(error)),
         }
     }
 }
@@ -171,7 +173,12 @@ impl MetricRecorder<TimingSpan> {
                 ObservationExtent::Interval(interval),
                 PendingValue::Duration(interval.duration()),
             ),
-            Err(_) => self.invalid(epoch, MeasurementFailure::ClockDomain),
+            Err(error) => self.invalid(
+                epoch,
+                MeasurementError::ClockDomain(ClockOrderError(ClockOrderCause::ReversedSpan(
+                    error,
+                ))),
+            ),
         }
         result
     }
@@ -205,8 +212,7 @@ enum SpanCompletionState {
 impl Drop for SpanCompletion<'_> {
     fn drop(&mut self) {
         if matches!(self.state, SpanCompletionState::Measuring) {
-            self.recorder
-                .invalid(self.epoch, MeasurementFailure::Aborted);
+            self.recorder.invalid(self.epoch, MeasurementError::Aborted);
         }
     }
 }
@@ -236,7 +242,7 @@ pub(crate) enum PendingValue {
     Increment(u64),
     Total(CumulativeCounterSample),
     Duration(Duration),
-    Rejected(MeasurementFailure),
+    Rejected(MeasurementError),
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

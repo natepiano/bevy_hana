@@ -86,6 +86,22 @@ impl GlyphOutline {
                 .sum::<i32>()
                 != 0
     }
+
+    /// Whether the whole rectangle is provably inside ink.
+    ///
+    /// A contour touching the rectangle rejects it. Quadratic control hulls
+    /// conservatively enclose the curves, so uncertain boundary cells return
+    /// false and can fall back to point sampling.
+    #[must_use]
+    pub fn contains_rect(&self, rectangle: Rect) -> bool {
+        !rectangle.is_empty()
+            && self.contains(rectangle.center())
+            && self
+                .contours
+                .iter()
+                .flat_map(|contour| &contour.segments)
+                .all(|segment| !segment.may_intersect(rectangle, 8))
+    }
 }
 
 /// Why [`FontRegistry::text_outline`](super::FontRegistry::text_outline) could
@@ -118,6 +134,36 @@ struct OutlineSegment {
 }
 
 impl OutlineSegment {
+    /// Subdivision tightens a conservative control hull around the curve.
+    fn may_intersect(self, rectangle: Rect, remaining: u8) -> bool {
+        let hull = Rect::from_corners(self.start, self.end).union_point(self.control);
+        if hull.max.x < rectangle.min.x
+            || hull.min.x > rectangle.max.x
+            || hull.max.y < rectangle.min.y
+            || hull.min.y > rectangle.max.y
+        {
+            return false;
+        }
+        if remaining == 0 {
+            return true;
+        }
+        let left = self.start.lerp(self.control, 0.5);
+        let right = self.control.lerp(self.end, 0.5);
+        let middle = left.lerp(right, 0.5);
+        Self {
+            start:   self.start,
+            control: left,
+            end:     middle,
+        }
+        .may_intersect(rectangle, remaining - 1)
+            || Self {
+                start:   middle,
+                control: right,
+                end:     self.end,
+            }
+            .may_intersect(rectangle, remaining - 1)
+    }
+
     fn placed(segment: QuadraticSegment, scale: f32, pen: Vec2) -> Self {
         Self {
             start:   segment.start * scale + pen,
@@ -611,6 +657,43 @@ mod tests {
                 "{text:?} should draw no ink"
             );
         }
+    }
+
+    #[test]
+    fn whole_ink_rectangles_exclude_contours_counters_and_curved_boundaries() {
+        let holed = glyph(vec![
+            square(Vec2::ZERO, Vec2::splat(4.0), true),
+            square(Vec2::ONE, Vec2::splat(3.0), false),
+        ]);
+        assert!(holed.contains_rect(Rect::from_corners(Vec2::splat(0.2), Vec2::splat(0.8))));
+        let across_counter = Rect::from_corners(Vec2::splat(0.2), Vec2::new(3.5, 1.2));
+        assert!(holed.contains(across_counter.center()));
+        assert!(
+            !holed.contains_rect(across_counter),
+            "an ink centre cannot certify a rectangle crossing the counter"
+        );
+        assert!(
+            !holed.contains_rect(Rect::from_corners(Vec2::ZERO, Vec2::splat(0.5))),
+            "touching the outer contour must retain the sampling fallback"
+        );
+        let arch = glyph(vec![OutlineContour {
+            segments: vec![
+                OutlineSegment {
+                    start:   Vec2::ZERO,
+                    control: Vec2::new(1.0, 2.0),
+                    end:     Vec2::new(2.0, 0.0),
+                },
+                line(Vec2::new(2.0, 0.0), Vec2::ZERO),
+            ],
+        }]);
+        assert!(
+            arch.contains_rect(Rect::from_corners(Vec2::new(0.9, 0.2), Vec2::new(1.1, 0.4))),
+            "curve subdivision must certify interior ink even inside the coarse control hull"
+        );
+        assert!(
+            !arch.contains_rect(Rect::from_corners(Vec2::new(0.9, 0.9), Vec2::new(1.1, 1.1))),
+            "the arch boundary intersects this rectangle"
+        );
     }
 
     #[test]

@@ -712,6 +712,7 @@ pub(super) struct CommonEl {
     interactivity:              Cascade<WidgetInteractivity>,
     editable:                   Option<ImePanelField>,
     widget:                     Option<WidgetSpec>,
+    icon_child:                 Option<Box<IconChild>>,
     /// Boxed so the per-state appearance a widget element authors does not
     /// widen every ordinary element declaration.
     appearance:                 Option<Box<StateAppearance>>,
@@ -730,6 +731,25 @@ pub(super) struct CommonEl {
     hairline_fade:              Cascade<HairlineFade>,
     shadow_casting:             Cascade<ShadowCasting>,
     precompose:                 PrecomposeMode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct IconChild {
+    icon: Icon,
+    size: Dimension,
+    slot: Option<VisualSlotId>,
+}
+
+impl IconChild {
+    fn into_element(self) -> Element {
+        let size = Sizing::fixed(self.size);
+        let element = El::new().width(size).height(size);
+        let element = match self.slot {
+            Some(slot) => element.visual_slot(slot),
+            None => element,
+        };
+        element.into_element(ElementContent::Icon(self.icon))
+    }
 }
 
 /// An erased generated-editor part declaration retained by an editable field.
@@ -933,6 +953,7 @@ impl Default for CommonEl {
             interactivity:              Cascade::Inherit,
             editable:                   None,
             widget:                     None,
+            icon_child:                 None,
             appearance:                 None,
             editor_origin:              EditorElementOrigin::Authored,
             editor_text:                None,
@@ -2143,6 +2164,17 @@ impl<L> El<L, WidgetElement<Button>> {
     }
 }
 
+impl El<Overlay, WidgetElement<Button>> {
+    pub(crate) fn with_icon(mut self, icon: Icon, size: impl Into<Dimension>) -> Self {
+        self.common.icon_child = Some(Box::new(IconChild {
+            icon,
+            size: size.into(),
+            slot: Some(VisualSlotId::BUTTON_GLYPH),
+        }));
+        self
+    }
+}
+
 impl<L> El<L, WidgetElement<Slider>> {
     /// Sets the slider's stable reset target.
     ///
@@ -2242,6 +2274,15 @@ impl<L, Role> El<L, Role> {
     pub const fn precompose_ldr(mut self) -> Self {
         self.common.precompose = PrecomposeMode::Ldr;
         self
+    }
+
+    fn into_container(mut self) -> (Element, Option<Box<IconChild>>)
+    where
+        L: ChildLayoutState,
+        Role: ElementRole,
+    {
+        let icon = self.common.icon_child.take();
+        (self.into_element(ElementContent::Empty), icon)
     }
 
     /// Converts this declaration into an [`Element`] with the given content.
@@ -2683,8 +2724,12 @@ impl LayoutBuilder {
     {
         let mut tree = LayoutTree::new();
         tree.tooltip_body_style_origins = el.common.tooltip_body_style_origins;
-        let root = tree.add(el.into_element(ElementContent::Empty));
+        let (element, icon) = el.into_container();
+        let root = tree.add(element);
         tree.set_root(root);
+        if let Some(icon) = icon {
+            tree.add_child(root, icon.into_element());
+        }
 
         Self {
             tree,
@@ -2805,9 +2850,11 @@ impl LayoutBuilder {
         Role: ElementRole,
     {
         let parent = self.current_parent();
-        let index = self
-            .tree
-            .add_child(parent, el.into_element(ElementContent::Empty));
+        let (element, icon) = el.into_container();
+        let index = self.tree.add_child(parent, element);
+        if let Some(icon) = icon {
+            self.tree.add_child(index, icon.into_element());
+        }
         self.parent_stack.push(index);
         children(self);
         self.parent_stack.pop();
@@ -2876,12 +2923,16 @@ impl LayoutBuilder {
 
     fn add_icon(&mut self, icon: Icon) {
         let parent = self.current_parent();
-        let size = super::Pt(icon.size_value());
-        let element = El::new()
-            .width(Sizing::fixed(size))
-            .height(Sizing::fixed(size))
-            .into_element(ElementContent::Icon(icon));
-        self.tree.add_child(parent, element);
+        let size = super::Pt(icon.size_value()).into();
+        self.tree.add_child(
+            parent,
+            IconChild {
+                icon,
+                size,
+                slot: None,
+            }
+            .into_element(),
+        );
     }
 
     fn add_image<L, Role>(&mut self, el: El<L, Role>, handle: Handle<Image>, tint: Color)

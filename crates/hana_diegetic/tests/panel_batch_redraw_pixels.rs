@@ -15,7 +15,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::Extent3d;
 use bevy::render::render_resource::TextureDimension;
 use bevy::render::render_resource::TextureFormat;
+use bevy::render::view::DebandDither;
 use bevy::render::view::Tonemapping;
+use bevy::shader::Source;
 use bevy::window::WindowRef;
 use drawn_support::CaptureRegion;
 use drawn_support::CaseApp;
@@ -23,9 +25,12 @@ use drawn_support::DrawnCase;
 use drawn_support::dump_pixels;
 use drawn_support::run_cases;
 use hana_diegetic::Anchor;
+use hana_diegetic::Brightness;
 use hana_diegetic::CascadeEntityCommandsExt as _;
+use hana_diegetic::CascadeSet;
 use hana_diegetic::DiegeticPanel;
 use hana_diegetic::DiegeticPanelCommands as _;
+use hana_diegetic::DiegeticText;
 use hana_diegetic::DiegeticTextBatch;
 use hana_diegetic::El;
 use hana_diegetic::GlyphShadowMode;
@@ -56,16 +61,21 @@ const OLD_LINE: Color = Color::srgb_u8(250, 210, 40);
 const NEW_LINE: Color = Color::srgb_u8(40, 245, 215);
 const IMAGE_RED: [u8; 4] = [230, 35, 55, 255];
 const IMAGE_GREEN: [u8; 4] = [35, 220, 80, 255];
+const IMAGE_HALF_GREY: [u8; 4] = [39, 39, 39, 255];
+const IMAGE_THREE_QUARTERS_GREY: [u8; 4] = [58, 58, 58, 255];
 
 #[derive(Clone, Copy)]
 enum TestImage {
     Red,
     Green,
+    HalfGrey,
+    ThreeQuartersGrey,
 }
 
 #[derive(Clone, Copy)]
 struct PanelLook {
     text:        &'static str,
+    text_color:  Color,
     fill:        Color,
     line:        Color,
     image:       TestImage,
@@ -74,6 +84,7 @@ struct PanelLook {
 
 const INITIAL: PanelLook = PanelLook {
     text:        "OLD",
+    text_color:  Color::WHITE,
     fill:        OLD_FILL,
     line:        OLD_LINE,
     image:       TestImage::Red,
@@ -82,8 +93,10 @@ const INITIAL: PanelLook = PanelLook {
 
 #[derive(Clone)]
 struct TestImages {
-    red:   Handle<Image>,
-    green: Handle<Image>,
+    red:                 Handle<Image>,
+    green:               Handle<Image>,
+    half_grey:           Handle<Image>,
+    three_quarters_grey: Handle<Image>,
 }
 
 impl TestImages {
@@ -91,6 +104,8 @@ impl TestImages {
         match image {
             TestImage::Red => self.red.clone(),
             TestImage::Green => self.green.clone(),
+            TestImage::HalfGrey => self.half_grey.clone(),
+            TestImage::ThreeQuartersGrey => self.three_quarters_grey.clone(),
         }
     }
 }
@@ -151,8 +166,10 @@ fn solid_image(color: [u8; 4]) -> Image {
 fn add_test_images(app: &mut CaseApp) -> TestImages {
     let mut images = app.world_mut().resource_mut::<Assets<Image>>();
     TestImages {
-        red:   images.add(solid_image(IMAGE_RED)),
-        green: images.add(solid_image(IMAGE_GREEN)),
+        red:                 images.add(solid_image(IMAGE_RED)),
+        green:               images.add(solid_image(IMAGE_GREEN)),
+        half_grey:           images.add(solid_image(IMAGE_HALF_GREY)),
+        three_quarters_grey: images.add(solid_image(IMAGE_THREE_QUARTERS_GREY)),
     }
 }
 
@@ -172,7 +189,7 @@ fn panel_tree(look: PanelLook, images: &TestImages) -> LayoutTree {
         Text::new(
             look.text,
             TextStyle::new(Mm(10.0))
-                .with_color(Color::WHITE)
+                .with_color(look.text_color)
                 .with_shadow_mode(GlyphShadowMode::None),
         )
         .id(LABEL_ID)
@@ -481,6 +498,111 @@ fn image_swap_redraws_in_the_same_frame() -> Result<(), String> {
     )
 }
 
+#[derive(Component)]
+enum PendingPanelBrightness {
+    Override(Brightness),
+    Inherit,
+}
+
+fn apply_panel_brightness(
+    pending: Query<(Entity, &PendingPanelBrightness)>,
+    mut commands: Commands,
+) {
+    for (panel, brightness) in &pending {
+        let mut panel = commands.entity(panel);
+        match brightness {
+            PendingPanelBrightness::Override(brightness) => panel.override_brightness(*brightness),
+            PendingPanelBrightness::Inherit => panel.inherit_brightness(),
+        };
+        panel.remove::<PendingPanelBrightness>();
+    }
+}
+
+fn brightness_changes_redraw_only_one_panel() -> Result<(), String> {
+    const fn grey_swatch(level: f32, alpha: f32) -> Color {
+        let grey = level / 255.0;
+        Color::srgba(grey, grey, grey, alpha / 255.0)
+    }
+
+    // Both retained panels use the red texture and share one image batch.
+    const AUTHORED: PanelLook = PanelLook {
+        text_color: Color::srgb_u8(245, 215, 140),
+        fill: Color::srgba_u8(100, 170, 240, 190),
+        ..INITIAL
+    };
+    // These authored grey swatches give the reference views the expected sRGB values.
+    const HALF: PanelLook = PanelLook {
+        text_color: grey_swatch(107.981_5, 255.0),
+        fill: grey_swatch(80.086, 190.0),
+        line: grey_swatch(103.115, 255.0),
+        image: TestImage::HalfGrey,
+        ..AUTHORED
+    };
+    const THREE_QUARTERS: PanelLook = PanelLook {
+        text_color: grey_swatch(161.972_25, 255.0),
+        fill: grey_swatch(120.129, 190.0),
+        line: grey_swatch(154.672_5, 255.0),
+        image: TestImage::ThreeQuartersGrey,
+        ..AUTHORED
+    };
+    let mut scene = setup_panel_scene(AUTHORED, PanelReference::Empty)?;
+    scene.app.add_systems(
+        PostUpdate,
+        apply_panel_brightness.before(CascadeSet::Propagate),
+    );
+    scene
+        .app
+        .world_mut()
+        .insert_resource(ClearColor(Color::srgb_u8(18, 26, 33)));
+    scene.app.settle()?;
+    let [authored, _] = scene.views.capture(&mut scene.app)?;
+    let mut previous = slot_pixels(&authored, false);
+    for (label, factor, grey) in [
+        ("add brightness override", 0.5, HALF),
+        ("replace brightness override", 0.75, THREE_QUARTERS),
+    ] {
+        let reference = spawn_panel(
+            &mut scene.app,
+            grey,
+            &scene.images,
+            -PANEL_SLOT_X,
+            PanelBatchView::FreshReference,
+        )?;
+        scene.app.settle()?;
+        scene
+            .app
+            .world_mut()
+            .entity_mut(scene.panel)
+            .insert(PendingPanelBrightness::Override(Brightness::new(factor)));
+        let [actual, expected] = scene.views.capture(&mut scene.app)?;
+        assert_sibling_unchanged(&authored, &actual)?;
+        let clear_row = (VIEW_SIZE.x * 4) as usize;
+        assert_eq!(
+            &actual[..clear_row],
+            &authored[..clear_row],
+            "the clear row must keep its pixels"
+        );
+        let changed = slot_pixels(&actual, false);
+        assert_redrawn(label, &previous, &changed, &slot_pixels(&expected, false))?;
+        previous = changed;
+        scene.app.world_mut().despawn(reference);
+    }
+
+    scene
+        .app
+        .world_mut()
+        .entity_mut(scene.panel)
+        .insert(PendingPanelBrightness::Inherit);
+    let [actual, _] = scene.views.capture(&mut scene.app)?;
+    assert_sibling_unchanged(&authored, &actual)?;
+    assert_redrawn(
+        "inherit brightness",
+        &previous,
+        &slot_pixels(&actual, false),
+        &slot_pixels(&authored, false),
+    )
+}
+
 fn moved_panel_redraws_in_the_same_frame() -> Result<(), String> {
     let final_look = PanelLook {
         translation: Vec3::new(0.022, -0.014, 0.0),
@@ -535,6 +657,121 @@ fn quiet_frame_keeps_every_painted_pixel() -> Result<(), String> {
 }
 
 #[test]
+fn landed_world_word_reports_the_gpu_material() -> Result<(), String> {
+    let mut app = CaseApp::new();
+    let shader = {
+        let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+        let id = shaders
+            .iter()
+            .find(|(_, shader)| shader.path.ends_with("/analytic_path.wesl"))
+            .map(|(id, _)| id)
+            .ok_or("missing analytic path shader")?;
+        let mut shader = shaders.get_mut(id).ok_or("missing analytic path shader")?;
+        (id, add_word_material_readout(&mut shader)?)
+    };
+    let result = capture_landed_world_word(&mut app).and_then(|pixels| {
+        let core = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .max_by_key(|pixel| (pixel[2], pixel[0]))
+            .ok_or("the word capture has no pixels")?;
+        // Red carries the original output. Green carries the unlit bit.
+        // Blue carries the uploaded alpha. The capture blends all three against black.
+        if core[0] < 220 || core[1] < 250 || core[2] < 250 {
+            return Err(format!(
+                "dim landed word: output red {}, unlit {}, row alpha {}",
+                core[0], core[1], core[2]
+            ));
+        }
+        Ok(())
+    });
+    let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+    shaders
+        .get_mut(shader.0)
+        .ok_or("missing analytic path shader")?
+        .source = shader.1;
+    result
+}
+
+fn add_word_material_readout(shader: &mut Shader) -> Result<Source, String> {
+    let source = shader.source.as_str();
+    let post_lighting = "out.color = main_pass_post_lighting_processing(pbr_input, out.color);";
+    if !source.contains(post_lighting) {
+        return Err(String::from(
+            "the analytic fragment has no post-lighting color",
+        ));
+    }
+    let tagged = source.replacen(
+        post_lighting,
+        concat!(
+            "out.color = main_pass_post_lighting_processing(pbr_input, out.color);\n",
+            "    let unlit = (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u;\n",
+            "    out.color = vec4<f32>(out.color.r, select(0.0, 1.0, unlit), material_alpha, out.color.a);",
+        ),
+        1,
+    );
+    Ok(std::mem::replace(
+        &mut shader.source,
+        Source::Wesl(tagged.into()),
+    ))
+}
+
+fn capture_landed_world_word(app: &mut CaseApp) -> Result<Vec<u8>, String> {
+    let region = CaptureRegion::new(VIEW_SIZE, UVec2::ZERO, VIEW_SIZE);
+    let target = app.target(region);
+    // The window camera selects the identity display transform for this capture.
+    app.world_mut().spawn((
+        Camera3d::default(),
+        RenderTarget::Window(WindowRef::Primary),
+        Tonemapping::None,
+        DebandDither::Disabled,
+    ));
+    app.world_mut().spawn((
+        Camera3d::default(),
+        RenderTarget::Image(target.clone().into()),
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: 0.04,
+            },
+            ..OrthographicProjection::default_3d()
+        }),
+        Tonemapping::None,
+        DebandDither::Disabled,
+        Msaa::Off,
+        Transform::from_xyz(0.0, 0.0, 0.1).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    let color = LinearRgba::rgb(0.82, 0.84, 0.88);
+    let word = app
+        .world_mut()
+        .spawn(
+            DiegeticText::world("hana")
+                .size(Mm(16.0))
+                .bold()
+                .unlit()
+                .color(Color::LinearRgba(color.with_alpha(0.04)))
+                .alpha_mode(AlphaMode::Blend)
+                .anchor(Anchor::Center)
+                .build(),
+        )
+        .id();
+    app.settle()?;
+    let style = TextStyle::new(Mm(16.0))
+        .bold()
+        .with_unlit()
+        .with_color(Color::LinearRgba(color))
+        .with_alpha_mode(AlphaMode::Blend);
+    let changed = app
+        .world_mut()
+        .run_system_once(move |mut text: PanelText| text.set_sole_style(word, style.clone()))
+        .map_err(|error| error.to_string())?;
+    if !changed {
+        return Err(String::from("the world word has no text run"));
+    }
+    app.capture(target)
+}
+
+#[test]
 fn drawn_panel_batch_redraw_cases_share_a_renderer() -> Result<(), String> {
     run_cases(&[
         DrawnCase {
@@ -552,6 +789,10 @@ fn drawn_panel_batch_redraw_cases_share_a_renderer() -> Result<(), String> {
         DrawnCase {
             name: "image_swap_redraws_in_the_same_frame",
             run:  image_swap_redraws_in_the_same_frame,
+        },
+        DrawnCase {
+            name: "brightness_changes_redraw_only_one_panel",
+            run:  brightness_changes_redraw_only_one_panel,
         },
         DrawnCase {
             name: "moved_panel_redraws_in_the_same_frame",

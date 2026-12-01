@@ -2082,7 +2082,7 @@ mod tests {
                     .map_err(|error| error.to_string())?;
                 let entity = app.world_mut().spawn(panel).id();
                 let predicted_width = title_bar_size(&visible, &state, &fonts, &measurer).x;
-                cases.push((entity, width, visible.title.clone(), predicted_width));
+                cases.push((entity, width, visible.title, predicted_width));
             }
         }
         app.update();

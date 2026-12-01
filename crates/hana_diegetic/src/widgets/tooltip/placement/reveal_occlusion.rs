@@ -133,16 +133,32 @@ impl WorldTooltipRevealOcclusion<'_, '_> {
         {
             return true;
         }
-        ![
-            Anchor::TopLeft,
-            Anchor::TopRight,
-            Anchor::BottomRight,
-            Anchor::BottomLeft,
-            Anchor::Center,
-        ]
-        .into_iter()
-        .any(|anchor| scene_occlusion.blocks(origin, plane.point(anchor)))
+        !tooltip_body_covered(
+            origin,
+            [
+                Anchor::TopLeft,
+                Anchor::TopRight,
+                Anchor::BottomRight,
+                Anchor::BottomLeft,
+            ]
+            .map(|anchor| plane.point(anchor)),
+            &mut scene_occlusion,
+        )
     }
+}
+
+/// A scene mesh covers the help when it blocks a corner or the centre.
+pub(super) fn tooltip_body_covered(
+    origin: Vec3,
+    corners: [Vec3; 4],
+    scene_occlusion: &mut SceneOcclusion<'_, '_, '_>,
+) -> bool {
+    let [top_left, top_right, bottom_right, bottom_left] = corners;
+    let centre = (top_left + top_right + bottom_right + bottom_left) * 0.25;
+    corners
+        .into_iter()
+        .chain([centre])
+        .any(|point| scene_occlusion.blocks(origin, point))
 }
 
 /// A scene mesh's layers, material, interaction role, and panel owner.

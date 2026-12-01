@@ -276,6 +276,15 @@ impl PanelText<'_, '_> {
         true
     }
 
+    /// Reads a named run's authored style before layout converts its units.
+    #[must_use]
+    pub fn style(&self, panel: Entity, id: &PanelElementId) -> Option<&TextStyle> {
+        let child = self.entity(panel, id)?;
+        let element = self.layouts.get(child).ok()?.element_idx;
+        let (data, _, _) = self.panels.get(panel).ok()?;
+        data.tree().element_style(element)
+    }
+
     /// Reads the lone run's authored style, before layout converts its units or
     /// shaping derives a render style. Returns `None` for a missing or ambiguous run.
     #[must_use]

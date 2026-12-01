@@ -529,23 +529,26 @@ pub(super) fn bounds_intersect_viewport(bounds: PanelScreenBounds, viewport: Rec
 }
 
 pub(super) fn bounds_fit_viewport(top_left: Vec2, size: Vec2, viewport: Rect) -> bool {
-    let bottom_right = top_left + size;
-    top_left.x >= viewport.min.x + TOOLTIP_VIEWPORT_MARGIN - TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && top_left.y
-            >= viewport.min.y + TOOLTIP_VIEWPORT_MARGIN - TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && bottom_right.x
-            <= viewport.max.x - TOOLTIP_VIEWPORT_MARGIN + TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && bottom_right.y
-            <= viewport.max.y - TOOLTIP_VIEWPORT_MARGIN + TOOLTIP_PROJECTION_ROUNDING_PIXELS
+    bounds_fit_window(top_left, size, inset_for_margin(viewport))
+}
+
+pub(super) fn inset_for_margin(viewport: Rect) -> Rect {
+    let margin = Vec2::splat(TOOLTIP_VIEWPORT_MARGIN);
+    Rect {
+        min: viewport.min + margin,
+        max: viewport.max - margin,
+    }
 }
 
 /// Whether bounds, including their painted shadow, lie wholly in the window.
-pub(super) fn bounds_fit_window(top_left: Vec2, size: Vec2, viewport: Rect) -> bool {
-    let bottom_right = top_left + size;
-    top_left.x >= viewport.min.x - TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && top_left.y >= viewport.min.y - TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && bottom_right.x <= viewport.max.x + TOOLTIP_PROJECTION_ROUNDING_PIXELS
-        && bottom_right.y <= viewport.max.y + TOOLTIP_PROJECTION_ROUNDING_PIXELS
+pub(super) const fn bounds_fit_window(top_left: Vec2, size: Vec2, viewport: Rect) -> bool {
+    span_fits_window(top_left.x, size.x, viewport.min.x, viewport.max.x)
+        && span_fits_window(top_left.y, size.y, viewport.min.y, viewport.max.y)
+}
+
+pub(super) const fn span_fits_window(start: f32, length: f32, min: f32, max: f32) -> bool {
+    start >= min - TOOLTIP_PROJECTION_ROUNDING_PIXELS
+        && start + length <= max + TOOLTIP_PROJECTION_ROUNDING_PIXELS
 }
 
 #[cfg(test)]
@@ -557,16 +560,40 @@ mod tests {
         let viewport = tooltip::zero_origin_viewport(Vec2::splat(100.0));
         let margin = TOOLTIP_VIEWPORT_MARGIN;
         let usable = margin.mul_add(-2.0, viewport.width());
-        assert!(bounds_fit_viewport(
-            Vec2::new(margin - 0.000_002, margin),
-            Vec2::splat(usable + 0.000_002),
-            viewport,
-        ));
-        assert!(!bounds_fit_viewport(
-            Vec2::new(margin - 0.1, margin),
-            Vec2::splat(usable + 0.1),
-            viewport,
-        ));
+        for (name, top_left, size, viewport, fits) in [
+            (
+                "projection rounding",
+                Vec2::new(margin - 0.000_002, margin),
+                Vec2::splat(usable + 0.000_002),
+                viewport,
+                true,
+            ),
+            (
+                "past the margin",
+                Vec2::new(margin - 0.1, margin),
+                Vec2::splat(usable + 0.1),
+                viewport,
+                false,
+            ),
+            (
+                "viewport narrower than both margins",
+                Vec2::new(7.0, margin),
+                Vec2::new(0.005, 1.0),
+                tooltip::zero_origin_viewport(Vec2::new(15.0, 100.0)),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                bounds_fit_viewport(top_left, size, viewport),
+                fits,
+                "{name}"
+            );
+            assert_eq!(
+                bounds_fit_window(top_left, size, inset_for_margin(viewport)),
+                fits,
+                "inset viewport: {name}"
+            );
+        }
     }
 
     #[test]

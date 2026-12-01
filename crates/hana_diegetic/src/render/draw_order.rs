@@ -27,6 +27,8 @@ use super::constants::LAYER_DEPTH_BIAS;
 #[cfg(test)]
 use super::constants::OIT_PACKED_PAINT_RANGE;
 use super::constants::OIT_PAINT_STEP;
+#[cfg(test)]
+use super::constants::RELATIVE_DEPTH_STEP;
 use super::panel_shapes;
 use super::panel_shapes::PanelShapeLineLook;
 use crate::layout::BoundingBox;
@@ -890,13 +892,13 @@ mod tests {
         ];
         for (name, shader, expected_callers) in shaders {
             let lines = shader.lines().map(str::trim).collect::<Vec<_>>();
-            let tolerance = lines
+            let slack = lines
                 .iter()
-                .find_map(|line| line.strip_prefix("const OIT_OCCLUSION_TOLERANCE: f32 = "))
+                .find_map(|line| line.strip_prefix("const OIT_OCCLUSION_SLACK: f32 = "))
                 .and_then(|value| value.strip_suffix(';'))
                 .and_then(|value| value.parse::<f32>().ok())
-                .expect("each oit_draw shader declares its occlusion tolerance");
-            assert_eq!(tolerance.to_bits(), OIT_PAINT_STEP.to_bits(), "{name}");
+                .expect("each oit_draw shader declares its occlusion slack");
+            assert_eq!(slack.to_bits(), RELATIVE_DEPTH_STEP.to_bits(), "{name}");
 
             let callers = lines
                 .iter()
@@ -914,7 +916,9 @@ mod tests {
                 let occlusion = before
                     .iter()
                     .rposition(|line| {
-                        line.contains("OIT_OCCLUSION_TOLERANCE < prepass_utils::prepass_depth(")
+                        line.contains(
+                            "* (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(",
+                        )
                     })
                     .expect("each oit_draw caller tests the depth prepass itself");
                 assert!(

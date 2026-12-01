@@ -12,4 +12,5 @@ mod radius_search;
 
 pub use fit_solution::FitError;
 pub use fit_solution::FitSolution;
-pub use radius_search::calculate_fit;
+pub(in crate::fit) use radius_search::FitNearPlane;
+pub(in crate::fit) use radius_search::calculate_fit;

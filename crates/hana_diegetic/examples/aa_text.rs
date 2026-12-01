@@ -240,7 +240,7 @@ const GROUND_DEPTH_SCALE: f32 = 0.5;
 /// Floor front edge sits this far in front (`+z`) of the text plane.
 const GROUND_FRONT_MARGIN: f32 = 0.2;
 const GROUND_CENTER_Z: f32 =
-    DISPLAY_Z + GROUND_FRONT_MARGIN - GROUND_SIZE * GROUND_DEPTH_SCALE * 0.5;
+    (GROUND_SIZE * GROUND_DEPTH_SCALE).mul_add(-0.5, DISPLAY_Z + GROUND_FRONT_MARGIN);
 const GROUND_Y: f32 = -0.15;
 
 /// Frontal key/fill rig matching `typography.rs`: aim at the word and place the

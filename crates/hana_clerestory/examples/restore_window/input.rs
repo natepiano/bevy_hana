@@ -172,8 +172,7 @@ pub(crate) fn handle_window_mode_input(
         .find(|(_, bevy_monitor)| {
             bevy_monitor.physical_position == current_monitor.physical_position
         })
-        .map(|(_, bevy_monitor)| bevy_monitor.video_modes.clone())
-        .unwrap_or_default();
+        .map_or_default(|(_, bevy_monitor)| bevy_monitor.video_modes.clone());
 
     let current_idx = selected_video_modes.get(current_monitor.index);
     if keys.just_pressed(KeyCode::ArrowUp) && current_idx > 0 {
@@ -203,7 +202,7 @@ pub(crate) fn get_video_modes_for_monitor<'a>(
         .find(|(_, bevy_monitor)| {
             bevy_monitor.physical_position == current_monitor.physical_position
         })
-        .map(|(_, bevy_monitor)| {
+        .map_or_default(|(_, bevy_monitor)| {
             (
                 bevy_monitor.video_modes.iter().collect(),
                 bevy_monitor
@@ -211,7 +210,6 @@ pub(crate) fn get_video_modes_for_monitor<'a>(
                     .map(|rate| rate / MILLIHERTZ_PER_HERTZ),
             )
         })
-        .unwrap_or_default()
 }
 
 pub(crate) fn format_refresh_rate(window: &Window, monitor_refresh: Option<u32>) -> String {

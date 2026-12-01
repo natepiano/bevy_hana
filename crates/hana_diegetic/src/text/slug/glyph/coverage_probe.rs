@@ -1363,8 +1363,9 @@ fn center_dilation_bounds_corner_wing() {
 #[test]
 fn shader_mirror_matches_wesl() {
     const SHADER: &str = include_str!("../../../render/analytic_paths/analytic_path.wesl");
-    // Incoming OIT paint/plane plumbing changed; coverage functions match the prior mirror.
-    const EXPECTED_SHADER_FNV1A: u64 = 0x7c85_26f6_e074_01b8;
+    // The merge combines relative depth slack with display compensation.
+    // Display compensation changes fragment RGB after the shader computes coverage.
+    const EXPECTED_SHADER_FNV1A: u64 = 0x8edc_7cf3_5f96_1862;
     let actual = fnv1a_64(SHADER.as_bytes());
     assert_eq!(
         actual,

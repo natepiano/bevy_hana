@@ -5,7 +5,6 @@ use std::hash::Hash;
 
 use bevy::prelude::Assets;
 use bevy::render::storage::ShaderBuffer;
-use bytemuck::PodCastError;
 use hana_kana::ToU32;
 
 use super::BandRecord;
@@ -167,21 +166,6 @@ pub(crate) enum AtlasState {
     Published {
         handles:  PathAtlasHandles,
         revision: u32,
-    },
-}
-
-/// Errors that prevent replacement of the published glyph atlas.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AtlasPublicationError {
-    #[error("published {table} buffer is missing")]
-    MissingBuffer { table: &'static str },
-    #[error("published {table} buffer has invalid layout or length")]
-    InvalidTable { table: &'static str },
-    #[error("published {table} buffer has invalid layout or length")]
-    InvalidTableCast {
-        table:  &'static str,
-        #[source]
-        source: PodCastError,
     },
 }
 

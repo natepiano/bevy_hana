@@ -1,16 +1,20 @@
-//! The first frame draws its text with ready analytic-path pipelines, and text
-//! added after the scene shows never holds a frame while its pipeline compiles.
+//! First and later analytic text compile asynchronously. Hana keeps its scene
+//! covered until these pipelines are ready; its cover readiness is tested there.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use bevy::camera::RenderTarget;
+use bevy::pbr::SpecializedMaterialPipelineCache;
 use bevy::pbr::SpecializedShadowMaterialPipelineCache;
 use bevy::prelude::*;
+use bevy::render::Render;
 use bevy::render::RenderApp;
 use bevy::render::RenderPlugin;
+use bevy::render::RenderSystems;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::CachedPipelineState;
+use bevy::render::render_resource::CachedRenderPipelineId;
 use bevy::render::render_resource::PipelineCache;
 use bevy::render::render_resource::PipelineDescriptor;
 use bevy::render::render_resource::PollType;
@@ -78,6 +82,37 @@ struct AnalyticPathPipeline {
     readiness: PipelineReadiness,
 }
 
+/// Fresh first-frame compile tasks, isolated from output preparation's incidental
+/// polling of the same cache. Their descriptors are the real scene and shadow
+/// descriptors; their IDs replace the corresponding specialization entries.
+#[derive(Default, Resource)]
+struct FirstFrameTextCompiles(Vec<CachedRenderPipelineId>);
+
+fn queue_first_frame_text_compiles(
+    cache: Res<PipelineCache>,
+    mut main_pass: ResMut<SpecializedMaterialPipelineCache>,
+    mut shadow: ResMut<SpecializedShadowMaterialPipelineCache>,
+    mut first: ResMut<FirstFrameTextCompiles>,
+    mut queued: Local<bool>,
+) {
+    if *queued {
+        return;
+    }
+    *queued = true;
+    let ids = main_pass.values_mut().flat_map(|view| view.values_mut());
+    let shadows = shadow
+        .values_mut()
+        .flat_map(|view| view.values_mut().map(|entry| &mut entry.0));
+    for id in ids.chain(shadows) {
+        let descriptor = cache.get_render_pipeline_descriptor(*id);
+        if hana_diegetic::draws_analytic_paths(descriptor) {
+            let descriptor = descriptor.clone();
+            *id = cache.queue_render_pipeline(descriptor);
+            first.0.push(*id);
+        }
+    }
+}
+
 /// Builds a headless renderer that compiles pipelines on Bevy's async compute
 /// pool, with the render sub-app run inline so each `App::update` ends after
 /// its frame is submitted. A shadow-casting light makes shadow-casting text
@@ -99,6 +134,18 @@ fn asynchronous_compile_app() -> App {
             .disable::<PipelinedRenderingPlugin>(),
     );
     app.add_plugins(DiegeticUiPlugin);
+    // Bevy's first output-blit wait polls every pending pipeline, so a cheap
+    // shadow compile can already be Ready incidentally. Queue fresh tasks after
+    // that preparation: a renderer-side first-frame analytic wait must not join
+    // either the scene or the shadow task. Later frames use the ordinary cache.
+    app.sub_app_mut(RenderApp)
+        .init_resource::<FirstFrameTextCompiles>()
+        .add_systems(
+            Render,
+            queue_first_frame_text_compiles
+                .after(RenderSystems::Prepare)
+                .before(RenderSystems::Render),
+        );
     app.world_mut().insert_resource(Lighting::Unlit);
     app.finish();
     app.cleanup();
@@ -240,10 +287,9 @@ fn assert_first_frame_shaders_in_place(app: &App) -> Result<(), String> {
     }
 }
 
-/// Text spawned before the first update draws on the first frame: that frame
-/// ends with every analytic-path pipeline it queued ready, its shadow
-/// pipelines included.
-fn assert_first_frame_text_pipelines_ready(app: &mut App) -> Result<(), String> {
+/// First-frame text and shadow pipelines stay asynchronous. The scene's cover
+/// must hide their preparation; the first update cannot wait on their compiles.
+fn assert_first_frame_text_pipelines_compile_asynchronously(app: &mut App) -> Result<(), String> {
     spawn_text_panel(
         app,
         TextPanel {
@@ -254,7 +300,15 @@ fn assert_first_frame_text_pipelines_ready(app: &mut App) -> Result<(), String> 
         },
     )?;
     app.update();
-    let first_frame = analytic_path_pipelines(app);
+    let first_ids = &app
+        .sub_app(RenderApp)
+        .world()
+        .resource::<FirstFrameTextCompiles>()
+        .0;
+    let first_frame = analytic_path_pipelines(app)
+        .into_iter()
+        .filter(|pipeline| first_ids.iter().any(|id| id.id() == pipeline.index))
+        .collect::<Vec<_>>();
     let shadow_indices = shadow_pipeline_indices(app);
     if !first_frame
         .iter()
@@ -266,14 +320,13 @@ fn assert_first_frame_text_pipelines_ready(app: &mut App) -> Result<(), String> 
     }
     if first_frame
         .iter()
-        .any(|pipeline| pipeline.readiness != PipelineReadiness::Ready)
+        .any(|pipeline| pipeline.readiness != PipelineReadiness::Creating)
     {
         return Err(format!(
-            "the first frame ended with analytic-path pipelines not ready, so its text did not \
-             draw: {first_frame:?}"
+            "the first update must leave analytic and shadow pipelines creating: {first_frame:?}"
         ));
     }
-    Ok(())
+    update_until_ready(app, 0)
 }
 
 /// Runs frames until every analytic-path pipeline from `first_index` on is
@@ -363,11 +416,10 @@ fn assert_later_text_pipeline_does_not_hold_its_frame(app: &mut App) -> Result<(
 }
 
 #[test]
-fn first_frame_waits_for_its_text_and_later_text_compiles_without_holding_a_frame()
--> Result<(), String> {
+fn first_and_later_text_compile_without_holding_a_frame() -> Result<(), String> {
     let mut app = asynchronous_compile_app();
     let result = assert_first_frame_shaders_in_place(&app)
-        .and_then(|()| assert_first_frame_text_pipelines_ready(&mut app))
+        .and_then(|()| assert_first_frame_text_pipelines_compile_asynchronously(&mut app))
         .and_then(|()| assert_later_text_pipeline_does_not_hold_its_frame(&mut app));
     finish_render_app(app)?;
     result
@@ -413,11 +465,11 @@ fn finish_render_app(mut app: App) -> Result<(), String> {
 }
 
 #[test]
-fn cold_first_frame_draws_its_text_with_more_than_one_batch_of_loaded_shaders() -> Result<(), String>
-{
+fn cold_first_frame_text_compiles_behind_more_than_one_batch_of_loaded_shaders()
+-> Result<(), String> {
     let mut app = asynchronous_compile_app();
     let _shaders = add_shader_backlog(&mut app);
-    let result = assert_first_frame_text_pipelines_ready(&mut app);
+    let result = assert_first_frame_text_pipelines_compile_asynchronously(&mut app);
     finish_render_app(app)?;
     result
 }

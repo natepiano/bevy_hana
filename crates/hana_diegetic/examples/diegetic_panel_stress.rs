@@ -107,8 +107,10 @@ const MAX_COLUMNS: usize = 8;
 /// Max layout width — exactly fits `MAX_COLUMNS` with gaps and padding (meters).
 const MAX_COLUMNS_F32: f32 = 8.0;
 const MAX_COLUMN_GAPS_F32: f32 = MAX_COLUMNS_F32 - 1.0;
-const MAX_LAYOUT_WIDTH: f32 =
-    COLUMN_WIDTH * MAX_COLUMNS_F32 + COLUMN_GAP * MAX_COLUMN_GAPS_F32 + PANEL_PADDING * 2.0;
+const MAX_LAYOUT_WIDTH: f32 = PANEL_PADDING.mul_add(
+    2.0,
+    COLUMN_GAP.mul_add(MAX_COLUMN_GAPS_F32, COLUMN_WIDTH * MAX_COLUMNS_F32),
+);
 /// Ground plane size — same as panel width (layout is already in meters).
 const GROUND_SIZE: f32 = MAX_LAYOUT_WIDTH;
 /// Distance between stacked panels along Z (on the ground plane).

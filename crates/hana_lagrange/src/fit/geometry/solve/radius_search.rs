@@ -29,6 +29,22 @@ use crate::fit::geometry::projection;
 use crate::fit::geometry::projection::ProjectionMode;
 use crate::fit::geometry::projection::ScreenSpaceBounds;
 use crate::fit::geometry::viewport_insets::FitViewportInsets;
+use crate::orbit_cam;
+
+/// The near plane used to test each destination view.
+#[derive(Clone, Copy)]
+pub(in crate::fit) enum FitNearPlane {
+    Fixed,
+    OrbitRadius,
+}
+
+impl FitNearPlane {
+    fn sync_projection(self, projection: &mut Projection, radius: f32) {
+        if let (Self::OrbitRadius, Projection::Perspective(lens)) = (self, projection) {
+            orbit_cam::sync_perspective_near_clip(lens, radius);
+        }
+    }
+}
 
 /// Tracks whether the binary search ever saw projectable bounds.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +55,7 @@ enum BoundsSearch {
 
 /// Pre-computed parameters for the fit binary search.
 pub(super) struct FitParameters {
+    pub(super) near_plane:                  FitNearPlane,
     pub(super) rotation:                    Quat,
     pub(super) aspect_ratio:                f32,
     pub(super) orthographic_fixed_distance: Option<f32>,
@@ -58,7 +75,7 @@ pub(super) struct FitParameters {
 ///
 /// A lateral camera shift does not change point depths, so the centering is
 /// geometrically exact for the constraining margin check.
-pub fn calculate_fit(
+pub(in crate::fit) fn calculate_fit(
     points: &[Vec3],
     geometric_center: Vec3,
     yaw: f32,
@@ -68,6 +85,7 @@ pub fn calculate_fit(
     offset_px: Vec2,
     viewport_insets: FitViewportInsets,
     projection: &Projection,
+    near_plane: FitNearPlane,
     camera: &Camera,
 ) -> Result<FitSolution, FitError> {
     let clamped_margin = if margin.is_nan() {
@@ -86,7 +104,7 @@ pub fn calculate_fit(
     }
 
     let mode_and_distance = match projection {
-        Projection::Perspective(_) => Some((ProjectionMode::Perspective, None)),
+        Projection::Perspective(p) => Some((ProjectionMode::Perspective { near: p.near }, None)),
         Projection::Orthographic(o) => Some((
             ProjectionMode::Orthographic,
             Some(f32::midpoint(o.near, o.far)),
@@ -107,6 +125,7 @@ pub fn calculate_fit(
     let region = FitRegion::from_insets(viewport_insets, viewport_size)?;
 
     let parameters = FitParameters {
+        near_plane,
         rotation: Quat::from_euler(EulerRot::YXZ, yaw, -pitch, 0.0),
         aspect_ratio,
         orthographic_fixed_distance,
@@ -161,7 +180,10 @@ fn binary_search_for_fit(
 
     for iteration in 0..MAX_ITERATIONS {
         let test_radius = f32::midpoint(min_radius, max_radius);
-        let test_projection = build_test_projection(projection, test_radius);
+        let mut test_projection = build_test_projection(projection, test_radius);
+        parameters
+            .near_plane
+            .sync_projection(&mut test_projection, test_radius);
 
         let centered_focus = focus::refine_focus_centering(
             points,
@@ -240,11 +262,15 @@ fn binary_search_for_fit(
         );
     }
 
+    let mut projection = projection.clone();
+    parameters
+        .near_plane
+        .sync_projection(&mut projection, best_radius);
     let focus = focus::refine_focus_anchoring(
         points,
         *best_focus,
         best_radius,
-        projection,
+        &projection,
         parameters,
         anchor,
         offset_px,
@@ -310,11 +336,13 @@ mod tests {
     use bevy::prelude::Vec3;
     use hana_kana::ToF32;
 
+    use super::FitNearPlane;
     use super::calculate_fit;
     use crate::fit::FitAnchor;
     use crate::fit::FitViewportInsets;
     use crate::fit::constants::CENTERING_TOLERANCE;
     use crate::fit::constants::DEFAULT_FIT_MARGIN;
+    use crate::fit::constants::TOLERANCE;
     use crate::fit::geometry::projection;
     use crate::fit::geometry::projection::ScreenSpaceBounds;
     use crate::fit::geometry::solve::fit_solution::FitError;
@@ -322,6 +350,103 @@ mod tests {
 
     fn default_perspective() -> Projection {
         Projection::Perspective(PerspectiveProjection::default())
+    }
+
+    #[test]
+    fn orbit_fit_uses_the_destination_near_plane_after_a_far_start() -> Result<(), FitError> {
+        let points = unit_quad().map(|point| point * 0.1);
+        let camera = camera_with_viewport(1280, 720);
+        let fit_at = |radius| {
+            let mut lens = PerspectiveProjection::default();
+            crate::orbit_cam::sync_perspective_near_clip(&mut lens, radius);
+            calculate_fit(
+                &points,
+                Vec3::ZERO,
+                0.8,
+                0.45,
+                DEFAULT_FIT_MARGIN,
+                FitAnchor::Center,
+                Vec2::ZERO,
+                FitViewportInsets::NONE,
+                &Projection::Perspective(lens),
+                FitNearPlane::OrbitRadius,
+                &camera,
+            )
+        };
+        let close = fit_at(1.0)?;
+        let far = fit_at(2000.0)?;
+        assert!((close.radius - far.radius).abs() < TOLERANCE);
+        assert!(close.focus.abs_diff_eq(*far.focus, TOLERANCE));
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_perspective_target_fits_closer_than_a_tenth_when_the_near_plane_allows_it()
+    -> Result<(), FitError> {
+        let projection = Projection::Perspective(PerspectiveProjection {
+            near: 0.01,
+            ..PerspectiveProjection::default()
+        });
+        let points = [
+            Vec3::new(-0.001, -0.001, 0.0),
+            Vec3::new(0.001, -0.001, 0.0),
+            Vec3::new(-0.001, 0.001, 0.0),
+            Vec3::new(0.001, 0.001, 0.0),
+        ];
+        let camera = Camera::default();
+        let fit = calculate_fit(
+            &points,
+            Vec3::ZERO,
+            0.0,
+            0.0,
+            DEFAULT_FIT_MARGIN,
+            FitAnchor::Center,
+            Vec2::ZERO,
+            FitViewportInsets::NONE,
+            &projection,
+            FitNearPlane::Fixed,
+            &camera,
+        )?;
+        assert!(
+            fit.radius > 0.01 && fit.radius < 0.1,
+            "tiny target should fit between the near plane and 0.1 m: {fit:?}"
+        );
+        let bounds = projected_bounds(&points, fit, 0.0, 0.0, &projection, &camera);
+        assert!(bounds.left_margin >= 0.0 && bounds.right_margin >= 0.0);
+        assert!(bounds.top_margin >= 0.0 && bounds.bottom_margin >= 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn perspective_projection_rejects_points_behind_the_active_near_plane_after_it_changes() {
+        let camera = GlobalTransform::IDENTITY;
+        let mut lens = PerspectiveProjection::default();
+        for near in [0.01, 0.05, 0.2] {
+            lens.near = near;
+            let projection = Projection::Perspective(lens.clone());
+            for depth in [-near, near * 0.5, near] {
+                assert!(
+                    ScreenSpaceBounds::from_points(
+                        &[Vec3::new(0.0, 0.0, -depth)],
+                        &camera,
+                        &projection,
+                        1.0,
+                    )
+                    .is_none(),
+                    "point at depth {depth} must be rejected by near plane {near}"
+                );
+            }
+            assert!(
+                ScreenSpaceBounds::from_points(
+                    &[Vec3::new(0.0, 0.0, -near * 2.0)],
+                    &camera,
+                    &projection,
+                    1.0,
+                )
+                .is_some(),
+                "point beyond near plane {near} must project"
+            );
+        }
     }
 
     fn projected_bounds(
@@ -364,6 +489,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
 
@@ -386,6 +512,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
 
@@ -413,6 +540,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
 
@@ -442,6 +570,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
 
@@ -469,6 +598,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         )
         .expect("top-left anchored fit should succeed");
@@ -505,6 +635,7 @@ mod tests {
             Vec2::new(16.0, 16.0),
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
 
@@ -541,6 +672,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         )
         .expect("edge-on flat plane should produce a valid fit");
@@ -581,6 +713,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         )
         .expect("near-edge-on flat plane should produce a valid fit");
@@ -612,6 +745,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::NONE,
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         )
         .expect("vertical line should produce a valid fit");
@@ -659,6 +793,7 @@ mod tests {
                 Vec2::ZERO,
                 insets,
                 &projection,
+                FitNearPlane::Fixed,
                 &camera,
             )
             .expect("fit inside insets should succeed");
@@ -718,6 +853,7 @@ mod tests {
                 Vec2::ZERO,
                 insets,
                 &projection,
+                FitNearPlane::Fixed,
                 &camera,
             )
             .expect("fit should succeed")
@@ -742,6 +878,7 @@ mod tests {
             Vec2::ZERO,
             FitViewportInsets::new(0.0, 0.0, 100.0, 0.0),
             &projection,
+            FitNearPlane::Fixed,
             &camera,
         );
         assert!(matches!(result, Err(FitError::NoViewport)));

@@ -932,13 +932,9 @@ pub(super) fn resolve_tooltip_look(
     label_size: Dimension,
 ) {
     let palette = ControlPalette::system_dark();
-    let text_size = Dimension {
-        value: label_size.value * 0.85,
-        unit:  label_size.unit,
-    };
     tree.apply_tooltip_look(
         unstyled_text,
-        TextStyle::new(text_size).with_color(palette.knob),
+        TextStyle::new(label_size).with_color(palette.knob),
     );
 }
 
@@ -1967,8 +1963,7 @@ mod tests {
         assert!((screen_radius / screen_label_pixels - world_radius / 38.0).abs() < 0.01);
         assert!((screen_border / screen_text_size - world_border / world_text_size).abs() < 0.01);
         assert!(
-            (((authored_padding - authored_border) / authored_text_size) - (2.0 / (38.0 * 0.85)))
-                .abs()
+            (((authored_padding - authored_border) / authored_text_size) - (2.0 / 38.0)).abs()
                 < 0.01
         );
         assert!((authored_radius - 3.0).abs() < 0.001);
@@ -2392,8 +2387,7 @@ mod tests {
         let mut tooltip = Tooltip::new(El::column()).with_label_size(Pt(11.0));
         tooltip.text("Plain tooltip text");
         tooltip.text(("Authored", authored.clone()));
-        let expected =
-            TextStyle::new(Pt(11.0 * 0.85)).with_color(ControlPalette::system_dark().knob);
+        let expected = TextStyle::new(Pt(11.0)).with_color(ControlPalette::system_dark().knob);
         let panel = DiegeticPanel::world()
             .size(
                 fit_sizing(Unit::Millimeters, f32::MAX),

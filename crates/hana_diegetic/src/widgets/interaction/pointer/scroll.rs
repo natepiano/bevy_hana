@@ -13,6 +13,7 @@ use bevy::prelude::Res;
 use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
 use bevy::prelude::World;
+use smallvec::SmallVec;
 
 use super::size_gate::WidgetSizePicking;
 use crate::ComputedDiegeticPanel;
@@ -28,6 +29,8 @@ use crate::panel::scroll_view::ScrollViewsInMotion;
 use crate::render;
 use crate::widgets::WidgetOf;
 use crate::widgets::constants::WHEEL_LINES_PER_NOTCH;
+
+const INLINE_HOVER_HITS: usize = 2;
 
 /// Reports a wheel over a named scrolling element of a panel.
 ///
@@ -146,47 +149,39 @@ pub struct HoveredScrollTargets<'w, 's> {
 }
 
 impl HoveredScrollTargets<'_, '_> {
-    /// What the nearest hit of `pointer` would scroll.
+    /// What the nearest eligible hit of `pointer` would scroll.
     ///
-    /// The nearest hit decides alone: a panel in front of a scrollable body
-    /// hides it. Only an element with content beyond its viewport is
-    /// [`PointerScrollTarget::Scrollable`]; a hovered widget row resolves to the
-    /// body it sits in. The body must also pass the projected size gate for
-    /// the picking camera; otherwise the wheel stays available to the owner.
+    /// Bevy removes hits behind blocking surfaces from [`HoverMap`].
+    /// The resolver skips hits without vertical overflow or below the
+    /// projected size limit. A widget hit uses its panel's scroll records.
     #[must_use]
     pub fn under(&mut self, pointer: PointerId) -> PointerScrollTarget {
-        let Some((&entity, hit)) = self
+        let Some(hovered) = self
             .hover_map
             .as_ref()
             .and_then(|hover_map| hover_map.get(&pointer))
-            .and_then(|hovered| {
-                hovered
-                    .iter()
-                    .min_by(|(_, near), (_, far)| near.depth.total_cmp(&far.depth))
-            })
         else {
             return PointerScrollTarget::NothingScrollable;
         };
-        match scroll_record_at_hit(
-            entity,
-            hit.position,
-            &self.widgets,
-            &self.panels,
-            hit.camera,
-            &self.size_picking,
-        ) {
-            ScrollRecordAtHit::Inside { panel, record, .. }
-                if record.extent.max_offset().y > 0.0 =>
+        let mut hits: SmallVec<[_; INLINE_HOVER_HITS]> = hovered.iter().collect();
+        hits.sort_by(|(_, near), (_, far)| near.depth.total_cmp(&far.depth));
+        for (&entity, hit) in hits {
+            if let ScrollRecordAtHit::Inside { panel, record, .. } = scroll_record_at_hit(
+                entity,
+                hit.position,
+                &self.widgets,
+                &self.panels,
+                hit.camera,
+                &self.size_picking,
+            ) && record.extent.max_offset().y > 0.0
             {
-                PointerScrollTarget::Scrollable {
+                return PointerScrollTarget::Scrollable {
                     panel,
                     element: record.id.clone(),
-                }
-            },
-            ScrollRecordAtHit::Inside { .. } | ScrollRecordAtHit::OutsideScrollingElements => {
-                PointerScrollTarget::NothingScrollable
-            },
+                };
+            }
         }
+        PointerScrollTarget::NothingScrollable
     }
 }
 
@@ -292,6 +287,7 @@ mod tests {
     use bevy::input::mouse::MouseScrollUnit;
     use bevy::input::touch::TouchPhase;
     use bevy::picking::InteractionPlugin;
+    use bevy::picking::Pickable;
     use bevy::picking::PickingSettings;
     use bevy::picking::PickingSystems;
     use bevy::picking::backend::HitData;
@@ -350,9 +346,7 @@ mod tests {
         scrolls.0.push(event.event().clone());
     }
 
-    /// Layout and widgets headless, with picking's hover state and pointer
-    /// event dispatch installed but no backend: each test seeds the
-    /// [`HoverMap`] a backend would have produced.
+    /// Runs layout, widgets, and picking without a picking backend.
     fn scroll_test_app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -712,8 +706,8 @@ mod tests {
         panel
     }
 
-    fn hover_at_depths(app: &mut App, hovered: &[(Entity, f32)], position: Vec3) {
-        let hits = hovered
+    fn pick_at_depths(app: &mut App, picks: &[(Entity, f32)], position: Vec3) {
+        let hits = picks
             .iter()
             .map(|&(entity, depth)| {
                 (
@@ -723,8 +717,8 @@ mod tests {
             })
             .collect();
         app.world_mut()
-            .resource_mut::<HoverMap>()
-            .insert(POINTER, hits);
+            .write_message(PointerHits::new(POINTER, hits, 0.0));
+        app.update();
     }
 
     #[test]
@@ -750,19 +744,32 @@ mod tests {
             return;
         };
 
-        hover_at_depths(&mut app, &[(plain, 1.0), (scrolling, 2.0)], body_center);
+        let in_front = [(plain, 1.0), (scrolling, 2.0)];
+        pick_at_depths(&mut app, &in_front, body_center);
         assert_eq!(
             hovered_target(&mut app),
             Some(PointerScrollTarget::NothingScrollable)
         );
 
-        hover_at_depths(&mut app, &[(plain, 3.0), (scrolling, 2.0)], body_center);
+        pick_at_depths(&mut app, &[(plain, 3.0), (scrolling, 2.0)], body_center);
+        let scrolling_target = Some(PointerScrollTarget::Scrollable {
+            panel:   scrolling,
+            element: PanelElementId::named(BODY_ID),
+        });
+        assert_eq!(hovered_target(&mut app), scrolling_target);
+
+        app.world_mut().entity_mut(plain).insert(Pickable {
+            should_block_lower: false,
+            is_hoverable:       true,
+        });
+        pick_at_depths(&mut app, &in_front, body_center);
         assert_eq!(
-            hovered_target(&mut app),
-            Some(PointerScrollTarget::Scrollable {
-                panel:   scrolling,
-                element: PanelElementId::named(BODY_ID),
-            })
+            app.world()
+                .resource::<HoverMap>()
+                .get(&POINTER)
+                .map(|hits| hits.len()),
+            Some(2)
         );
+        assert_eq!(hovered_target(&mut app), scrolling_target);
     }
 }

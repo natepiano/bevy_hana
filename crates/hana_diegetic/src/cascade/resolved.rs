@@ -3,13 +3,18 @@
 use core::mem::size_of;
 
 use bevy::asset::Handle;
+use bevy::ecs::system::SystemParam;
 use bevy::log::warn_once;
 use bevy::pbr::StandardMaterial;
 use bevy::prelude::AlphaMode;
+use bevy::prelude::DetectChanges;
 use bevy::prelude::Reflect;
 use bevy::prelude::ReflectResource;
+use bevy::prelude::Res;
 use bevy::prelude::Resource;
+use hana_kana::Brightness;
 use hana_kana::CascadeRootResource;
+use hana_kana::Resolved;
 
 use super::constants::CASCADE_ATTRIBUTE_BYTES;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
@@ -50,9 +55,7 @@ macro_rules! cascade_attribute {
         }
     };
 
-    // Same, for an attribute whose root value is one field of a resource the
-    // crate already exposes. That resource implements
-    // `hana_kana::CascadeRootResource` where it is declared.
+    // Use a root resource that already implements `hana_kana::CascadeRootResource`.
     (existing $name:ident, root = $root:ty, default = $default:expr) => {
         impl $crate::cascade::resolved::CascadeRoot for $name {
             type Root = $root;
@@ -229,6 +232,28 @@ const _: () = assert!(size_of::<ShapeMaterial>() <= CASCADE_ATTRIBUTE_BYTES);
 // screen-panel construction bridge overrides it to `Unlit`. Consumed by both
 // glyph runs and panel lines.
 cascade_attribute!(existing Lighting, default = Lighting::Lit);
+
+cascade_attribute!(existing Brightness, root = Brightness, default = Brightness::FULL);
+
+/// Reads the root value when a record has no resolved brightness.
+#[derive(SystemParam)]
+pub(crate) struct BrightnessDefault<'w> {
+    root: Option<Res<'w, Brightness>>,
+}
+
+impl BrightnessDefault<'_> {
+    pub(crate) fn resolve(&self, resolved: Option<&Resolved<Brightness>>) -> Brightness {
+        resolved.map_or_else(
+            || self.root.as_deref().copied().unwrap_or(Brightness::FULL),
+            |resolved| resolved.0,
+        )
+    }
+
+    pub(crate) fn is_changed(&self) -> bool {
+        self.root.as_ref().is_some_and(DetectChanges::is_changed)
+    }
+}
+
 // Diegetic shadow-casting cascade attribute. Global default follows Bevy mesh
 // behavior: rendered content casts shadows unless a local override opts out.
 cascade_attribute!(existing ShadowCasting, default = ShadowCasting::On);

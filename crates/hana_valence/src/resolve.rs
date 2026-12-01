@@ -82,7 +82,7 @@ pub enum AnchorResolveError {
     /// non-invertible), or the wanted pose cannot be expressed under it without skew.
     #[error("parent transform cannot support the requested anchor pose")]
     UnsupportedParentTransform,
-    /// The source entity's current global scale is non-finite.
+    /// The source entity's scale is non-finite.
     #[error("source scale is not finite")]
     NonFiniteScale,
     /// The source depends on a target that already skipped this frame.
@@ -113,6 +113,7 @@ pub struct AnchorResolverScratch {
     resolution_order:    Vec<AttachmentResolveAction>,
     cached_placements:   Vec<CachedAnchorPlacement>,
     cached_indices:      HashMap<Entity, usize>,
+    parented_scales:     HashMap<Entity, ParentedScale>,
     resolved_globals:    HashMap<Entity, GlobalTransform>,
     dirty_placements:    Vec<bool>,
     skipped_placements:  Vec<bool>,
@@ -131,6 +132,19 @@ impl AnchorResolverScratch {
             && !self.resolution_order.is_empty()
             && self.cached_placements.len() == self.resolution_order.len()
     }
+
+    fn forget_parented_scales(
+        &mut self,
+        removed_attachments: Vec<Entity>,
+        parents: &Query<&ChildOf>,
+        transforms: &Query<&mut Transform, With<AnchoredTo>>,
+    ) {
+        for entity in removed_attachments {
+            self.parented_scales.remove(&entity);
+        }
+        self.parented_scales
+            .retain(|source, _| parents.contains(*source) && transforms.contains(*source));
+    }
 }
 
 /// Inputs that stay fixed while only an anchor pose is animating.
@@ -142,17 +156,27 @@ struct CachedAnchorPlacement {
     target_frame:     AnchorFrame,
     source_frame:     AnchorFrame,
     offset:           Vec3,
-    source_scale:     Vec3,
     source_parent:    AnchorPlacementParent,
     parent_placement: Option<usize>,
     last_global:      GlobalTransform,
 }
 
-/// Coordinate space in which an anchored source's local transform is stored.
+/// The parent and source scale input for a placement.
 #[derive(Clone, Copy)]
 enum AnchorPlacementParent {
-    World,
-    Entity(Entity),
+    World(f32),
+    Entity {
+        parent:     Entity,
+        authored_x: Vec3,
+    },
+}
+
+/// The authored and last resolved source X axes in parent space.
+#[derive(Clone, Copy)]
+struct ParentedScale {
+    parent:     Entity,
+    authored_x: Vec3,
+    resolved_x: Vec3,
 }
 
 /// The global transforms the last completed anchor pass actually read.
@@ -180,6 +204,7 @@ struct AnchorResolveInputEvidence {
     non_pose_component_changed: bool,
     changed_poses:              Vec<Entity>,
     changed_globals:            Vec<(Entity, GlobalTransform)>,
+    removed_attachments:        Vec<Entity>,
     removed_globals:            Vec<Entity>,
 }
 
@@ -366,6 +391,7 @@ pub fn resolve_anchors(
         let AnchorResolverScratch {
             cached_placements,
             cached_indices,
+            parented_scales,
             resolved_globals,
             dirty_placements,
             skipped_placements,
@@ -379,6 +405,7 @@ pub fn resolve_anchors(
             &globals,
             &poses,
             &mut transforms,
+            parented_scales,
             resolved_globals,
             dirty_placements,
             skipped_placements,
@@ -389,11 +416,13 @@ pub fn resolve_anchors(
         resolved_globals.clear();
         return;
     }
+    scratch.forget_parented_scales(input_evidence.removed_attachments, &parents, &transforms);
     let AnchorResolverScratch {
         candidates,
         resolution_order,
         cached_placements,
         cached_indices,
+        parented_scales,
         resolved_globals,
         attachment_resolver,
         input_state,
@@ -427,6 +456,7 @@ pub fn resolve_anchors(
                 &offsets,
                 &parents,
                 &mut transforms,
+                parented_scales,
                 resolved_globals,
                 action,
             );
@@ -452,7 +482,7 @@ fn cache_resolved_placement(
 ) -> Result<(), AnchorResolveError> {
     if let Some(mut placement) = result? {
         placement.target_placement = cached_indices.get(&placement.target).copied();
-        if let AnchorPlacementParent::Entity(parent) = placement.source_parent {
+        if let AnchorPlacementParent::Entity { parent, .. } = placement.source_parent {
             placement.parent_placement = cached_indices.get(&parent).copied();
         }
         cached_indices.insert(placement.source, cached_placements.len());
@@ -506,6 +536,7 @@ fn collect_anchor_input_evidence(
         removed_parents,
         removed_globals,
     ) = removed_inputs;
+    let removed_attachments = removed_attachments.read().collect::<Vec<_>>();
     let new_anchor_world = anchor_worlds
         .iter_mut()
         .any(|(_, _, _, anchor_world)| anchor_world.is_added());
@@ -518,17 +549,18 @@ fn collect_anchor_input_evidence(
             || transforms
                 .iter_mut()
                 .any(|transform| transform.is_changed())
-            || removed_attachments.read().next().is_some()
+            || !removed_attachments.is_empty()
             || removed_poses.read().next().is_some()
             || removed_offsets.read().next().is_some()
             || removed_geometry.read().next().is_some()
             || removed_parents.read().next().is_some(),
-        changed_poses:              changed_poses.iter().collect(),
-        changed_globals:            changed_globals
+        changed_poses: changed_poses.iter().collect(),
+        changed_globals: changed_globals
             .iter()
             .map(|(entity, global)| (entity, *global))
             .collect(),
-        removed_globals:            removed_globals.read().collect(),
+        removed_attachments,
+        removed_globals: removed_globals.read().collect(),
     }
 }
 
@@ -543,6 +575,7 @@ fn resolve_cached_pose_changes(
     globals: &Query<&GlobalTransform>,
     poses: &Query<&AnchorPose>,
     transforms: &mut Query<&mut Transform, With<AnchoredTo>>,
+    parented_scales: &mut HashMap<Entity, ParentedScale>,
     resolved_globals: &mut HashMap<Entity, GlobalTransform>,
     dirty_placements: &mut Vec<bool>,
     skipped_placements: &mut Vec<bool>,
@@ -594,6 +627,9 @@ fn resolve_cached_pose_changes(
                     continue;
                 };
                 transform.set_if_neq(placement.local_transform);
+                if let Some(scale) = parented_scales.get_mut(&source) {
+                    scale.resolved_x = local_x_axis(placement.local_transform);
+                }
                 cached_placements[index].last_global = placement.global_transform;
                 resolved_globals.insert(source, placement.global_transform);
             },
@@ -675,6 +711,7 @@ fn handle_action(
     offsets: &Query<&ResolvedAnchorOffset>,
     parents: &Query<&ChildOf>,
     transforms: &mut Query<&mut Transform, With<AnchoredTo>>,
+    parented_scales: &mut HashMap<Entity, ParentedScale>,
     resolved_globals: &mut HashMap<Entity, GlobalTransform>,
     action: AttachmentResolveAction,
 ) -> Result<Option<CachedAnchorPlacement>, AnchorResolveError> {
@@ -690,6 +727,7 @@ fn handle_action(
             offsets,
             parents,
             transforms,
+            parented_scales,
             resolved_globals,
             source,
             target,
@@ -706,26 +744,34 @@ fn place_anchor(
     offsets: &Query<&ResolvedAnchorOffset>,
     parents: &Query<&ChildOf>,
     transforms: &mut Query<&mut Transform, With<AnchoredTo>>,
+    parented_scales: &mut HashMap<Entity, ParentedScale>,
     resolved_globals: &mut HashMap<Entity, GlobalTransform>,
     source: Entity,
     target: Entity,
     attachment: AnchoredTo,
 ) -> Result<Option<CachedAnchorPlacement>, AnchorResolveError> {
-    let mut placement_inputs = anchor_placement_inputs(
-        geometry,
-        globals,
-        offsets,
-        parents,
-        resolved_globals,
-        source,
-        target,
-        attachment,
-    )?;
-    let placement = anchor_placement(globals, poses, resolved_globals, placement_inputs)?;
     let Ok(mut transform) = transforms.get_mut(source) else {
         return Err(AnchorResolveError::MissingSourceTransform);
     };
+    let source_parent = source_placement_parent(
+        *transform,
+        parents.get(source).ok().map(ChildOf::parent),
+        parented_scales.get(&source),
+    )?;
+    let mut placement_inputs =
+        anchor_placement_inputs(geometry, offsets, source, target, attachment, source_parent)?;
+    let placement = anchor_placement(globals, poses, resolved_globals, placement_inputs)?;
     transform.set_if_neq(placement.local_transform);
+    if let AnchorPlacementParent::Entity { parent, authored_x } = source_parent {
+        parented_scales.insert(
+            source,
+            ParentedScale {
+                parent,
+                authored_x,
+                resolved_x: local_x_axis(placement.local_transform),
+            },
+        );
+    }
     resolved_globals.insert(source, placement.global_transform);
     placement_inputs.last_global = placement.global_transform;
     Ok(Some(placement_inputs))
@@ -746,8 +792,8 @@ fn cached_anchor_placement(
             .map_err(|_| AnchorResolveError::MissingTargetTransform)?,
     };
     let parent_global = match inputs.source_parent {
-        AnchorPlacementParent::World => None,
-        AnchorPlacementParent::Entity(parent) => Some(match inputs.parent_placement {
+        AnchorPlacementParent::World(_) => None,
+        AnchorPlacementParent::Entity { parent, .. } => Some(match inputs.parent_placement {
             Some(parent_index) => cached_placements[parent_index].last_global,
             None => globals
                 .get(parent)
@@ -764,31 +810,35 @@ struct AnchorPlacement {
     local_transform:  Transform,
 }
 
+fn source_placement_parent(
+    local: Transform,
+    parent: Option<Entity>,
+    previous: Option<&ParentedScale>,
+) -> Result<AnchorPlacementParent, AnchorResolveError> {
+    if !local.scale.is_finite() || !local.rotation.is_finite() {
+        return Err(AnchorResolveError::NonFiniteScale);
+    }
+    let Some(parent) = parent else {
+        return Ok(AnchorPlacementParent::World(local.scale.x.abs()));
+    };
+    let local_x = local_x_axis(local);
+    // Reuse the authored axis when this resolver wrote the current axis.
+    let authored_x = previous
+        .filter(|previous| previous.parent == parent && previous.resolved_x == local_x)
+        .map_or(local_x, |previous| previous.authored_x);
+    Ok(AnchorPlacementParent::Entity { parent, authored_x })
+}
+
+fn local_x_axis(local: Transform) -> Vec3 { local.compute_affine().matrix3.x_axis.into() }
+
 fn anchor_placement_inputs(
     geometry: &Query<&ResolvedAnchorGeometry>,
-    globals: &Query<&GlobalTransform>,
     offsets: &Query<&ResolvedAnchorOffset>,
-    parents: &Query<&ChildOf>,
-    resolved_globals: &HashMap<Entity, GlobalTransform>,
     source: Entity,
     target: Entity,
     attachment: AnchoredTo,
+    source_parent: AnchorPlacementParent,
 ) -> Result<CachedAnchorPlacement, AnchorResolveError> {
-    let source_global = entity_global(globals, resolved_globals, source)
-        .ok_or(AnchorResolveError::MissingSourceTransform)?;
-    let parent = parents.get(source).ok().map(ChildOf::parent);
-    // The source's x axis is the size reference. Parent stretch must not turn
-    // anchored content into a stretched or sheared world frame.
-    let source_scale = Vec3::splat(source_global.affine().matrix3.x_axis.length());
-    if !source_scale.is_finite() || !source_global.affine().matrix3.is_finite() {
-        if let Some(parent) = parent {
-            let parent_global = entity_global(globals, resolved_globals, parent)
-                .ok_or(AnchorResolveError::UnsupportedParentTransform)?;
-            validate_supported_parent_transform(&parent_global)?;
-        }
-        return Err(AnchorResolveError::NonFiniteScale);
-    }
-
     let target_frame = anchor_frame(geometry, target, attachment.target_anchor())?;
     let source_frame = anchor_frame(geometry, source, attachment.source_anchor())?;
     let offset = offsets
@@ -796,8 +846,6 @@ fn anchor_placement_inputs(
         .copied()
         .map_or_else(|_| attachment.offset(), ResolvedAnchorOffset::offset)
         .into_inner();
-    let source_parent = parent.map_or(AnchorPlacementParent::World, AnchorPlacementParent::Entity);
-
     Ok(CachedAnchorPlacement {
         source,
         target,
@@ -805,10 +853,9 @@ fn anchor_placement_inputs(
         target_frame,
         source_frame,
         offset,
-        source_scale,
         source_parent,
         parent_placement: None,
-        last_global: source_global,
+        last_global: GlobalTransform::IDENTITY,
     })
 }
 
@@ -821,8 +868,8 @@ fn anchor_placement(
     let target_global = entity_global(globals, resolved_globals, inputs.target)
         .ok_or(AnchorResolveError::MissingTargetTransform)?;
     let parent_global = match inputs.source_parent {
-        AnchorPlacementParent::World => None,
-        AnchorPlacementParent::Entity(parent) => Some(
+        AnchorPlacementParent::World(_) => None,
+        AnchorPlacementParent::Entity { parent, .. } => Some(
             entity_global(globals, resolved_globals, parent)
                 .ok_or(AnchorResolveError::UnsupportedParentTransform)?,
         ),
@@ -841,18 +888,36 @@ fn anchor_placement_from_globals(
     let target_world = target_global.transform_point(inputs.target_frame.position().into_inner());
     let base =
         target_global.rotation().normalize() * inputs.target_frame.orientation().into_inner();
-    let rotation = base
+    let rotation = (base
         * pose.rotation.into_inner()
-        * inputs.source_frame.orientation().inverse().into_inner();
+        * inputs.source_frame.orientation().inverse().into_inner())
+    .normalize();
+    // The source X axis sets one uniform world scale. Parent stretch must
+    // not shear the anchored frame.
+    let source_scale = match inputs.source_parent {
+        AnchorPlacementParent::World(scale) => scale,
+        AnchorPlacementParent::Entity { authored_x, .. } => parent_global
+            .ok_or(AnchorResolveError::UnsupportedParentTransform)?
+            .affine()
+            .transform_vector3(authored_x)
+            .length(),
+    };
+    if !source_scale.is_finite() {
+        if let Some(parent) = parent_global {
+            validate_supported_parent_transform(&parent)?;
+        }
+        return Err(AnchorResolveError::NonFiniteScale);
+    }
+    let scale = Vec3::splat(source_scale);
     let translation = target_world + base * (inputs.offset + pose.translation.into_inner())
-        - rotation * (inputs.source_scale * inputs.source_frame.position().into_inner());
-    let global_transform = GlobalTransform::from(Transform {
+        - rotation * (scale * inputs.source_frame.position().into_inner());
+    let world_transform = Transform {
         translation,
         rotation,
-        scale: inputs.source_scale,
-    });
-    let local_transform =
-        local_transform_for(inputs.source_parent, parent_global, global_transform)?;
+        scale,
+    };
+    let global_transform = GlobalTransform::from(world_transform);
+    let local_transform = local_transform_for(parent_global, &global_transform, world_transform)?;
 
     Ok(AnchorPlacement {
         global_transform,
@@ -885,15 +950,23 @@ fn anchor_frame(
 }
 
 fn local_transform_for(
-    parent: AnchorPlacementParent,
     parent_global: Option<GlobalTransform>,
-    global_transform: GlobalTransform,
+    global_transform: &GlobalTransform,
+    world_transform: Transform,
 ) -> Result<Transform, AnchorResolveError> {
-    let AnchorPlacementParent::Entity(_) = parent else {
-        return Ok(global_transform.compute_transform());
-    };
-    let parent_global = parent_global.ok_or(AnchorResolveError::UnsupportedParentTransform)?;
-    local_transform_for_parent(&parent_global, &global_transform)
+    if let Some(parent) = parent_global {
+        local_transform_for_parent(&parent, global_transform)
+    } else {
+        // Use the sign that Bevy extracts from the rotation matrix.
+        let rotation = world_transform.rotation;
+        let unit_frame = GlobalTransform::from(Transform::from_rotation(rotation));
+        let rotation = if rotation.dot(unit_frame.rotation()) < 0.0 {
+            -rotation
+        } else {
+            rotation
+        };
+        Ok(world_transform.with_rotation(rotation))
+    }
 }
 
 /// Expresses a world pose below a parent without losing shear during decomposition.

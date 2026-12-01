@@ -2,6 +2,7 @@
 //
 // Rust mirror: render/material_table.rs.
 
+import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear};
 
 // PathExtension::uniforms uniform buffer.
 const PATH_UNIFORM_BINDING: u32 = 100u;
@@ -49,4 +50,13 @@ struct MaterialSlotValues {
 // (0, 0) is the top-left of the layout box and (1, 1) is the bottom-right.
 fn compute_material_sampled_uv(box_uv: vec2<f32>, uv_transform: mat3x3<f32>) -> vec2<f32> {
     return (uv_transform * vec3<f32>(box_uv, 1.0)).xy;
+}
+
+fn apply_panel_brightness(color: vec4<f32>, brightness: f32) -> vec4<f32> {
+    if brightness >= 1.0 {
+        return color;
+    }
+    let srgb = linear_to_srgb(color.rgb);
+    let grey = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * brightness;
+    return vec4<f32>(srgb_to_linear(vec3<f32>(grey)), color.a);
 }

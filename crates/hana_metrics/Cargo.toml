@@ -28,6 +28,7 @@ bevy_render               = { workspace = true, optional = true }
 bevy_state.workspace      = true
 hana_kana                 = { workspace = true, default-features = false }
 serde                     = { workspace = true }
+thiserror.workspace       = true
 
 [dev-dependencies]
 hana_metrics = { workspace = true, features = ["test"] }

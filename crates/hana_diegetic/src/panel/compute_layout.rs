@@ -1131,7 +1131,8 @@ mod tests {
         const BORDER_MM: f32 = 2.0;
         const PADDING_MM: f32 = 3.0;
         const FONT_SIZE_MM: f32 = 6.0;
-        const EXPECTED_PANEL_HEIGHT_MM: f32 = FONT_SIZE_MM + PADDING_MM * 2.0 + BORDER_MM * 2.0;
+        const EXPECTED_PANEL_HEIGHT_MM: f32 =
+            BORDER_MM.mul_add(2.0, PADDING_MM.mul_add(2.0, FONT_SIZE_MM));
 
         let mut app = make_app();
         let mut builder = LayoutBuilder::with_root(

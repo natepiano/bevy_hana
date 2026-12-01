@@ -6,6 +6,7 @@ use bevy::prelude::Handle;
 use bevy::prelude::Resource;
 use bevy::prelude::Vec2;
 use bevy::render::storage::ShaderBuffer;
+use bytemuck::PodCastError;
 #[cfg(test)]
 use ttf_parser::Face;
 
@@ -19,7 +20,6 @@ use super::TextRun;
 use crate::layout::ShapedGlyph;
 use crate::render;
 use crate::render::AtlasPublication;
-use crate::render::AtlasPublicationError;
 use crate::render::AtlasState;
 use crate::render::PackedPathRecord;
 use crate::render::PathAtlasHandles;
@@ -290,6 +290,21 @@ impl GlyphCache {
     pub(crate) const fn batch_store_mut(&mut self) -> &mut TextRunBatchStore {
         &mut self.batch_store
     }
+}
+
+/// Errors that prevent replacement of the published glyph atlas.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum AtlasPublicationError {
+    #[error("published {table} buffer is missing")]
+    MissingBuffer { table: &'static str },
+    #[error("published {table} buffer has invalid layout or length")]
+    InvalidTable { table: &'static str },
+    #[error("published {table} buffer has invalid layout or length")]
+    InvalidTableCast {
+        table:  &'static str,
+        #[source]
+        source: PodCastError,
+    },
 }
 
 /// Record extent required of an already-published atlas table.

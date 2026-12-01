@@ -18,6 +18,7 @@ use crate::AuthoritativeReporterCoverage;
 use crate::Bindings;
 use crate::CapabilityProjectionError;
 use crate::CoveredDeviceIdentitySpace;
+use crate::DeviceAccessClass;
 use crate::DeviceAccessError;
 use crate::DeviceKind;
 use crate::DiscoveryBatchId;
@@ -32,6 +33,7 @@ use crate::RoleKey;
 use crate::RoleStatusView;
 use crate::SchemeName;
 use crate::WaitingStatusView;
+use crate::fault::DeviceAccessText;
 use crate::presence::RetainedSetChange;
 
 /// A timestamp measured from the rigging runtime's process-local start.
@@ -1140,31 +1142,18 @@ impl DeviceAccessErrorView {
 
 impl Display for DeviceAccessErrorView {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        match self {
-            Self::Cancelled { detail } => {
-                write!(formatter, "permission was cancelled or revoked: {detail}")
-            },
-            Self::ConsentRequired { detail } => write!(formatter, "waiting for consent: {detail}"),
-            Self::Contended { detail } => write!(formatter, "device busy: {detail}"),
-            Self::Blocked { detail } => write!(formatter, "device access was refused: {detail}"),
-            Self::Absent { detail } => write!(formatter, "device is unreachable: {detail}"),
-            Self::Unresponsive { detail } => {
-                write!(formatter, "device opened but sent nothing: {detail}")
-            },
-            Self::Releasing { detail } => {
-                write!(
-                    formatter,
-                    "Hana still holds the device from an earlier open: {detail}"
-                )
-            },
-            Self::Transport { detail } => {
-                write!(formatter, "device communication failed: {detail}")
-            },
-            Self::Unsupported { detail } => write!(
-                formatter,
-                "this platform cannot perform the operation: {detail}"
-            ),
-        }
+        let (class, detail) = match self {
+            Self::Cancelled { detail } => (DeviceAccessClass::Cancelled, detail),
+            Self::ConsentRequired { detail } => (DeviceAccessClass::ConsentRequired, detail),
+            Self::Contended { detail } => (DeviceAccessClass::Contended, detail),
+            Self::Blocked { detail } => (DeviceAccessClass::Blocked, detail),
+            Self::Absent { detail } => (DeviceAccessClass::Absent, detail),
+            Self::Unresponsive { detail } => (DeviceAccessClass::Unresponsive, detail),
+            Self::Releasing { detail } => (DeviceAccessClass::Releasing, detail),
+            Self::Transport { detail } => (DeviceAccessClass::Transport, detail),
+            Self::Unsupported { detail } => (DeviceAccessClass::Unsupported, detail),
+        };
+        DeviceAccessText::new(class, detail).fmt(formatter)
     }
 }
 

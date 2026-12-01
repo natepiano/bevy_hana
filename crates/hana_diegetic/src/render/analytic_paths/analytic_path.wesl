@@ -1,3 +1,4 @@
+import hana_diegetic::display_compensation::compensated_unlit_rgb;
 // Analytic path fragment shader: exact coverage for quadratic-Bezier
 // outlines, shared by slug text runs and merged panel-line paths. A
 // "path" here is one packed path — a font path or a whole merge group of
@@ -49,6 +50,8 @@ import bevy_pbr::render::pbr_functions::alpha_discard;
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::io::VertexOutput;
 import hana_diegetic::material_table::INVALID_GPU_MATERIAL_SLOT;
+@if(!PREPASS_PIPELINE)
+import hana_diegetic::material_table::apply_panel_brightness;
 import hana_diegetic::sdf_material_table::pbr_input_from_material_table;
 @if(PREPASS_PIPELINE && PATH_CAMERA_PREPASS)
 import bevy_pbr::render::pbr_bindings;
@@ -68,8 +71,8 @@ import bevy_pbr::render::pbr_types::{
 };
 
 @if(MATERIAL_OIT_ENABLED) {
-// Test rasterized depth before reconstructing the shared physical panel plane.
-const OIT_OCCLUSION_TOLERANCE: f32 = 0.0000001192092967;
+// Relative slack (2^-17 of depth) covers rasterisation error against coplanar opaque depth.
+const OIT_OCCLUSION_SLACK: f32 = 0.00000762939453125;
 const TOOLTIP_NDC_DEPTH_PRIORITY: f32 = 0.0001;
 const TOOLTIP_TEXT_DEPTH_SEPARATION: f32 = 0.000001;
 }
@@ -317,21 +320,6 @@ fn union_lane(terms: CoverageTerms) -> LaneTerms {
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<storage, read> bands: array<BandRecord>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> path_records: array<PackedPathRecord>;
 
-@if(!SDF_STRIPPED_MATERIAL_GROUP) {
-@if(!PREPASS_PIPELINE) {
-@group(constants::MATERIAL_BIND_GROUP) @binding(109) var display_table: texture_3d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(110) var display_sampler: sampler;
-
-fn compensated_unlit_rgb(color: vec3<f32>) -> vec3<f32> {
-    let size = vec3<f32>(textureDimensions(display_table));
-    let linear = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-    let encoded = select(1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055,
-        12.92 * linear, linear <= vec3<f32>(0.0031308));
-    let uv = (encoded * (size - 1.0) + 0.5) / size;
-    return textureSampleLevel(display_table, display_sampler, uv, 0.0).rgb;
-}
-}
-}
 
 @if(FRAGMENT_DATA_FROM_BATCHED_PATHS) {
 // Mirrors `PathQuadRecord` in `path/packing.rs` (std430, 80 B stride). The
@@ -365,6 +353,7 @@ struct PathRenderRecord {
     aa_flags: u32,
     text_coverage_bias: f32,
     tooltip_depth_priority: u32,
+    brightness: f32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var<storage, read> instances: array<PathQuadRecord>;
@@ -463,6 +452,16 @@ fn run_text_coverage_bias(in: VertexOutput) -> f32 {
 }
 @if(!FRAGMENT_DATA_FROM_BATCHED_PATHS) {
     return 0.0;
+}
+}
+
+@if(!PREPASS_PIPELINE)
+fn run_brightness(in: VertexOutput) -> f32 {
+@if(FRAGMENT_DATA_FROM_BATCHED_PATHS) {
+    return run_records[render_index(in)].brightness;
+}
+@if(!FRAGMENT_DATA_FROM_BATCHED_PATHS) {
+    return 1.0;
 }
 }
 
@@ -1992,10 +1991,11 @@ fn fragment(
     );
 
     var out: FragmentOutput;
+    let brightness = run_brightness(in);
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
-        out.color = apply_pbr_lighting(pbr_input);
+        out.color = apply_panel_brightness(apply_pbr_lighting(pbr_input), brightness);
     } else {
-        out.color = pbr_input.material.base_color;
+        out.color = apply_panel_brightness(pbr_input.material.base_color, brightness);
 @if(!SDF_STRIPPED_MATERIAL_GROUP) {
         out.color = vec4<f32>(compensated_unlit_rgb(out.color.rgb), out.color.a);
 }
@@ -2020,7 +2020,7 @@ fn fragment(
         // Pipeline depth_bias does not affect the OIT fragment position.
         var oit_pos = in.position;
 @if(DEPTH_PREPASS) {
-        if oit_pos.z + OIT_OCCLUSION_TOLERANCE < prepass_utils::prepass_depth(oit_pos, 0u) {
+        if oit_pos.z * (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(oit_pos, 0u) {
             discard;
         }
 }

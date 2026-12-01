@@ -72,7 +72,7 @@ impl FitOverlayLayout {
         };
 
         let projection_mode = match projection {
-            Projection::Perspective(_) => ProjectionMode::Perspective,
+            Projection::Perspective(p) => ProjectionMode::Perspective { near: p.near },
             Projection::Orthographic(_) => ProjectionMode::Orthographic,
             Projection::Custom(_) => {
                 return FitOverlayFrame::Empty(FitOverlayEmptyReason::UnsupportedProjection);

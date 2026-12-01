@@ -14,6 +14,7 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::system::SystemParam;
 use bevy::image::Image;
 use bevy::light::NotShadowCaster;
@@ -51,6 +52,7 @@ use bevy::prelude::Query;
 use bevy::prelude::Reflect;
 use bevy::prelude::ReflectComponent;
 use bevy::prelude::ReflectResource;
+use bevy::prelude::RemovedComponents;
 use bevy::prelude::Res;
 use bevy::prelude::ResMut;
 use bevy::prelude::Resource;
@@ -83,6 +85,7 @@ use super::CommandIndex;
 use super::Dirty;
 use super::ElementIndex;
 use super::TooltipDepthPriority;
+use super::ancestor_visibility::BatchVisibilityChanges;
 use super::batch_key;
 use super::batch_key::PipelineCompatibility;
 use super::batch_key::ResourceCompatibility;
@@ -126,6 +129,8 @@ use super::panel_geometry::SdfSourcePart;
 use super::panel_geometry::StoredResolvedSdfSurface;
 use super::panel_geometry::SurfaceEvictionCause;
 use crate::DrawZIndex;
+use crate::cascade::Brightness;
+use crate::cascade::BrightnessDefault;
 use crate::cascade::Resolved;
 use crate::cascade::SdfMaterial;
 use crate::constants::SDF_PANEL_SHADER_HANDLE;
@@ -153,29 +158,18 @@ use crate::widgets::WidgetSpec;
 /// from the camera so coplanar panel text, drawn at its true depth, wins the
 /// depth test instead of z-fighting the fill. Only the depth-buffer regime
 /// (`Opaque`/`Mask`) applies it; transparent and OIT fills order through
-/// `ScreenDepthBias`/`OitPaintOrder` and get zero here. Starts far below one
-/// layer-unit; raise by powers of ten until text shows without the fill
-/// visibly floating off the surface.
+/// `ScreenDepthBias`/`OitPaintOrder` and get zero here.
 const OPAQUE_FILL_DEPTH_PUSH_LAYERS: f32 = 1.0;
 const SDF_TOOLTIP_DEPTH_PRIORITY_FLAG: u32 = 1;
 const SDF_PAINT_INSIDE_BORDER_FLAG: u32 = 1 << 1;
 const SDF_VIEW_ALIGNED_EDGE_SNAP_FLAG: u32 = 1 << 2;
 const SDF_TOOLTIP_KEEP_SNAPPED_EDGES_INSIDE_FLAG: u32 = 1 << 3;
-const SDF_CLIP_DEPTH_NUDGE_PER_LAYER: f32 = 0.000_000_02;
-/// Leave one SDF clip-nudge unit below the OIT opaque-occlusion tolerance.
-const OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS: f32 =
-    OIT_PAINT_STEP / SDF_CLIP_DEPTH_NUDGE_PER_LAYER - 1.0;
-/// Largest f32 ulp of a reverse-Z depth value, which lies in `[0, 1]`.
-const DEPTH_ULP_BELOW_ONE: f32 = f32::EPSILON / 2.0;
-/// Whole depth ulps a tooltip shadow sits behind its opaque body without OIT,
-/// so the body's depth test hides the overlap on every GPU at every depth.
-/// Each step is `DEPTH_ULP_BELOW_ONE`, never less than one ulp anywhere in the
-/// depth range, and the whole margin stays far inside the tooltip's
-/// `TOOLTIP_NDC_DEPTH_PRIORITY` lift.
-const TOOLTIP_SHADOW_BEHIND_BODY_DEPTH_ULPS: f32 = 16.0;
-/// `TOOLTIP_SHADOW_BEHIND_BODY_DEPTH_ULPS` in SDF clip-nudge layer units.
-const TOOLTIP_SHADOW_BEHIND_BODY_LAYERS: f32 =
-    TOOLTIP_SHADOW_BEHIND_BODY_DEPTH_ULPS * DEPTH_ULP_BELOW_ONE / SDF_CLIP_DEPTH_NUDGE_PER_LAYER;
+/// The frontmost opaque fill of a panel sits one layer behind the panel plane,
+/// so OIT ink on the plane passes the opaque-occlusion test with its small slack.
+const OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS: f32 = -OPAQUE_FILL_DEPTH_PUSH_LAYERS;
+/// A tooltip shadow sits one relative layer (at least 64 depth ulps) behind its
+/// opaque body without OIT, so the body's depth test hides the overlap.
+const TOOLTIP_SHADOW_BEHIND_BODY_LAYERS: f32 = 1.0;
 
 /// Render material used by batched SDF fill and border records.
 pub(crate) type SdfExtendedMaterial = ExtendedMaterial<StandardMaterial, SdfExtension>;
@@ -622,6 +616,8 @@ pub(super) struct ResolvedSdfBatchRecord {
     pub oit_paint_order:  f32,
     /// Extra shader flags for the SDF fragment path.
     pub flags:            u32,
+    /// Brightness of the source panel.
+    pub brightness:       Brightness,
 }
 
 impl ResolvedSdfBatchRecord {
@@ -703,6 +699,7 @@ impl ResolvedSdfBatchRecord {
                 ),
             oit_paint_order: surface.draw_depth.oit_paint_order().get(),
             flags: 0,
+            brightness: Brightness::FULL,
         }
     }
 
@@ -781,6 +778,10 @@ struct SdfRenderRecord {
     oit_paint_order:  f32,
     /// Tooltip shadow `(blur support, downward offset)` in local record space.
     tooltip_shadow:   Vec2,
+    /// Brightness of the source panel.
+    brightness:       f32,
+    /// Initializes the storage stride tail.
+    tail_padding:     [f32; 3],
 }
 
 impl SdfRenderRecord {
@@ -812,6 +813,8 @@ impl SdfRenderRecord {
                 - first_draw_order_index.clip_depth_nudge().get(),
             oit_paint_order: record.oit_paint_order,
             tooltip_shadow,
+            brightness: record.brightness.factor(),
+            tail_padding: [0.0; 3],
         }
     }
 
@@ -833,6 +836,8 @@ impl SdfRenderRecord {
             clip_depth_nudge: 0.0,
             oit_paint_order:  0.0,
             tooltip_shadow:   Vec2::ZERO,
+            brightness:       Brightness::FULL.factor(),
+            tail_padding:     [0.0; 3],
         }
     }
 }
@@ -1716,6 +1721,7 @@ type ChangedSdfPanelInput = Or<(
     Changed<Transform>,
     Changed<RenderLayers>,
     Changed<Resolved<Lighting>>,
+    (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
     Changed<Resolved<Sidedness>>,
     Changed<Resolved<ShadowCasting>>,
     Changed<TooltipDepthPriority>,
@@ -1736,9 +1742,11 @@ fn reset_sdf_batch_route_counts(mut counts: ResMut<SdfBatchRouteCounts>) {
 
 #[derive(SystemParam)]
 struct SdfBatchRouteWakeInputs<'w, 's> {
-    panels:        Query<'w, 's, Entity, ChangedSdfPanelInput>,
-    tooltip_hosts: Query<'w, 's, (), Or<(Changed<TooltipFor>, Changed<WidgetOf>)>>,
-    visibility:    Query<'w, 's, (), Changed<Visibility>>,
+    panels:             Query<'w, 's, Entity, ChangedSdfPanelInput>,
+    tooltip_hosts:      Query<'w, 's, (), Or<(Changed<TooltipFor>, Changed<WidgetOf>)>>,
+    visibility:         BatchVisibilityChanges<'w, 's>,
+    disabled:           Query<'w, 's, (), With<Disabled>>,
+    removed_brightness: RemovedComponents<'w, 's, Resolved<Brightness>>,
 }
 
 #[derive(SystemParam)]
@@ -1747,24 +1755,28 @@ struct SdfBatchRouteAssets<'w> {
     asset_server:       Res<'w, AssetServer>,
     sdf_default:        Res<'w, SdfMaterial>,
     lighting_default:   Res<'w, Lighting>,
+    brightness_default: BrightnessDefault<'w>,
     sidedness_default:  Res<'w, Sidedness>,
     visual_overrides:   Res<'w, VisualOverrideIndex>,
 }
 
 fn sdf_batch_route_inputs_changed(
     surfaces: Res<ResolvedSdfSurfaceRegistry>,
-    wake: SdfBatchRouteWakeInputs,
+    mut wake: SdfBatchRouteWakeInputs,
     assets: SdfBatchRouteAssets,
 ) -> bool {
+    let brightness_removed = wake.removed_brightness.read().count() != 0;
     surfaces.has_dirty_panels()
         || !wake.panels.is_empty()
         || !wake.tooltip_hosts.is_empty()
-        || !wake.visibility.is_empty()
+        || wake.visibility.has_changes()
         || assets.standard_materials.is_changed()
         || assets.sdf_default.is_changed()
         || assets.lighting_default.is_changed()
+        || assets.brightness_default.is_changed()
         || assets.sidedness_default.is_changed()
         || assets.visual_overrides.is_changed()
+        || brightness_removed
 }
 
 /// Render plugin for the SDF fill batch material type.
@@ -1826,20 +1838,63 @@ impl Plugin for FillBatchPlugin {
     }
 }
 
+type SdfBatchPanels<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static DiegeticPanel,
+        Option<&'static RenderLayers>,
+        Option<&'static Resolved<Lighting>>,
+        Option<&'static Resolved<Brightness>>,
+        Option<&'static Resolved<Sidedness>>,
+        Option<&'static Resolved<ShadowCasting>>,
+    ),
+>;
+
+fn take_dirty_sdf_panels(
+    surfaces: &mut ResolvedSdfSurfaceRegistry,
+    panels: &SdfBatchPanels,
+    wake: &mut SdfBatchRouteWakeInputs,
+    assets: &SdfBatchRouteAssets,
+) -> HashSet<Entity> {
+    let visibility_changes: HashSet<_> = wake.visibility.read().collect();
+    let full_pass = !wake.tooltip_hosts.is_empty()
+        || !visibility_changes.is_empty()
+        || assets.standard_materials.is_changed()
+        || assets.sdf_default.is_changed()
+        || assets.lighting_default.is_changed()
+        || assets.sidedness_default.is_changed()
+        || assets.visual_overrides.is_changed();
+    let mut dirty_panels = surfaces.take_dirty_panels();
+    dirty_panels.extend(wake.panels.iter());
+    dirty_panels.extend(visibility_changes);
+    dirty_panels.extend(
+        wake.removed_brightness
+            .read()
+            .filter(|&entity| panels.contains(entity)),
+    );
+    if full_pass {
+        dirty_panels.extend(panels.iter().map(|(entity, ..)| entity));
+    } else if assets.brightness_default.is_changed() {
+        dirty_panels.extend(
+            panels
+                .iter()
+                .filter_map(|(entity, _, _, _, brightness, ..)| {
+                    brightness.is_none().then_some(entity)
+                }),
+        );
+    }
+    dirty_panels
+}
+
 fn route_sdf_batch_records(
     #[cfg(test)] mut run_order: Option<ResMut<SdfDriverRunOrder>>,
     mut build: ResMut<material_table::FrameMaterialTableBuild>,
     mut surfaces: ResMut<ResolvedSdfSurfaceRegistry>,
     assets: SdfBatchRouteAssets,
-    panels: Query<(
-        Entity,
-        &DiegeticPanel,
-        Option<&RenderLayers>,
-        Option<&Resolved<Lighting>>,
-        Option<&Resolved<Sidedness>>,
-        Option<&Resolved<ShadowCasting>>,
-    )>,
-    wake: SdfBatchRouteWakeInputs,
+    panels: SdfBatchPanels,
+    mut wake: SdfBatchRouteWakeInputs,
     panel_treatments: SdfPanelTreatmentQueries,
     tooltip_hosts: TooltipHosts,
     mut ancestor_visibility: AncestorVisibility,
@@ -1854,18 +1909,7 @@ fn route_sdf_batch_records(
         counts.runs += 1;
     }
 
-    let full_pass = !wake.tooltip_hosts.is_empty()
-        || !wake.visibility.is_empty()
-        || assets.standard_materials.is_changed()
-        || assets.sdf_default.is_changed()
-        || assets.lighting_default.is_changed()
-        || assets.sidedness_default.is_changed()
-        || assets.visual_overrides.is_changed();
-    let mut dirty_panels = surfaces.take_dirty_panels();
-    dirty_panels.extend(wake.panels.iter());
-    if full_pass {
-        dirty_panels.extend(panels.iter().map(|(entity, ..)| entity));
-    }
+    let dirty_panels = take_dirty_sdf_panels(&mut surfaces, &panels, &mut wake, &assets);
     let mut stale_panels = HashSet::new();
     let mut dropped = DroppedSdfSurfaces::default();
     let surface_count = surfaces.surfaces().count();
@@ -1875,11 +1919,17 @@ fn route_sdf_batch_records(
             counts.visits += 1;
         }
         build.builder_mut().refresh_sdf_panel(panel_entity);
+        if wake.disabled.contains(panel_entity) {
+            // Keep solved surfaces for re-enable, but retire all draw records.
+            store.retain_panel_records(panel_entity, &HashSet::new());
+            continue;
+        }
         let Ok((
             _,
             panel,
             panel_layers,
             resolved_lighting,
+            resolved_brightness,
             resolved_sidedness,
             resolved_shadow_casting,
         )) = panels.get(panel_entity)
@@ -1896,6 +1946,7 @@ fn route_sdf_batch_records(
         let panel_hidden = ancestor_visibility.is_hidden(panel_entity);
         let panel_lighting =
             resolved_lighting.map_or(*assets.lighting_default, |resolved| resolved.0);
+        let brightness = assets.brightness_default.resolve(resolved_brightness);
         let panel_sidedness =
             resolved_sidedness.map_or(*assets.sidedness_default, |resolved| resolved.0);
         let panel_shadow_casting =
@@ -1937,6 +1988,7 @@ fn route_sdf_batch_records(
         upsert_sdf_batch_records(
             panel_entity,
             routed,
+            brightness,
             &panel_treatments.tooltip_depth_priority,
             &panel_treatments.tooltip_edge_treatment,
             &panel_treatments.screen_pixel_edge_snap,
@@ -2058,6 +2110,7 @@ const fn sdf_record_key(surface: &ResolvedSdfSurface<'_>) -> SdfRecordKey {
 fn upsert_sdf_batch_records(
     panel: Entity,
     routed: RoutedSdfRecords<'_>,
+    brightness: Brightness,
     tooltip_panels: &Query<(), With<render::TooltipDepthPriority>>,
     tooltip_paint_panels: &Query<&TooltipPaintInsideBorder>,
     edge_snap_panels: &Query<(), With<ScreenPixelEdgeSnap>>,
@@ -2068,10 +2121,13 @@ fn upsert_sdf_batch_records(
     let mut records = assign_contiguous_runs(routed.appended);
     let mut frontmost_opaque_by_panel = HashMap::<Entity, f32>::new();
     for record in &records {
-        if opaque_fill_depth_push(
-            record.batch_key.pipeline_compatibility.alpha,
-            record.batch_key.shadow,
-        ) > 0.0
+        // A tooltip shadow takes its depth from its body later, so it never
+        // sets the panel's frontmost opaque layer.
+        if !matches!(record.record_key.role, SdfRecordRole::TooltipShadow(_))
+            && opaque_fill_depth_push(
+                record.batch_key.pipeline_compatibility.alpha,
+                record.batch_key.shadow,
+            ) > 0.0
         {
             frontmost_opaque_by_panel
                 .entry(record.record_key.panel)
@@ -2080,6 +2136,7 @@ fn upsert_sdf_batch_records(
         }
     }
     for record in &mut records {
+        record.brightness = brightness;
         let tooltip = tooltip_panels.contains(record.record_key.panel);
         if record.record_key.source_part.is_element()
             && !matches!(record.record_key.role, SdfRecordRole::TooltipShadow(_))
@@ -2137,9 +2194,8 @@ fn upsert_sdf_batch_records(
             record.clip_depth_nudge -= shift;
         }
         if tooltip {
+            // The SDF shader adds the tooltip depth lift for this flag in both paths.
             record.flags |= SDF_TOOLTIP_DEPTH_PRIORITY_FLAG;
-            record.clip_depth_nudge +=
-                render::TOOLTIP_NDC_DEPTH_PRIORITY / SDF_CLIP_DEPTH_NUDGE_PER_LAYER;
             record.oit_paint_order += render::TOOLTIP_NDC_DEPTH_PRIORITY;
         }
     }
@@ -2783,6 +2839,7 @@ mod tests {
     use bevy::asset::AssetPlugin;
     use bevy::camera::visibility::RenderLayers;
     use bevy::ecs::change_detection::Tick;
+    use bevy::ecs::entity_disabling::Disabled;
     use bevy::ecs::message::Messages;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::image::Image;
@@ -2790,6 +2847,7 @@ mod tests {
     use bevy::prelude::AssetApp;
     use bevy::prelude::ChildOf;
     use bevy::prelude::DetectChanges;
+    use bevy::prelude::InheritedVisibility;
     use bevy::prelude::MinimalPlugins;
     use bevy::prelude::Quat;
     use bevy::prelude::UVec2;
@@ -2841,6 +2899,7 @@ mod tests {
     use crate::panel::LifetimeTotal;
     use crate::render::PathExtendedMaterial;
     use crate::render::TooltipDepthPriority;
+    use crate::render::constants::RELATIVE_DEPTH_STEP;
     use crate::render::display_compensation::DisplayCompensationPlugin;
     use crate::render::image_batch::ImageBatchPlugin;
     use crate::render::image_batch::ImageBatchStore;
@@ -2871,7 +2930,7 @@ mod tests {
     use crate::widgets::WidgetVisualSlots;
     use crate::widgets::WidgetsPlugin;
 
-    const _: () = assert!(SdfRenderRecord::SHADER_SIZE.get() == 176);
+    const _: () = assert!(SdfRenderRecord::SHADER_SIZE.get() == 192);
 
     #[test]
     fn sdf_render_record_direct_storage_matches_encase() -> Result<(), String> {
@@ -2900,8 +2959,10 @@ mod tests {
             clip_depth_nudge: 0.001,
             oit_paint_order:  0.75,
             tooltip_shadow:   Vec2::new(1.5, 2.5),
+            brightness:       0.5,
+            tail_padding:     [0.0; 3],
         };
-        assert_eq!(size_of::<SdfRenderRecord>(), 176);
+        assert_eq!(size_of::<SdfRenderRecord>(), 192);
         assert_eq!(
             bytemuck::bytes_of(&record),
             crate::render::encase_storage_bytes(&record)?
@@ -5041,6 +5102,7 @@ mod tests {
             clip_depth_nudge: 0.0,
             oit_paint_order:  0.0,
             flags:            0,
+            brightness:       crate::Brightness::FULL,
         };
         batch.upsert_record(record);
 
@@ -5269,14 +5331,17 @@ mod tests {
         let near = 0.1_f32;
         for angle in [75.0_f32, 85.0] {
             let clearance_on_ray = 0.005 * angle.to_radians().cos();
-            let tooltip_depth =
-                near / (host_distance - clearance_on_ray) + render::TOOLTIP_NDC_DEPTH_PRIORITY;
+            let tooltip_plane = near / (host_distance - clearance_on_ray);
+            let tooltip_depth = tooltip_plane.mul_add(
+                OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS * RELATIVE_DEPTH_STEP,
+                tooltip_plane,
+            ) + render::TOOLTIP_NDC_DEPTH_PRIORITY;
             for (host_part, stack_depth) in
                 [("knob", OIT_PAINT_STEP), ("focus", 2.0 * OIT_PAINT_STEP)]
             {
                 let host_depth = near / host_distance + stack_depth;
                 assert!(
-                    tooltip_depth > host_depth + OIT_PAINT_STEP,
+                    tooltip_depth > host_depth * (1.0 + RELATIVE_DEPTH_STEP),
                     "tooltip opaque prepass depth must clear the {host_part} at {angle} degrees"
                 );
             }
@@ -5328,12 +5393,10 @@ mod tests {
             tooltip_surface.flags & SDF_TOOLTIP_DEPTH_PRIORITY_FLAG,
             SDF_TOOLTIP_DEPTH_PRIORITY_FLAG,
         );
-        let surface_nudge = tooltip_surface.clip_depth_nudge * SDF_CLIP_DEPTH_NUDGE_PER_LAYER;
+        let surface_nudge = tooltip_surface.clip_depth_nudge * RELATIVE_DEPTH_STEP;
         assert_eq!(
             tooltip_surface.clip_depth_nudge.to_bits(),
-            (OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS
-                + render::TOOLTIP_NDC_DEPTH_PRIORITY / SDF_CLIP_DEPTH_NUDGE_PER_LAYER)
-                .to_bits(),
+            OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS.to_bits(),
         );
         assert!(
             render::TOOLTIP_NDC_DEPTH_PRIORITY > host_front,
@@ -5357,12 +5420,7 @@ mod tests {
                             .flatten()
                     })
             })
-            .map(|depth| {
-                depth.clip_depth_nudge().get().mul_add(
-                    render::TEXT_CLIP_DEPTH_NUDGE_PER_LAYER,
-                    render::TOOLTIP_NDC_DEPTH_PRIORITY,
-                )
-            });
+            .map(|depth| depth.clip_depth_nudge().get() * RELATIVE_DEPTH_STEP);
         assert!(text_nudge.is_some());
         if let Some(text_nudge) = text_nudge {
             assert!(
@@ -5377,7 +5435,9 @@ mod tests {
                 for face_cosine in [1.0_f32, 0.5] {
                     let plane_gap = 0.005 * face_cosine;
                     let host_depth = near / distance + host_front;
-                    let surface_depth = near / (distance - plane_gap) + surface_nudge;
+                    let surface_plane = near / (distance - plane_gap);
+                    let surface_depth = surface_plane.mul_add(surface_nudge, surface_plane)
+                        + render::TOOLTIP_NDC_DEPTH_PRIORITY;
                     assert!(
                         surface_depth > host_depth,
                         "radius={radius}, distance={distance}, cosine={face_cosine}: surface={surface_depth:e}, host={host_depth:e}"
@@ -5441,10 +5501,9 @@ mod tests {
             "without OIT the opaque body hides the shadow under its edge"
         );
         assert!(
-            (shadow.clip_depth_nudge + TOOLTIP_SHADOW_BEHIND_BODY_LAYERS)
-                * SDF_CLIP_DEPTH_NUDGE_PER_LAYER
-                >= render::TOOLTIP_NDC_DEPTH_PRIORITY,
-            "the shadow stays within its margin of the tooltip depth band's front"
+            shadow.clip_depth_nudge + TOOLTIP_SHADOW_BEHIND_BODY_LAYERS
+                >= OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS,
+            "the shadow stays within its margin of the tooltip body's front layer"
         );
         assert!(
             shadow.oit_paint_order < 0.0,
@@ -5864,7 +5923,7 @@ mod tests {
             .map(|record| record.clip_depth_nudge)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            frontmost * SDF_CLIP_DEPTH_NUDGE_PER_LAYER < crate::render::constants::OIT_PAINT_STEP,
+            frontmost <= OPAQUE_FILL_MAX_CLIP_NUDGE_LAYERS,
             "late opaque fills must not hide text resting on them"
         );
         assert_eq!(
@@ -6539,6 +6598,92 @@ mod tests {
     }
 
     #[test]
+    fn disabled_panel_batch_records_restore_image_after_reenabling() {
+        let (mut app, panel) = slotted_image_fixture();
+        let tool = app.world_mut().spawn(Visibility::Inherited).id();
+        app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        settle_sdf_pipeline(&mut app);
+        let shown = image_records(&app);
+        assert_eq!(shown.len(), 2, "the face must draw its images first");
+        for owner in [panel, tool] {
+            app.world_mut().entity_mut(owner).insert(Disabled);
+            app.update();
+            assert!(
+                image_records(&app).is_empty(),
+                "disabled owners leave no images"
+            );
+            app.world_mut().entity_mut(owner).remove::<Disabled>();
+            app.update();
+            assert_eq!(image_records(&app), shown, "reenabling restores the images");
+        }
+        app.world_mut().entity_mut(panel).despawn();
+        app.update();
+        assert!(
+            image_records(&app).is_empty(),
+            "tool despawn retires its images"
+        );
+    }
+
+    #[test]
+    fn disabled_panel_batch_records_restore_fill_after_reenabling() {
+        let mut app = sdf_pipeline_app();
+        let panel = spawn_sdf_panel(
+            &mut app,
+            single_surface_tree(Color::WHITE),
+            StandardMaterial::default(),
+        );
+        let tool = app.world_mut().spawn(Visibility::Inherited).id();
+        app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        settle_sdf_pipeline(&mut app);
+        assert_eq!(sdf_records(&app).len(), 1);
+        for owner in [panel, tool] {
+            app.world_mut().entity_mut(owner).insert(Disabled);
+            app.update();
+            assert!(
+                sdf_records(&app)
+                    .iter()
+                    .all(|record| record.paint_mask.bits() == 0),
+                "disabled owners cannot leave a drawable fill"
+            );
+            app.world_mut().entity_mut(owner).remove::<Disabled>();
+            app.update();
+            let shown = sdf_records(&app);
+            assert_eq!(shown.len(), 1, "reenabling restores the solved face");
+            assert_ne!(shown[0].paint_mask.bits(), 0);
+        }
+        app.world_mut().entity_mut(panel).despawn();
+        app.update();
+        assert!(
+            sdf_records(&app).is_empty(),
+            "tool despawn retires its fill"
+        );
+    }
+
+    #[test]
+    fn disabled_panel_batch_records_retire_before_the_next_draw() {
+        let mut app = sdf_pipeline_app();
+        let panel = spawn_sdf_panel(
+            &mut app,
+            single_surface_tree(Color::WHITE),
+            StandardMaterial::default(),
+        );
+        settle_sdf_pipeline(&mut app);
+        assert_eq!(sdf_records(&app).len(), 1, "the face must draw first");
+
+        // The warm-up handover preserves panel roles for later teardown.
+        app.world_mut()
+            .entity_mut(panel)
+            .insert((Visibility::Hidden, RenderLayers::none(), Disabled))
+            .remove::<Mesh3d>();
+        app.update();
+
+        assert!(
+            sdf_records(&app).is_empty(),
+            "a disabled face must leave no cached fill for the next draw"
+        );
+    }
+
+    #[test]
     fn layer_changes_rekey_and_visibility_masks_sdf_records_same_frame() {
         let mut app = sdf_pipeline_app();
         let panel = spawn_sdf_panel(
@@ -6614,6 +6759,50 @@ mod tests {
             .insert(Visibility::Inherited);
         app.update();
         assert_eq!(sdf_records(&app)[0].paint_mask.bits(), shown_mask);
+    }
+
+    #[test]
+    fn a_transform_only_parent_keeps_panel_fill_visible_under_a_hidden_ancestor() {
+        let mut app = sdf_pipeline_app();
+        let panel = spawn_sdf_panel(
+            &mut app,
+            single_surface_tree(Color::WHITE),
+            StandardMaterial::default(),
+        );
+        let root = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Hidden))
+            .id();
+        let group = app
+            .world_mut()
+            .spawn((Transform::default(), ChildOf(root)))
+            .id();
+        app.world_mut().entity_mut(panel).insert(ChildOf(group));
+        settle_sdf_pipeline(&mut app);
+
+        assert!(app.world().get::<Visibility>(group).is_none());
+        assert_eq!(
+            app.world().get::<InheritedVisibility>(panel),
+            Some(&InheritedVisibility::VISIBLE)
+        );
+        let records = sdf_records(&app);
+        assert_eq!(records.len(), 1);
+        assert_ne!(
+            records[0].paint_mask.bits(),
+            0,
+            "the transform-only parent stops visibility propagation to the panel"
+        );
+
+        // Inserting `Visibility` makes the fill route run after reparenting.
+        app.world_mut()
+            .entity_mut(panel)
+            .insert((ChildOf(root), Visibility::Inherited));
+        app.update();
+        assert_eq!(
+            sdf_records(&app)[0].paint_mask.bits(),
+            0,
+            "the hidden parent masks the fill in the same frame"
+        );
     }
 
     #[test]
@@ -8330,8 +8519,8 @@ mod tests {
         let label_key = sdf_record_key_for_fill_color(&app, WIDGET_LABEL_FILL_COLOR);
         let track_key = sdf_record_key_for_fill_color(&app, WIDGET_TRACK_FILL_COLOR);
         let thumb_key = sdf_record_key_for_fill_color(&app, WIDGET_THUMB_FILL_COLOR);
-        let label_before = sdf_record_batch_snapshot(&app, label_key);
-        let track_before = sdf_record_batch_snapshot(&app, track_key);
+        let mut label_before = sdf_record_batch_snapshot(&app, label_key);
+        let mut track_before = sdf_record_batch_snapshot(&app, track_key);
         let thumb_before = sdf_record_batch_snapshot(&app, thumb_key);
 
         set_slot_overrides(
@@ -8347,6 +8536,11 @@ mod tests {
         let label_after = sdf_record_batch_snapshot(&app, label_key);
         let track_after = sdf_record_batch_snapshot(&app, track_key);
         let thumb_after = sdf_record_batch_snapshot(&app, thumb_key);
+        // The track replaces the blended thumb as the frontmost opaque fill.
+        let depth_shift = thumb_before.2.draw_depth.clip_depth_nudge().get()
+            - track_before.2.draw_depth.clip_depth_nudge().get();
+        label_before.2.clip_depth_nudge += depth_shift;
+        track_before.2.clip_depth_nudge += depth_shift;
         assert_eq!(label_after, label_before);
         assert_eq!(track_after, track_before);
         assert_ne!(thumb_after.0, thumb_before.0);
@@ -9178,21 +9372,22 @@ mod tests {
 
     #[test]
     fn tooltip_shadow_sits_whole_ulps_behind_its_body_inside_the_tooltip_band() {
-        let margin = TOOLTIP_SHADOW_BEHIND_BODY_LAYERS * SDF_CLIP_DEPTH_NUDGE_PER_LAYER;
+        // One relative layer is 2^-17 of depth: 64 ulps at the bottom of a binade.
+        const ONE_LAYER_MIN_DEPTH_ULPS: u32 = 64;
         // Screen-ortho panels sit near 0.53; the top of the range has the widest ulp.
         for body_depth in [0.53_f32, 0.999_9, 1.0, 0.25, 0.001] {
+            let margin = body_depth * TOOLTIP_SHADOW_BEHIND_BODY_LAYERS * RELATIVE_DEPTH_STEP;
             let shadow_depth = body_depth - margin;
             assert!(
-                depth_ulps_between(shadow_depth, body_depth)
-                    >= TOOLTIP_SHADOW_BEHIND_BODY_DEPTH_ULPS.to_u32(),
-                "shadow at {shadow_depth} is not {TOOLTIP_SHADOW_BEHIND_BODY_DEPTH_ULPS} ulps \
+                depth_ulps_between(shadow_depth, body_depth) >= ONE_LAYER_MIN_DEPTH_ULPS,
+                "shadow at {shadow_depth} is not {ONE_LAYER_MIN_DEPTH_ULPS} ulps \
                  behind its body at {body_depth}",
             );
+            assert!(
+                margin < 0.1 * render::TOOLTIP_NDC_DEPTH_PRIORITY,
+                "the shadow margin {margin} leaves the tooltip band",
+            );
         }
-        assert!(
-            margin < 0.01 * render::TOOLTIP_NDC_DEPTH_PRIORITY,
-            "the shadow margin {margin} leaves the tooltip band",
-        );
     }
 
     #[test]

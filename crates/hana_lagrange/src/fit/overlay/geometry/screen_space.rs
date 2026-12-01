@@ -121,7 +121,9 @@ pub(in crate::fit::overlay) fn normalized_to_world(
 ) -> Vec3 {
     let (world_x, world_y) = match projection_mode {
         ProjectionMode::Orthographic => (normalized_x, normalized_y),
-        ProjectionMode::Perspective => (normalized_x * average_depth, normalized_y * average_depth),
+        ProjectionMode::Perspective { .. } => {
+            (normalized_x * average_depth, normalized_y * average_depth)
+        },
     };
     *camera.position + camera.right * world_x + camera.up * world_y + camera.forward * average_depth
 }

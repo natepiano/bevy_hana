@@ -60,11 +60,14 @@ fn confirm_labels_keep_source_contrast_at_rest_hover_and_press() -> Result<(), S
                     app.world_mut().entity_mut(widget).insert(ButtonPress);
                 }
                 app.update();
-                let (ink, fill) = source_colors(&app, panel, label)?;
+                let (label_ink, fill) = source_colors(&app, panel, label)?;
                 fills.push(luminance(fill));
-                let ratio = contrast(ink, fill);
-                if ratio < 4.5 {
-                    failures.push(format!("{tone:?} {label} {state}: {ratio:.3}:1"));
+                let ratio = contrast(label_ink, fill);
+                if ratio < minimum_label_contrast(tone, id) {
+                    failures.push(format!(
+                        "{tone:?} {label} {state}: {ratio:.3}:1, needs {}:1",
+                        minimum_label_contrast(tone, id)
+                    ));
                 }
                 let hint = match (tone, id) {
                     (ConfirmTone::Normal, "accept") => ConfirmRole::Default.hint(),
@@ -78,8 +81,12 @@ fn confirm_labels_keep_source_contrast_at_rest_hover_and_press() -> Result<(), S
                     if ratio < 4.5 {
                         failures.push(format!("{tone:?} {label} {state} hint: {ratio:.3}:1"));
                     }
+                    if luminance(ink) >= luminance(label_ink) {
+                        failures.push(format!(
+                            "{tone:?} {label} {state} hint equals or exceeds the label luminance"
+                        ));
+                    }
                     if tone == ConfirmTone::Normal && id == "cancel" {
-                        let (label_ink, _) = source_colors(&app, panel, label)?;
                         let brightness = luminance(ink) / luminance(label_ink);
                         if brightness >= 1.0 {
                             failures.push(format!(
@@ -107,6 +114,13 @@ fn confirm_labels_keep_source_contrast_at_rest_hover_and_press() -> Result<(), S
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+fn minimum_label_contrast(tone: ConfirmTone, id: &str) -> f32 {
+    match (tone, id) {
+        (ConfirmTone::Normal, "accept") | (ConfirmTone::Destructive, "cancel") => 7.0,
+        _ => 4.5,
+    }
 }
 
 #[test]

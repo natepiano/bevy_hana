@@ -7,6 +7,7 @@ use hana_kana::ToF32;
 
 use super::CameraPose;
 use super::normalized_camera_time;
+use crate::animation::CameraMoveDestination;
 
 /// One move's normalized interval, calculated from retained stage spans.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,11 +30,12 @@ impl CameraMoveInterval {
 /// The captured target and authored easing for one camera move.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::animation::sequence) struct ResolvedCameraMoveEndpoint {
-    pub(super) stage_id: SequenceStageId,
-    pub(super) span:     SequenceStageSpan,
-    pub(super) interval: CameraMoveInterval,
-    pub(super) pose:     CameraPose,
-    pub(super) easing:   Easing,
+    pub(super) stage_id:    SequenceStageId,
+    pub(super) span:        SequenceStageSpan,
+    pub(super) interval:    CameraMoveInterval,
+    pub(super) pose:        CameraPose,
+    pub(super) destination: CameraMoveDestination,
+    pub(super) easing:      Easing,
 }
 
 /// One move boundary, identified by the retained stage that owns it.

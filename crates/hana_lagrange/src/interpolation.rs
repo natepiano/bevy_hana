@@ -28,7 +28,7 @@ pub(crate) fn lerp_and_snap_position(
     let t = smoothness.powi(SMOOTHNESS_EXPONENT);
     let mut new_value = (*from).lerp(*to, 1.0 - t.powf(delta_secs));
     if smoothness < 1.0 && approx_equal((new_value - *to).length(), 0.0) {
-        new_value.x = to.x;
+        new_value = *to;
     }
     Position(new_value)
 }
@@ -119,6 +119,18 @@ mod lerp_and_snap_position_tests {
         assert_eq!(out, Position(Vec3::X));
         let out = lerp_and_snap_position(Position(Vec3::X * 0.9991), Position(Vec3::X), 0.9, 1.0);
         assert_eq!(out, Position(Vec3::X));
+    }
+
+    #[test]
+    fn snaps_every_coordinate_and_holds_the_endpoint_when_frame_duration_changes() {
+        let target = Position::new(-5.9604645e-8, 1.8894473, 0.38400003);
+        let near = Position::new(-5.9604645e-8, 1.8894472, 0.384);
+        let settled = lerp_and_snap_position(near, target, 0.02, 0.05);
+        assert_eq!(settled, target);
+        assert_eq!(
+            lerp_and_snap_position(settled, target, 0.02, 1.0 / 60.0),
+            target
+        );
     }
 
     #[test]

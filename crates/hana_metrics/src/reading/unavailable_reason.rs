@@ -1,6 +1,6 @@
 use super::WindowCoverage;
-use crate::MeasurementFailure;
-use crate::MetricCapabilityFailure;
+use crate::MeasurementError;
+use crate::MetricCapabilityError;
 use crate::ObservationEpoch;
 /// Why a reading cannot supply a value; unavailable states never carry values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub enum UnavailableReason {
     /// The path is absent from the catalogue.
     UnknownPath,
     /// The source declaration cannot provide this statistic or history.
-    Unsupported(MetricCapabilityFailure),
+    Unsupported(MetricCapabilityError),
     /// Invalid or lost evidence prevents a complete result.
-    Incomplete(MeasurementFailure),
+    Incomplete(MeasurementError),
 }

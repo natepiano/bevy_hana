@@ -4,6 +4,7 @@ use bevy::prelude::Entity;
 use bevy::prelude::EntityCommands;
 use bevy::prelude::Handle;
 use bevy::prelude::World;
+use hana_kana::Brightness;
 use hana_kana::CascadeAttribute;
 use hana_kana::CascadeEntityCommandsExt as _;
 
@@ -146,6 +147,15 @@ pub trait CascadeEntityCommandsExt {
     /// Make this entity inherit lighting mode.
     fn inherit_lighting(&mut self) -> &mut Self;
 
+    /// Set this entity's brightness.
+    ///
+    /// In `PostUpdate`, order panel brightness writes before
+    /// [`CascadeSet::Propagate`](super::CascadeSet::Propagate) for same-frame drawing.
+    fn override_brightness(&mut self, brightness: Brightness) -> &mut Self;
+
+    /// Make this entity inherit brightness. Use the same order as `override_brightness`.
+    fn inherit_brightness(&mut self) -> &mut Self;
+
     /// Author this entity's shadow-casting policy.
     fn override_shadow_casting(&mut self, shadow_casting: ShadowCasting) -> &mut Self;
 
@@ -264,6 +274,12 @@ impl CascadeEntityCommandsExt for EntityCommands<'_> {
     }
 
     fn inherit_lighting(&mut self) -> &mut Self { remove_cascade_override::<Lighting>(self) }
+
+    fn override_brightness(&mut self, brightness: Brightness) -> &mut Self {
+        apply_cascade_override(self, brightness)
+    }
+
+    fn inherit_brightness(&mut self) -> &mut Self { remove_cascade_override::<Brightness>(self) }
 
     fn override_shadow_casting(&mut self, shadow_casting: ShadowCasting) -> &mut Self {
         apply_cascade_override(self, shadow_casting)

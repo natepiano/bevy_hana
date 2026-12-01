@@ -78,7 +78,7 @@ const FRONT_PANEL_HEIGHT_M: f32 = 0.64;
 const FRONT_PANEL_X: f32 = 0.0;
 const FRONT_PANEL_Y: f32 = PANEL_CENTER_Y;
 const GROUND_CLEARANCE_M: f32 = 0.08;
-const PANEL_CENTER_Y: f32 = GROUND_CLEARANCE_M + REAR_PANEL_HEIGHT_M * 0.5;
+const PANEL_CENTER_Y: f32 = REAR_PANEL_HEIGHT_M.mul_add(0.5, GROUND_CLEARANCE_M);
 const REAR_PANEL_Z: f32 = 0.0;
 
 /// Rear-panel filler command counts.

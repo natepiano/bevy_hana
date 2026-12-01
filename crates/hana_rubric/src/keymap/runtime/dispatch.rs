@@ -249,8 +249,7 @@ fn route_releases(world: &mut World) {
     while let Some(key) = next_released_key(world) {
         let pressed_modifiers = world
             .get_resource::<ButtonInput<KeyCode>>()
-            .map(Modifiers::from_pressed)
-            .unwrap_or_default();
+            .map_or_default(Modifiers::from_pressed);
         let custom_input_transition = {
             let mut keymap_runtime = world.resource_mut::<KeymapRuntime>();
             keymap_runtime.mark_processed(key);
@@ -342,8 +341,7 @@ fn release_physical_if_no_longer_pressed(world: &mut World, key: KeyCode) {
         .is_some_and(|key_input| key_input.pressed(key));
     let pressed_modifiers = world
         .get_resource::<ButtonInput<KeyCode>>()
-        .map(Modifiers::from_pressed)
-        .unwrap_or_default();
+        .map_or_default(Modifiers::from_pressed);
     if !key_remains_pressed {
         let custom_input_transition = world.resource_mut::<KeymapRuntime>().release_key(key);
         write_custom_input_transition(world, custom_input_transition);

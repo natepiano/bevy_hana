@@ -7,6 +7,7 @@ use bevy::prelude::Or;
 use bevy::prelude::Query;
 use bevy::prelude::RemovedComponents;
 use bevy::prelude::Res;
+use bevy::prelude::Vec2;
 use bevy::prelude::With;
 
 use super::press::ButtonCaptures;
@@ -16,6 +17,8 @@ use super::press::ButtonPress;
 use crate::DiegeticPanel;
 use crate::cascade::Cascade;
 use crate::cascade::Resolved;
+use crate::widgets::VisualSlotId;
+use crate::widgets::VisualSlotOverride;
 use crate::widgets::WidgetDimmed;
 use crate::widgets::WidgetDisabled;
 use crate::widgets::WidgetDisabledAppearance;
@@ -29,6 +32,8 @@ use crate::widgets::WidgetState;
 use crate::widgets::WidgetVisualOverrides;
 use crate::widgets::WidgetVisualSlots;
 use crate::widgets::presentation as visual;
+
+const GLYPH_TRAVEL_RATIO: f32 = 1.0 / 12.0;
 
 /// Maps each changed button's live state onto its retained visual overrides.
 ///
@@ -162,8 +167,35 @@ pub(in crate::widgets) fn present_button_state(
             dimmed,
             panel,
         );
+        if let Some(panel) = panel
+            && let Some(offset) = glyph_offset(slots, &active, panel)
+        {
+            desired.set(
+                VisualSlotId::BUTTON_GLYPH,
+                VisualSlotOverride {
+                    offset: Some(offset),
+                    ..VisualSlotOverride::default()
+                },
+            );
+        }
         visual::write_widget_overrides(entity, desired, &mut overrides, &mut commands);
     }
+}
+
+fn glyph_offset(
+    slots: &WidgetVisualSlots,
+    active: &[Option<WidgetState>],
+    panel: &DiegeticPanel,
+) -> Option<Vec2> {
+    let glyph = slots.border_box(VisualSlotId::BUTTON_GLYPH)?;
+    let direction = match active.iter().flatten().next_back()? {
+        WidgetState::Hovered => Vec2::NEG_Y,
+        WidgetState::Pressed => Vec2::Y,
+        WidgetState::Focused | WidgetState::Disabled => return None,
+    };
+    // The solved glyph height comes from the control's label size.
+    let delta = direction * (glyph.height * GLYPH_TRAVEL_RATIO);
+    visual::layout_delta_to_render_offset(delta, panel.points_to_world())
 }
 
 #[cfg(test)]

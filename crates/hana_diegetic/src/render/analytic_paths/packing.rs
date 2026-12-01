@@ -282,8 +282,8 @@ pub(crate) struct PathRenderRecord {
     /// Vertex-stage reverse-Z band for world tooltip text, before opaque
     /// prepass occlusion. `0` for other paths, `1` for tooltip text.
     pub tooltip_depth_priority: u32,
-    /// Explicit WGSL array-stride padding.
-    pub padding:                u32,
+    /// Brightness for this run's colour.
+    pub brightness:             f32,
 }
 
 /// One analytic path's packed curve and band data for the shader.
@@ -734,8 +734,8 @@ mod tests {
             oit_paint_order:        -seed,
             aa_flags:               3,
             text_coverage_bias:     seed * 0.25,
-            padding:                0,
             tooltip_depth_priority: 1,
+            brightness:             0.5,
         }
     }
 

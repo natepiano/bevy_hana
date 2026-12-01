@@ -10,27 +10,77 @@
 
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::ecs::query::Allow;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::ecs::system::SystemParam;
+use bevy::prelude::Added;
+use bevy::prelude::Changed;
 use bevy::prelude::ChildOf;
 use bevy::prelude::Entity;
+use bevy::prelude::Has;
 use bevy::prelude::Local;
+use bevy::prelude::Or;
 use bevy::prelude::Query;
+use bevy::prelude::RemovedComponents;
 use bevy::prelude::Visibility;
 
+/// Transitions that can invalidate draws cached outside their owner hierarchy.
+/// Disabled owners must remain observable here even though ordinary producer
+/// queries intentionally stop seeing them.
+#[derive(SystemParam)]
+pub(super) struct BatchVisibilityChanges<'w, 's> {
+    changed: Query<
+        'w,
+        's,
+        Entity,
+        (
+            Allow<Disabled>,
+            Or<(Changed<Visibility>, Changed<ChildOf>, Added<Disabled>)>,
+        ),
+    >,
+    removed_disabled:   RemovedComponents<'w, 's, Disabled>,
+    removed_visibility: RemovedComponents<'w, 's, Visibility>,
+    removed_parents:    RemovedComponents<'w, 's, ChildOf>,
+    live:               Query<'w, 's, (), Allow<Disabled>>,
+}
+
+impl BatchVisibilityChanges<'_, '_> {
+    pub(super) fn has_changes(&mut self) -> bool { self.read().next().is_some() }
+
+    pub(super) fn read(&mut self) -> impl Iterator<Item = Entity> + '_ {
+        self.changed
+            .iter()
+            .chain(self.removed_disabled.read())
+            .chain(self.removed_visibility.read())
+            .chain(self.removed_parents.read())
+            // Despawn is handled by each family's owner-removal path. It
+            // cannot change visibility for a surviving descendant.
+            .filter(|&entity| self.live.contains(entity))
+    }
+}
+
 /// Resolves whether an entity is hidden by its own `Visibility` or by any
-/// ancestor it inherits from.
+/// ancestor it inherits from, including disabled owners.
 ///
-/// The rules match Bevy's propagation: `Hidden` hides, `Visible` shows
-/// whatever its ancestors say, and `Inherited` defers to the parent. An entity
-/// with no `Visibility` defers the same way, and the root of the chain is
-/// visible.
+/// `Visibility::Hidden` hides the entity. `Visibility::Visible` shows the entity.
+/// `Visibility::Inherited` uses the parent's visibility.
+/// An entity without `Visibility` ends the chain.
+/// An inherited entity is visible if its parent is absent or lacks `Visibility`.
 ///
 /// Answers are kept for the rest of the system run, so the many records one
 /// panel owns walk its ancestors once.
 #[derive(SystemParam)]
 pub struct AncestorVisibility<'w, 's> {
-    nodes:    Query<'w, 's, (Option<&'static Visibility>, Option<&'static ChildOf>)>,
+    nodes: Query<
+        'w,
+        's,
+        (
+            Option<&'static Visibility>,
+            Option<&'static ChildOf>,
+            Has<Disabled>,
+        ),
+    >,
     resolved: Local<'s, ResolvedThisRun>,
     ticks:    SystemChangeTick,
 }
@@ -61,13 +111,16 @@ impl AncestorVisibility<'_, '_> {
     fn walk(&self, entity: Entity) -> bool {
         let mut current = entity;
         loop {
-            let Ok((visibility, child_of)) = self.nodes.get(current) else {
+            let Ok((visibility, child_of, disabled)) = self.nodes.get(current) else {
                 return false;
             };
+            if disabled {
+                return true;
+            }
             match visibility {
                 Some(Visibility::Hidden) => return true,
-                Some(Visibility::Visible) => return false,
-                Some(Visibility::Inherited) | None => {
+                Some(Visibility::Visible) | None => return false,
+                Some(Visibility::Inherited) => {
                     let Some(child_of) = child_of else {
                         return false;
                     };
@@ -82,6 +135,7 @@ impl AncestorVisibility<'_, '_> {
 mod tests {
     use bevy::ecs::system::SystemParamValidationError;
     use bevy::ecs::system::SystemState;
+    use bevy::prelude::Transform;
     use bevy::prelude::World;
 
     use super::*;
@@ -97,19 +151,35 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_grandparent_hides_every_inheriting_descendant() {
+    fn an_entity_without_visibility_ends_the_hidden_chain() {
         let mut world = World::new();
         let root = world.spawn(Visibility::Hidden).id();
         let middle = world.spawn((Visibility::Inherited, ChildOf(root))).id();
         let bare = world.spawn(ChildOf(middle)).id();
         let leaf = world.spawn((Visibility::Inherited, ChildOf(bare))).id();
 
-        for entity in [root, middle, bare, leaf] {
+        for entity in [root, middle] {
             assert!(
                 matches!(resolves_hidden(&mut world, entity), Ok(true)),
                 "{entity} inherits the root's Hidden"
             );
         }
+        for entity in [bare, leaf] {
+            assert!(
+                matches!(resolves_hidden(&mut world, entity), Ok(false)),
+                "{entity} is visible where the inheritance chain ends"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transform_only_parent_ends_the_visibility_chain() {
+        let mut world = World::new();
+        let root = world.spawn(Visibility::Hidden).id();
+        let group = world.spawn((Transform::default(), ChildOf(root))).id();
+        let leaf = world.spawn((Visibility::Inherited, ChildOf(group))).id();
+
+        assert!(matches!(resolves_hidden(&mut world, leaf), Ok(false)));
     }
 
     #[test]

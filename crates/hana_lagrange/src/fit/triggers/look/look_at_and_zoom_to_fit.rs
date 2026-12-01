@@ -33,6 +33,7 @@ use crate::animation::CameraMove;
 use crate::animation::CameraMoveError;
 use crate::animation::FreeCamRollTarget;
 use crate::fit::FitBoundsSource;
+use crate::fit::ResolvedFitView;
 use crate::fit::camera_pose::FreeCamFitPose;
 use crate::fit::constants::DEFAULT_FIT_MARGIN;
 use crate::fit::constants::LOOK_AT_AND_ZOOM_TO_FIT_CONTEXT;
@@ -41,6 +42,7 @@ use crate::fit::geometry::FitAnchor;
 use crate::fit::geometry::FitMeshQuery;
 use crate::fit::geometry::FitSolution;
 use crate::fit::geometry::FitViewportInsets;
+use crate::fit::resolved_view::FitViewSource;
 use crate::fit::triggers::request;
 use crate::fit::triggers::request::CameraRequestPart;
 use crate::fit::triggers::request::FitRequest;
@@ -69,6 +71,8 @@ pub struct LookAtAndZoomToFit {
     pub easing:   EaseFunction,
     #[reflect(default)]
     facing:       FitFacing,
+    #[reflect(default)]
+    view:         FitViewSource,
 }
 
 #[derive(Clone, Copy, Default, Reflect)]
@@ -89,7 +93,15 @@ impl LookAtAndZoomToFit {
             duration: Duration::ZERO,
             easing: EaseFunction::CubicOut,
             facing: FitFacing::FromCamera,
+            view: FitViewSource::TargetGeometry,
         }
+    }
+
+    /// Use an application-checked view without fitting the target a second time.
+    #[must_use]
+    pub const fn resolved_view(mut self, view: ResolvedFitView) -> Self {
+        self.view = FitViewSource::Resolved(view);
+        self
     }
 
     /// Sets the margin.
@@ -286,26 +298,31 @@ fn prepare_look_at_and_zoom_to_fit(
         },
     };
     let plan = plan_with_requested_facing(plan, event.facing, controller, camera, camera_bases)?;
-    let fit = request::prepare_fit_for_target(
-        &FitRequest {
-            context: LOOK_AT_AND_ZOOM_TO_FIT_CONTEXT,
-            bounds: &FitBoundsSource::MeasureTarget,
-            target,
-            yaw: plan.yaw,
-            pitch: plan.pitch,
-            margin,
-            anchor: FitAnchor::Center,
-            offset_px: Vec2::ZERO,
-            viewport_insets: FitViewportInsets::NONE,
-            projection,
-            camera: camera_component,
-        },
-        mesh_query,
-        children_query,
-        global_transforms,
-        meshes,
-    )
-    .map_err(request::request_preparation_rejection)?;
+    let fit = event
+        .view
+        .resolve(|| {
+            request::prepare_fit_for_target(
+                &FitRequest {
+                    controller,
+                    context: LOOK_AT_AND_ZOOM_TO_FIT_CONTEXT,
+                    bounds: &FitBoundsSource::MeasureTarget,
+                    target,
+                    yaw: plan.yaw,
+                    pitch: plan.pitch,
+                    margin,
+                    anchor: FitAnchor::Center,
+                    offset_px: Vec2::ZERO,
+                    viewport_insets: FitViewportInsets::NONE,
+                    projection,
+                    camera: camera_component,
+                },
+                mesh_query,
+                children_query,
+                global_transforms,
+                meshes,
+            )
+        })
+        .map_err(request::request_preparation_rejection)?;
     let camera_moves = look_then_fit_moves(plan, fit, roll_target, duration, easing)
         .map_err(request::invalid_move_rejection)?;
     Ok(support::timed_animation_request(

@@ -1,9 +1,11 @@
 //! Exact counters, preserving external source identity across observation gaps.
 
-use super::MeasurementFailure;
+use super::ClockOrderCause;
+use super::MeasurementError;
+use crate::ClockOrderError;
 use crate::CumulativeCounterSample;
 use crate::ExternalCounterEpoch;
-use crate::InvalidMetricSample;
+use crate::MetricSampleError;
 use crate::RunOffset;
 use crate::definition::CounterRecording;
 use crate::definition::MetricRecording;
@@ -41,7 +43,7 @@ impl CounterState {
         }
     }
 
-    pub(super) const fn increment(&mut self, delta: u64) -> Result<u64, MeasurementFailure> {
+    pub(super) const fn increment(&mut self, delta: u64) -> Result<u64, MeasurementError> {
         match *self {
             Self::Increments(total) => {
                 if let Some(total) = total.checked_add(delta) {
@@ -49,12 +51,12 @@ impl CounterState {
                     Ok(total)
                 } else {
                     *self = Self::Overflowed;
-                    Err(MeasurementFailure::CounterOverflow)
+                    Err(MeasurementError::CounterOverflow)
                 }
             },
-            Self::Overflowed => Err(MeasurementFailure::CounterOverflow),
+            Self::Overflowed => Err(MeasurementError::CounterOverflow),
             Self::NotCounter | Self::AwaitingTotal | Self::External { .. } => Err(
-                MeasurementFailure::InvalidSample(InvalidMetricSample::WrongRecordingMethod),
+                MeasurementError::InvalidSample(MetricSampleError::WrongRecordingMethod),
             ),
         }
     }
@@ -64,16 +66,18 @@ impl CounterState {
         sample: CumulativeCounterSample,
         at: RunOffset,
         sequence: u64,
-    ) -> Result<CounterEpochChange, MeasurementFailure> {
+    ) -> Result<CounterEpochChange, MeasurementError> {
         let change = match *self {
             Self::AwaitingTotal => CounterEpochChange::Continued,
             Self::External { epoch, total, .. } => {
                 if sample.epoch.generation() < epoch.generation() {
-                    return Err(MeasurementFailure::ClockDomain);
+                    return Err(MeasurementError::ClockDomain(ClockOrderError(
+                        ClockOrderCause::StaleCounterGeneration,
+                    )));
                 }
                 if epoch == sample.epoch {
                     if sample.total < total {
-                        return Err(MeasurementFailure::FallingTotalInEpoch);
+                        return Err(MeasurementError::FallingTotalInEpoch);
                     }
                     CounterEpochChange::Continued
                 } else {
@@ -81,8 +85,8 @@ impl CounterState {
                 }
             },
             Self::NotCounter | Self::Increments(_) | Self::Overflowed => {
-                return Err(MeasurementFailure::InvalidSample(
-                    InvalidMetricSample::WrongRecordingMethod,
+                return Err(MeasurementError::InvalidSample(
+                    MetricSampleError::WrongRecordingMethod,
                 ));
             },
         };

@@ -5339,8 +5339,7 @@ mod tests {
     fn resolved_binding_entities(app: &App, device_entity: Entity) -> Vec<Entity> {
         app.world()
             .get::<crate::ResolvedBindings>(device_entity)
-            .map(|bindings_on_device| bindings_on_device.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|bindings_on_device| bindings_on_device.iter().collect())
     }
 
     #[test]

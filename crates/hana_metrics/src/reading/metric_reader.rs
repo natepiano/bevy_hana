@@ -15,10 +15,11 @@ use super::RequestedWindow;
 use super::SequenceRange;
 use super::UnavailableReason;
 use super::WindowCoverage;
+use crate::ClockOrderError;
 use crate::FrameContext;
-use crate::MeasurementFailure;
+use crate::MeasurementError;
 use crate::MetricCapability;
-use crate::MetricCapabilityFailure;
+use crate::MetricCapabilityError;
 use crate::MetricNumber;
 use crate::MetricQuality;
 use crate::MetricSelection;
@@ -34,6 +35,7 @@ use crate::WindowReduction;
 use crate::demand::CounterBaseline;
 use crate::demand::SubscriptionBoundary;
 use crate::recording;
+use crate::recording::ClockOrderCause;
 use crate::recording::EvictionHistory;
 use crate::recording::FilterState;
 use crate::recording::MetricRegistry;
@@ -93,7 +95,7 @@ impl MetricReader<'_> {
                     FilterState::Unseeded => Err(UnavailableReason::NeverObserved),
                 },
                 _ => Err(UnavailableReason::Unsupported(
-                    MetricCapabilityFailure::SmoothingDisabled,
+                    MetricCapabilityError::SmoothingDisabled,
                 )),
             },
             MetricStatistic::Window {
@@ -147,7 +149,7 @@ impl MetricReader<'_> {
         };
         if entry.descriptor.capability() == MetricCapability::LatestOnly {
             return MetricSeries::Unavailable(UnavailableReason::Unsupported(
-                MetricCapabilityFailure::LatestOnlySource,
+                MetricCapabilityError::LatestOnlySource,
             ));
         }
         if !subscription.holds_path(path) {
@@ -214,14 +216,16 @@ impl MetricReader<'_> {
                     .ok_or(UnavailableReason::NeverObserved)?;
                 if !measurement.value.is_finite() {
                     return Err(UnavailableReason::Incomplete(
-                        MeasurementFailure::NonFiniteValue,
+                        MeasurementError::NonFiniteValue,
                     ));
                 }
                 let elapsed = measurement
                     .time
                     .checked_duration_since(self.clock.origin)
                     .ok_or(UnavailableReason::Incomplete(
-                        MeasurementFailure::ClockDomain,
+                        MeasurementError::ClockDomain(ClockOrderError(
+                            ClockOrderCause::BeforeClockOrigin,
+                        )),
                     ))?;
                 vec![RetainedObservation {
                     sequence: 0,
@@ -239,7 +243,7 @@ impl MetricReader<'_> {
         match snapshot.coverage.boundary {
             BoundaryCoverage::WarmingUp => Err(UnavailableReason::WarmingUp(snapshot.coverage)),
             BoundaryCoverage::CapacityLoss => Err(UnavailableReason::Incomplete(
-                MeasurementFailure::CapacityLoss,
+                MeasurementError::CapacityLoss,
             )),
             BoundaryCoverage::Complete => Ok(snapshot),
         }
@@ -350,12 +354,12 @@ fn counter_reduction(
     };
     let MetricNumber::Count(total) = last.number else {
         return Err(UnavailableReason::Unsupported(
-            MetricCapabilityFailure::StatisticNotSupported,
+            MetricCapabilityError::StatisticNotSupported,
         ));
     };
     let MetricSource::Owned(owned) = &entry.source else {
         return Err(UnavailableReason::Unsupported(
-            MetricCapabilityFailure::LatestOnlySource,
+            MetricCapabilityError::LatestOnlySource,
         ));
     };
     let effective = if boundary.epoch == entry.epoch {
@@ -392,7 +396,7 @@ fn counter_reduction(
     let delta = total
         .checked_sub(baseline)
         .ok_or(UnavailableReason::Incomplete(
-            MeasurementFailure::FallingTotalInEpoch,
+            MeasurementError::FallingTotalInEpoch,
         ))?;
     if matches!(
         statistic,
@@ -412,7 +416,7 @@ fn counter_reduction(
         Ok(MetricNumber::Scalar(rate))
     } else {
         Err(UnavailableReason::Incomplete(
-            MeasurementFailure::NumericRange,
+            MeasurementError::NumericRange,
         ))
     }
 }

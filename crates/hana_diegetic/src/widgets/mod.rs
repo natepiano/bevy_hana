@@ -60,6 +60,7 @@ pub use controls::ControlLength;
 pub use controls::ControlMetrics;
 pub use controls::ControlPalette;
 pub use controls::FieldMetrics;
+pub use controls::IconMark;
 pub use controls::MenuMetrics;
 pub use controls::PopUpMetrics;
 pub use controls::RequestSliderAdjustment;

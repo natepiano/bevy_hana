@@ -269,8 +269,7 @@ pub(super) fn finalize_tooltip_panel_role(
     }
     let targeted_tooltips = world
         .get::<Tooltips>(trigger.entity)
-        .map(|tooltips| tooltips.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|tooltips| tooltips.iter().collect::<Vec<_>>());
     for tooltip in targeted_tooltips {
         finalize_visible_tooltip_now(tooltip, &mut world);
     }

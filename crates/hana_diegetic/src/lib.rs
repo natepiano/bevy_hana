@@ -107,11 +107,14 @@ pub mod bench_support {
 }
 
 use bevy::prelude::App;
+use bevy::prelude::Assets;
 use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Plugin;
 use bevy::prelude::Update;
+use bevy::shader::Shader;
 pub use callouts::ArrowStyle;
 pub use callouts::CalloutCap;
+pub use cascade::Brightness;
 pub use cascade::CascadeEntityCommandsExt;
 pub use cascade::CascadeSet;
 pub use cascade::FontUnit;
@@ -399,6 +402,7 @@ pub use render::AncestorVisibility;
 pub use render::AntiAlias;
 pub use render::DiegeticTextBatch;
 pub use render::DiegeticTextMut;
+pub use render::DisplayCompensatedVertexColors;
 pub use render::DisplayCompensationReadiness;
 pub use render::DrawnTextBounds;
 pub use render::FirstTextBatchPipeline;
@@ -420,6 +424,7 @@ pub use render::TextPipelineStartup;
 pub use render::TextRunOf;
 pub use render::WorldTextReady;
 pub use render::default_panel_material;
+pub use render::display_compensation::DisplayCompensationTextures;
 pub use render::draws_analytic_paths;
 pub use screen_space::ScreenAnchorTarget;
 pub use screen_space::ScreenPixelEdgeSnap;
@@ -457,6 +462,7 @@ pub use text::TextOutline;
 pub use text::TextOutlineError;
 pub use text::TextOutlineMeasurement;
 use text::TextPlugin;
+pub use text::create_parley_measurer;
 #[doc(hidden)]
 pub use text::reset_drawn_glyph_cache;
 pub use widgets::Appearance;
@@ -484,6 +490,7 @@ pub use widgets::ControlPalette;
 pub use widgets::FacePicking;
 pub use widgets::FieldMetrics;
 pub use widgets::HoveredScrollTargets;
+pub use widgets::IconMark;
 pub use widgets::IntoAppearance;
 pub use widgets::MenuMetrics;
 pub use widgets::MeshAnchorCommandsExt;
@@ -609,6 +616,30 @@ impl Plugin for HeadlessDiegeticUiPlugin {
     }
 }
 
+/// Registers the shared unlit display inverse for diegetic and external material shaders.
+pub struct DisplayCompensationShaderPlugin;
+
+impl Plugin for DisplayCompensationShaderPlugin {
+    fn build(&self, app: &mut App) {
+        if app
+            .world()
+            .resource::<Assets<Shader>>()
+            .contains(crate::constants::DISPLAY_COMPENSATION_SHADER_HANDLE.id())
+        {
+            return;
+        }
+        bevy::asset::load_internal_asset!(
+            app,
+            crate::constants::DISPLAY_COMPENSATION_SHADER_HANDLE,
+            "shaders/display_compensation.wesl",
+            |source, _| bevy::shader::Shader::from_wesl(
+                source,
+                "embedded://hana_diegetic/display_compensation.wesl"
+            )
+        );
+    }
+}
+
 /// Bevy plugin that adds diegetic UI panel support.
 ///
 /// Composes [`HeadlessDiegeticUiPlugin`] with rendering, text, gizmo, and
@@ -627,6 +658,9 @@ pub struct DiegeticUiPlugin;
 
 impl Plugin for DiegeticUiPlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<DisplayCompensationShaderPlugin>() {
+            app.add_plugins(DisplayCompensationShaderPlugin);
+        }
         bevy::asset::load_internal_asset!(
             app,
             crate::constants::MATERIAL_TABLE_SHADER_HANDLE,

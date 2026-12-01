@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::InvalidObservationInterval;
+use crate::ObservationIntervalError;
 
 /// Monotonic elapsed time since the current run's origin.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -30,9 +30,9 @@ impl ObservationInterval {
     ///
     /// # Errors
     /// Returns an error when the end precedes the start.
-    pub fn new(start: RunOffset, end: RunOffset) -> Result<Self, InvalidObservationInterval> {
+    pub fn new(start: RunOffset, end: RunOffset) -> Result<Self, ObservationIntervalError> {
         if end < start {
-            return Err(InvalidObservationInterval::ReversedEndpoints);
+            return Err(ObservationIntervalError::ReversedEndpoints);
         }
         Ok(Self { start, end })
     }

@@ -1,11 +1,13 @@
 //! Batched analytic-path rendering for panel-owned line primitives.
 //!
 //! Every visible resolved line primitive becomes one analytic path instance and
-//! one run record. Compatible records from any number of panels share one batch
-//! render entity, one inert quad mesh, one `PathExtendedMaterial`, and one path atlas.
+//! one run record. Compatible records share a batch with one render entity,
+//! one inert quad mesh, and one `PathExtendedMaterial`.
+//! Readable backs use their own batches and share the front path atlas.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use bevy::asset::AssetId;
 use bevy::asset::RenderAssetUsages;
@@ -45,7 +47,6 @@ use bevy::prelude::ResMut;
 use bevy::prelude::Resource;
 use bevy::prelude::StandardMaterial;
 use bevy::prelude::Transform;
-use bevy::prelude::Visibility;
 use bevy::prelude::With;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::storage::ShaderBuffer;
@@ -62,6 +63,9 @@ use super::relationship::PanelShape;
 use super::relationship::PanelShapeOf;
 use super::relationship::PanelShapeSource;
 use super::relationship::PanelShapes;
+use crate::ReadableBackFrame;
+use crate::cascade::Brightness;
+use crate::cascade::BrightnessDefault;
 use crate::cascade::Cascade;
 use crate::cascade::Resolved;
 use crate::cascade::ShapeMaterial;
@@ -97,12 +101,14 @@ use crate::render::PathOutline;
 use crate::render::PathQuadRecord;
 use crate::render::PathRenderRecord;
 use crate::render::PlacementDirty;
+use crate::render::ReadableBackPlacement;
 use crate::render::RenderMode;
 use crate::render::TextFitMode;
 use crate::render::VisualShadow;
 use crate::render::analytic_paths;
 use crate::render::analytic_paths::AtlasPublication;
 use crate::render::analytic_paths::PathAtlasHandles;
+use crate::render::ancestor_visibility::BatchVisibilityChanges;
 use crate::render::batch_key;
 use crate::render::batch_store::Batch;
 use crate::render::batch_store::BatchEntry;
@@ -185,17 +191,35 @@ struct ShapeBatchGpu {
     run_capacity: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum LineFace {
+    Front,
+    Rear,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ShapeBatchMember {
+    source: PanelShapeRenderKey,
+    face:   LineFace,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ShapeBatchKey {
+    path: PathBatchKey,
+    face: LineFace,
+}
+
 /// One member primitive in a batch.
 #[derive(Clone, Debug)]
 struct ShapeBatchRecord {
-    key:              PanelShapeRenderKey,
+    key:              ShapeBatchMember,
     draw_order_index: DrawOrderIndex,
-    outline:          PathOutline,
+    outline:          Arc<PathOutline>,
     instance:         PathQuadRecord,
     run:              PathRenderRecord,
 }
 
-/// One render entity + material + mesh per [`PathBatchKey`].
+/// One render entity per compatible path key and face.
 #[derive(Debug, Default)]
 enum ShapeBatchAllocation {
     /// No render entity or GPU resources exist yet.
@@ -297,7 +321,7 @@ impl ShapeBatch {
         self.geometry_dirty.mark();
     }
 
-    fn remove_record(&mut self, key: PanelShapeRenderKey) {
+    fn remove_record(&mut self, key: ShapeBatchMember) {
         if let Some(index) = self.records.iter().position(|record| record.key == key) {
             self.records.remove(index);
             self.refresh_first_draw_order_index();
@@ -307,7 +331,7 @@ impl ShapeBatch {
         }
     }
 
-    fn position_of(&self, key: PanelShapeRenderKey) -> Option<usize> {
+    fn position_of(&self, key: ShapeBatchMember) -> Option<usize> {
         self.records.iter().position(|record| record.key == key)
     }
 
@@ -340,8 +364,11 @@ impl ShapeBatch {
                     refresh_first_draw_order_index = true;
                 }
                 if path_render_record_placement_eq(&record.run, &incoming.run) {
-                    if record.run.material != incoming.run.material {
+                    if record.run.material != incoming.run.material
+                        || record.run.brightness.to_bits() != incoming.run.brightness.to_bits()
+                    {
                         record.run.material = incoming.run.material;
+                        record.run.brightness = incoming.run.brightness;
                         self.material_dirty.mark();
                     }
                 } else {
@@ -406,7 +433,7 @@ impl BatchEntry for ShapeBatch {
 }
 
 impl Batch for ShapeBatch {
-    type MemberKey = PanelShapeRenderKey;
+    type MemberKey = ShapeBatchMember;
     type Payload = ShapeBatchRecord;
 
     fn insert(&mut self, member: Self::MemberKey, payload: Self::Payload) {
@@ -434,6 +461,7 @@ fn path_quad_geometry_eq(left: &PathQuadRecord, right: &PathQuadRecord) -> bool 
 
 fn path_render_record_placement_eq(left: &PathRenderRecord, right: &PathRenderRecord) -> bool {
     left.transform == right.transform
+        && left.panel_plane == right.panel_plane
         && left.render_mode == right.render_mode
         && left.clip_depth_nudge.to_bits() == right.clip_depth_nudge.to_bits()
         && left.oit_paint_order.to_bits() == right.oit_paint_order.to_bits()
@@ -443,9 +471,9 @@ fn path_render_record_placement_eq(left: &PathRenderRecord, right: &PathRenderRe
 /// Routes panel-line primitives into compatible cross-panel batches.
 #[derive(Debug, Default, Resource)]
 pub(super) struct ShapeBatchStore {
-    store:         BatchStore<PathBatchKey, ShapeBatch>,
+    store:         BatchStore<ShapeBatchKey, ShapeBatch>,
     /// Panel-scoped retain bookkeeping only. Batch keys live in `store`.
-    panel_members: HashMap<Entity, Vec<PanelShapeRenderKey>>,
+    panel_members: HashMap<Entity, Vec<ShapeBatchMember>>,
     atlas:         PathAtlas<PanelShapeRenderKey>,
     atlas_dirty:   Dirty,
 }
@@ -457,19 +485,22 @@ impl ShapeBatchStore {
         material_table: &mut FrameMaterialTableBuilder,
     ) {
         if let Some(records) = self.panel_members.get(&panel) {
-            for &record in records {
-                material_table.refresh_panel_line(record);
+            for record in records
+                .iter()
+                .filter(|record| record.face == LineFace::Front)
+            {
+                material_table.refresh_panel_line(record.source);
             }
         }
     }
 
-    fn upsert_panel(&mut self, panel: Entity, records: Vec<(PathBatchKey, ShapeBatchRecord)>) {
+    fn upsert_panel(&mut self, panel: Entity, records: Vec<(ShapeBatchKey, ShapeBatchRecord)>) {
         if self.try_refresh_panel(panel, &records) {
             return;
         }
-        let incoming_members: Vec<PanelShapeRenderKey> =
+        let incoming_members: Vec<ShapeBatchMember> =
             records.iter().map(|(_, record)| record.key).collect();
-        let stale_members: Vec<PanelShapeRenderKey> =
+        let stale_members: Vec<ShapeBatchMember> =
             self.panel_members
                 .get(&panel)
                 .map_or_else(Vec::new, |members| {
@@ -519,7 +550,7 @@ impl ShapeBatchStore {
     fn try_refresh_panel(
         &mut self,
         panel: Entity,
-        records: &[(PathBatchKey, ShapeBatchRecord)],
+        records: &[(ShapeBatchKey, ShapeBatchRecord)],
     ) -> bool {
         let Some(existing) = self.panel_members.get(&panel) else {
             return false;
@@ -567,18 +598,19 @@ impl ShapeBatchStore {
         let paths: Vec<(PanelShapeRenderKey, PathOutline)> = self
             .store
             .batches()
+            .filter(|(key, _)| key.face == LineFace::Front)
             .flat_map(|(_, batch)| {
                 batch
                     .records
                     .iter()
-                    .map(|record| (record.key, record.outline.clone()))
+                    .map(|record| (record.key.source, record.outline.as_ref().clone()))
             })
             .collect();
         self.atlas
             .rebuild(paths, PANEL_LINE_BAND_TARGET_DESIGN_UNITS);
         for (_, batch) in self.store.batches_mut() {
             for record in &mut batch.records {
-                if let Some(packed_path_index) = self.atlas.index(&record.key) {
+                if let Some(packed_path_index) = self.atlas.index(&record.key.source) {
                     record.instance.packed_path_index = packed_path_index;
                 }
             }
@@ -613,15 +645,19 @@ impl ShapeBatchStore {
 
     fn take_empty_batches(&mut self) -> Vec<Entity> { self.store.take_empty_batches() }
 
-    fn batches(&self) -> impl Iterator<Item = (&PathBatchKey, &ShapeBatch)> { self.store.batches() }
+    fn batches(&self) -> impl Iterator<Item = (&ShapeBatchKey, &ShapeBatch)> {
+        self.store.batches()
+    }
 
-    fn batches_mut(&mut self) -> impl Iterator<Item = (&PathBatchKey, &mut ShapeBatch)> {
+    fn batches_mut(&mut self) -> impl Iterator<Item = (&ShapeBatchKey, &mut ShapeBatch)> {
         self.store.batches_mut()
     }
 
-    fn get(&self, key: &PathBatchKey) -> Option<&ShapeBatch> { self.store.get(key) }
+    fn get(&self, key: &ShapeBatchKey) -> Option<&ShapeBatch> { self.store.get(key) }
 
-    fn get_mut(&mut self, key: &PathBatchKey) -> Option<&mut ShapeBatch> { self.store.get_mut(key) }
+    fn get_mut(&mut self, key: &ShapeBatchKey) -> Option<&mut ShapeBatch> {
+        self.store.get_mut(key)
+    }
 }
 
 pub(super) type ChangedPanelLineInput = Or<(
@@ -631,12 +667,14 @@ pub(super) type ChangedPanelLineInput = Or<(
     Changed<GlobalTransform>,
     Changed<RenderLayers>,
     Changed<Resolved<Lighting>>,
+    (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
     Changed<Resolved<Sidedness>>,
     Changed<Resolved<AntiAlias>>,
     Changed<Resolved<HairlineFade>>,
     Changed<Resolved<ShadowCasting>>,
     Changed<Resolved<ShapeMaterial>>,
     Changed<PanelShapes>,
+    Changed<ReadableBackFrame>,
 )>;
 
 #[cfg(test)]
@@ -653,16 +691,31 @@ pub(super) fn reset_panel_line_batch_route_counts(mut counts: ResMut<PanelLineBa
 
 #[derive(SystemParam)]
 pub(super) struct PanelLineBatchWakeInputs<'w, 's> {
-    changed_panels:     Query<'w, 's, Entity, ChangedPanelLineInput>,
-    changed_sources:    Query<'w, 's, &'static PanelShapeOf, Changed<PanelShapeSource>>,
-    changed_visibility: Query<'w, 's, (), Changed<Visibility>>,
-    removed_computed:   RemovedComponents<'w, 's, ComputedDiegeticPanel>,
-    removed_panels:     RemovedComponents<'w, 's, DiegeticPanel>,
+    changed_panels:           Query<'w, 's, Entity, (With<DiegeticPanel>, ChangedPanelLineInput)>,
+    changed_sources:          Query<'w, 's, &'static PanelShapeOf, Changed<PanelShapeSource>>,
+    changed_visibility:       BatchVisibilityChanges<'w, 's>,
+    readable_backs: Query<'w, 's, (Entity, &'static ReadableBackFrame), With<DiegeticPanel>>,
+    frame_transforms:         Query<'w, 's, &'static GlobalTransform>,
+    changed_frames:           Query<'w, 's, (), Changed<GlobalTransform>>,
+    removed_back_links:       RemovedComponents<'w, 's, ReadableBackFrame>,
+    removed_frame_transforms: RemovedComponents<'w, 's, GlobalTransform>,
+    removed_computed:         RemovedComponents<'w, 's, ComputedDiegeticPanel>,
+    removed_panels:           RemovedComponents<'w, 's, DiegeticPanel>,
+    removed_brightness:       RemovedComponents<'w, 's, Resolved<Brightness>>,
+}
+
+impl PanelLineBatchWakeInputs<'_, '_> {
+    fn panels_with_moved_readable_backs(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.readable_backs
+            .iter()
+            .filter_map(|(panel, frame)| self.changed_frames.contains(frame.0).then_some(panel))
+    }
 }
 
 #[derive(SystemParam)]
 pub(super) struct PanelLineBatchDefaults<'w> {
     lighting:      Res<'w, Lighting>,
+    brightness:    BrightnessDefault<'w>,
     sidedness:     Res<'w, Sidedness>,
     anti_alias:    Res<'w, AntiAlias>,
     hairline_fade: Res<'w, HairlineWidth>,
@@ -673,18 +726,25 @@ pub(super) fn panel_line_batch_inputs_changed(
     defaults: PanelLineBatchDefaults,
     material_assets: PanelShapeMaterialAssets,
 ) -> bool {
+    let brightness_removed = wake.removed_brightness.read().count() != 0;
     !wake.changed_panels.is_empty()
         || !wake.changed_sources.is_empty()
-        || !wake.changed_visibility.is_empty()
+        || wake.changed_visibility.has_changes()
         || defaults.lighting.is_changed()
+        || defaults.brightness.is_changed()
         || defaults.sidedness.is_changed()
         || defaults.anti_alias.is_changed()
         || defaults.hairline_fade.is_changed()
         || material_assets.standard_materials.is_changed()
         || material_assets.shape_default.is_changed()
         || material_assets.visual_overrides.is_changed()
+        || wake.panels_with_moved_readable_backs().next().is_some()
+        || (!wake.readable_backs.is_empty()
+            && wake.removed_frame_transforms.read().next().is_some())
+        || wake.removed_back_links.read().next().is_some()
         || wake.removed_computed.read().next().is_some()
         || wake.removed_panels.read().next().is_some()
+        || brightness_removed
 }
 
 struct PanelShapeReconcileContext<'a> {
@@ -699,6 +759,7 @@ struct PanelShapeReconcileContext<'a> {
     shape_material:       Handle<StandardMaterial>,
     asset_server:         &'a AssetServer,
     panel_transform:      Mat4,
+    faces:                PanelLineFaces,
     path_context:         PanelShapePathContext,
     /// Panel-level shadow casting resolved by the cascade.
     panel_shadow_casting: ShadowCasting,
@@ -706,6 +767,7 @@ struct PanelShapeReconcileContext<'a> {
     /// The panel entity's cascade-resolved lighting mode; every line on the
     /// panel renders with it, matching the panel's glyph runs.
     panel_lighting:       Lighting,
+    brightness:           Brightness,
     /// The panel entity's cascade-resolved sidedness; every line on the panel
     /// renders with it, matching the panel's glyph runs.
     panel_sidedness:      Sidedness,
@@ -715,6 +777,11 @@ struct PanelShapeReconcileContext<'a> {
     /// The panel entity's cascade-resolved hairline fade policy; elements
     /// without their own override inherit it.
     panel_hairline_fade:  HairlineFade,
+}
+
+enum PanelLineFaces {
+    Front,
+    ReadableBack(ReadableBackPlacement),
 }
 
 #[derive(SystemParam)]
@@ -750,8 +817,25 @@ struct ShapePrimitiveSource<'a> {
 }
 
 struct BuiltPanelShapePrimitive {
-    batch_key: PathBatchKey,
+    batch_key: ShapeBatchKey,
     record:    ShapeBatchRecord,
+}
+
+impl BuiltPanelShapePrimitive {
+    fn readable_back(&self, placement: ReadableBackPlacement) -> (ShapeBatchKey, ShapeBatchRecord) {
+        let key = ShapeBatchKey {
+            path: self.batch_key.path.clone(),
+            face: LineFace::Rear,
+        };
+        let mut record = self.record.clone();
+        record.key.face = LineFace::Rear;
+        record.run.transform = placement.transform(record.run.transform);
+        let front_plane = WorldPanelPlane {
+            coefficients: record.run.panel_plane,
+        };
+        record.run.panel_plane = placement.plane(front_plane).coefficients;
+        (key, record)
+    }
 }
 
 /// Same-silhouette grouping key: primitives that agree on everything that
@@ -928,6 +1012,7 @@ type PanelLinePanels<'w, 's> = Query<
         &'static GlobalTransform,
         Option<&'static RenderLayers>,
         Option<&'static Resolved<Lighting>>,
+        Option<&'static Resolved<Brightness>>,
         Option<&'static Resolved<Sidedness>>,
         Option<&'static Resolved<AntiAlias>>,
         Option<&'static Resolved<HairlineFade>>,
@@ -953,6 +1038,30 @@ fn collect_dirty_panel_lines(
     dirty
 }
 
+/// Marks panels whose resolved brightness was removed, and, when the default
+/// changed, every panel that follows the default.
+fn extend_brightness_dirty_panels(
+    dirty_panels: &mut HashSet<Entity>,
+    removed_brightness: &mut RemovedComponents<Resolved<Brightness>>,
+    panels: &PanelLinePanels,
+    default_changed: bool,
+) {
+    dirty_panels.extend(
+        removed_brightness
+            .read()
+            .filter(|&entity| panels.contains(entity)),
+    );
+    if default_changed {
+        dirty_panels.extend(
+            panels
+                .iter()
+                .filter_map(|(entity, _, _, _, _, _, brightness, ..)| {
+                    brightness.is_none().then_some(entity)
+                }),
+        );
+    }
+}
+
 pub(super) fn reconcile_panel_line_batches(
     panels: PanelLinePanels,
     mut wake: PanelLineBatchWakeInputs,
@@ -966,7 +1075,17 @@ pub(super) fn reconcile_panel_line_batches(
     if let Some(counts) = outputs.counts.as_deref_mut() {
         counts.runs += 1;
     }
-    let full_pass = !wake.changed_visibility.is_empty()
+    let removed: HashSet<_> = wake
+        .removed_computed
+        .read()
+        .chain(wake.removed_panels.read())
+        .collect();
+    let visibility_changes: HashSet<_> = wake
+        .changed_visibility
+        .read()
+        .filter(|entity| !removed.contains(entity))
+        .collect();
+    let full_pass = !visibility_changes.is_empty()
         || defaults.lighting.is_changed()
         || defaults.sidedness.is_changed()
         || defaults.anti_alias.is_changed()
@@ -974,11 +1093,6 @@ pub(super) fn reconcile_panel_line_batches(
         || material_assets.standard_materials.is_changed()
         || material_assets.shape_default.is_changed()
         || material_assets.visual_overrides.is_changed();
-    let removed: HashSet<_> = wake
-        .removed_computed
-        .read()
-        .chain(wake.removed_panels.read())
-        .collect();
     for &panel in &removed {
         outputs
             .store
@@ -989,20 +1103,47 @@ pub(super) fn reconcile_panel_line_batches(
         }
     }
 
-    let dirty_panels = collect_dirty_panel_lines(
-        wake.changed_panels.iter(),
+    let mut dirty_panels = collect_dirty_panel_lines(
+        wake.changed_panels
+            .iter()
+            .chain(visibility_changes)
+            .chain(wake.panels_with_moved_readable_backs()),
         wake.changed_sources.iter().map(|owner| owner.0),
         removed.into_iter(),
         panels.iter().map(|(entity, ..)| entity),
         full_pass,
     );
+    extend_brightness_dirty_panels(
+        &mut dirty_panels,
+        &mut wake.removed_brightness,
+        &panels,
+        !full_pass && defaults.brightness.is_changed(),
+    );
+    let removed_frames: HashSet<_> = wake.removed_frame_transforms.read().collect();
+    dirty_panels.extend(wake.removed_back_links.read());
+    if !removed_frames.is_empty() {
+        dirty_panels.extend(
+            wake.readable_backs
+                .iter()
+                .filter_map(|(panel, frame)| removed_frames.contains(&frame.0).then_some(panel)),
+        );
+    }
     for panel_entity in dirty_panels {
         #[cfg(test)]
         if let Some(counts) = outputs.counts.as_deref_mut() {
             counts.visits += 1;
         }
+        let faces = wake
+            .readable_backs
+            .get(panel_entity)
+            .ok()
+            .and_then(|(_, frame)| wake.frame_transforms.get(frame.0).ok())
+            .map_or(PanelLineFaces::Front, |frame| {
+                PanelLineFaces::ReadableBack(frame.into())
+            });
         reconcile_changed_panel_lines(
             panel_entity,
+            faces,
             &panels,
             &shape_sources,
             &mut ancestor_visibility,
@@ -1036,6 +1177,7 @@ pub(super) fn reconcile_panel_line_batches(
 )]
 fn reconcile_changed_panel_lines(
     panel_entity: Entity,
+    faces: PanelLineFaces,
     panels: &PanelLinePanels,
     shape_sources: &Query<&PanelShapeSource>,
     ancestor_visibility: &mut AncestorVisibility,
@@ -1045,6 +1187,7 @@ fn reconcile_changed_panel_lines(
     store: &mut ShapeBatchStore,
     commands: &mut Commands,
 ) {
+    store.refresh_panel_material_rows(panel_entity, material_table.builder_mut());
     let Ok((
         panel_entity,
         panel,
@@ -1052,6 +1195,7 @@ fn reconcile_changed_panel_lines(
         panel_transform,
         panel_layers,
         panel_lighting,
+        panel_brightness,
         panel_sidedness,
         panel_anti_alias,
         panel_hairline_fade,
@@ -1060,9 +1204,9 @@ fn reconcile_changed_panel_lines(
         panel_shapes,
     )) = panels.get(panel_entity)
     else {
+        store.remove_panel(panel_entity);
         return;
     };
-    store.refresh_panel_material_rows(panel_entity, material_table.builder_mut());
     let PanelLayout::Solved(result) = computed.layout() else {
         store.remove_panel(panel_entity);
         return;
@@ -1082,6 +1226,7 @@ fn reconcile_changed_panel_lines(
         ),
         asset_server: &material_assets.asset_server,
         panel_transform: panel_transform.to_matrix(),
+        faces,
         path_context: PanelShapePathContext {
             points_to_world: panel.points_to_world(),
             anchor_x,
@@ -1090,6 +1235,7 @@ fn reconcile_changed_panel_lines(
         panel_shadow_casting: panel_shadow_casting.map_or(ShadowCasting::On, |resolved| resolved.0),
         layers: BatchRenderLayers(panel_layers.cloned().unwrap_or(RenderLayers::layer(0))),
         panel_lighting: panel_lighting.map_or(*defaults.lighting, |resolved| resolved.0),
+        brightness: defaults.brightness.resolve(panel_brightness),
         panel_sidedness: panel_sidedness.map_or(*defaults.sidedness, |resolved| resolved.0),
         panel_anti_alias: panel_anti_alias.map_or(*defaults.anti_alias, |resolved| resolved.0),
         panel_hairline_fade: panel_hairline_fade
@@ -1124,16 +1270,24 @@ fn collect_panel_records(
     material_table: &mut FrameMaterialTableBuilder,
     source_entities: &HashMap<PanelShapeSourceKey, Entity>,
     visual_overrides: &VisualOverrideIndex,
-) -> Vec<(PathBatchKey, ShapeBatchRecord)> {
-    group_line_primitives(collect_line_primitives(
+) -> Vec<(ShapeBatchKey, ShapeBatchRecord)> {
+    let groups = group_line_primitives(collect_line_primitives(
         render_commands,
         draw_order,
         source_entities,
-    ))
-    .into_iter()
-    .filter_map(|group| build_panel_line_group(context, group, material_table, visual_overrides))
-    .map(|built| (built.batch_key, built.record))
-    .collect()
+    ));
+    let mut records = Vec::with_capacity(groups.len());
+    for group in groups {
+        let Some(built) = build_panel_line_group(context, group, material_table, visual_overrides)
+        else {
+            continue;
+        };
+        if let PanelLineFaces::ReadableBack(placement) = context.faces {
+            records.push(built.readable_back(placement));
+        }
+        records.push((built.batch_key, built.record));
+    }
+    records
 }
 
 fn collect_line_primitives<'a>(
@@ -1325,7 +1479,7 @@ fn build_panel_line_group(
     else {
         return None;
     };
-    let batch_key = PathBatchKey {
+    let path_key = PathBatchKey {
         display_target:         context.display_target,
         z_index:                first.draw_depth.z_index(),
         z_index_rank:           first.draw_depth.z_index_rank(),
@@ -1352,15 +1506,21 @@ fn build_panel_line_group(
         aa_flags: anti_alias.aa_flags(),
         text_coverage_bias: 0.0,
         tooltip_depth_priority: 0,
-        padding: 0,
+        brightness: context.brightness.factor(),
     };
     let instance = path_quad_record(&path);
     Some(BuiltPanelShapePrimitive {
-        batch_key,
-        record: ShapeBatchRecord {
-            key,
+        batch_key: ShapeBatchKey {
+            path: path_key,
+            face: LineFace::Front,
+        },
+        record:    ShapeBatchRecord {
+            key: ShapeBatchMember {
+                source: key,
+                face:   LineFace::Front,
+            },
             draw_order_index: first.draw_depth.draw_order_index_value(),
-            outline: path.outline,
+            outline: Arc::new(path.outline),
             instance,
             run,
         },
@@ -1549,7 +1709,7 @@ fn reconcile_batch_entities(
 }
 
 fn spawn_batch_entity(
-    key: &PathBatchKey,
+    key: &ShapeBatchKey,
     atlas: &PathAtlasHandles,
     anti_alias: AntiAlias,
     display_textures: &DisplayCompensationTextures,
@@ -1570,7 +1730,7 @@ fn spawn_batch_entity(
     let run_table = storage_buffers.add(run_table);
     let mesh = meshes.add(inert_line_batch_mesh(capacity));
     let mut material = line_batch_material(ShapeBatchMaterialInput {
-        key,
+        key: &key.path,
         atlas,
         instances: instances.clone(),
         run_table: run_table.clone(),
@@ -1578,7 +1738,7 @@ fn spawn_batch_entity(
     });
     render::analytic_paths::set_path_display_table(
         &mut material,
-        key.display_target.table(display_textures),
+        key.path.display_target.table(display_textures),
     );
     let material = materials.add(material);
     let mut batch_entity = commands.spawn((
@@ -1588,9 +1748,9 @@ fn spawn_batch_entity(
         Pickable::IGNORE,
         NoAutoAabb,
         Aabb::default(),
-        key.layers.0.clone(),
+        key.path.layers.0.clone(),
     ));
-    if key.shadow == VisualShadow::None {
+    if key.path.shadow == VisualShadow::None {
         batch_entity.insert(NotShadowCaster);
     }
     let entity = batch_entity.id();
@@ -1613,7 +1773,7 @@ fn spawn_batch_entity(
 }
 
 fn grow_batch_assets(
-    key: &PathBatchKey,
+    key: &ShapeBatchKey,
     store: &mut ShapeBatchStore,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<PathExtendedMaterial>,
@@ -1714,6 +1874,7 @@ pub(super) fn commit_panel_line_batch_buffers(
     for (key, batch) in store.batches_mut() {
         batches += 1;
         records += batch.record_count().to_usize();
+        let key = &key.path;
         perf.shape_breakdown.push(render::batch_summary(
             key.z_index,
             &key.layers,
@@ -1813,7 +1974,7 @@ fn padded_line_runs(records: &[PathRenderRecord], run_capacity: u32) -> Vec<Path
             aa_flags:               0,
             text_coverage_bias:     0.0,
             tooltip_depth_priority: 0,
-            padding:                0,
+            brightness:             Brightness::FULL.factor(),
         },
     );
     padded
@@ -1891,7 +2052,7 @@ fn refresh_batch_material_depth_biases(
         let Some(mut material) = materials.get_mut(&gpu.material) else {
             continue;
         };
-        let depth_bias = key.z_index_rank.screen_panel_shape_depth_bias().get();
+        let depth_bias = key.path.z_index_rank.screen_panel_shape_depth_bias().get();
         if material.base.depth_bias.to_bits() != depth_bias.to_bits() {
             material.base.depth_bias = depth_bias;
         }
@@ -1906,6 +2067,7 @@ mod tests {
 
     use bevy::asset::AssetPlugin;
     use bevy::color::Color;
+    use bevy::ecs::entity_disabling::Disabled;
     use bevy::image::Image;
     use bevy::math::Vec4;
     use bevy::picking::hover::PickingInteraction;
@@ -1921,6 +2083,7 @@ mod tests {
     use bevy::prelude::Update;
     use bevy::prelude::Visibility;
     use bevy::prelude::Window;
+    use bevy::transform::TransformPlugin;
     use bevy::window::PrimaryWindow;
 
     use super::*;
@@ -2087,6 +2250,62 @@ mod tests {
     }
 
     #[test]
+    fn panel_without_readable_back_has_one_line_batch() {
+        let mut app = line_batch_app();
+        spawn_line_panel(&mut app, 0);
+        settle(&mut app);
+
+        let store = app.world().resource::<ShapeBatchStore>();
+        assert_eq!(store.batches().count(), 1);
+        assert_eq!(
+            store
+                .batches()
+                .map(|(_, batch)| batch.run_count())
+                .sum::<u32>(),
+            1
+        );
+    }
+
+    #[test]
+    fn readable_back_line_batch_uses_the_text_back_plane() -> Result<(), String> {
+        let mut app = line_batch_app();
+        app.add_plugins(TransformPlugin);
+        let panel = spawn_line_panel(&mut app, 0);
+        let frame = app
+            .world_mut()
+            .spawn(Transform::from_xyz(2.0, 0.0, 4.0))
+            .id();
+        app.world_mut().entity_mut(panel).insert((
+            Transform::from_xyz(2.5, 0.0, 4.25),
+            ReadableBackFrame(frame),
+        ));
+        settle(&mut app);
+
+        let store = app.world().resource::<ShapeBatchStore>();
+        assert_eq!(store.batches().count(), 2);
+        let front = store
+            .batches()
+            .flat_map(|(_, batch)| batch.run_records())
+            .find(|run| run.transform.w_axis.z > 4.0)
+            .ok_or("front line run")?;
+        let rear = store
+            .batches()
+            .flat_map(|(_, batch)| batch.run_records())
+            .find(|run| run.transform.w_axis.z < 4.0)
+            .ok_or("rear line run")?;
+        assert_eq!(rear.transform.w_axis.truncate(), Vec3::new(1.5, 0.0, 3.75));
+        // Text reflects the plane's distance about the stock's centre.
+        assert_eq!(front.panel_plane.dot(Vec4::new(2.5, 0.0, 4.25, 1.0)), 0.0);
+        assert_eq!(rear.panel_plane.dot(Vec4::new(1.5, 0.0, 3.75, 1.0)), 0.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<PanelLineBatchRouteCounts>(),
+            &PanelLineBatchRouteCounts::default()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn panel_line_batch_route_sleeps_and_visits_only_one_changed_panel() {
         let mut app = line_batch_app();
         let panels: Vec<_> = (0..30)
@@ -2177,7 +2396,7 @@ mod tests {
         ] {
             let (_, batch) = store
                 .batches()
-                .find(|(key, _)| key.display_target == target)
+                .find(|(key, _)| key.path.display_target == target)
                 .unwrap_or_else(|| panic!("panel should have a shape batch"));
             let gpu = batch
                 .allocation
@@ -2218,7 +2437,7 @@ mod tests {
             .collect();
         records.sort_by(|left, right| left.0.total_cmp(&right.0));
         (
-            key.z_index,
+            key.path.z_index,
             material.base.depth_bias,
             render::path_material_oit_paint_order(material),
             records,
@@ -2262,8 +2481,7 @@ mod tests {
     fn panel_shape_sources(app: &App, panel: Entity) -> Vec<Entity> {
         app.world()
             .get::<PanelShapes>(panel)
-            .map(|sources| sources.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|sources| sources.iter().collect())
     }
 
     /// Per record: the run's AA flags and the packed outline's fade exponent
@@ -2684,11 +2902,12 @@ mod tests {
         settle(&mut texture_app);
         let store = texture_app.world().resource::<ShapeBatchStore>();
         assert_eq!(store.batches().count(), 2);
-        assert!(
-            store
-                .batches()
-                .any(|(key, _)| key.resource_compatibility.base_color_texture.is_bound())
-        );
+        assert!(store.batches().any(|(key, _)| {
+            key.path
+                .resource_compatibility
+                .base_color_texture
+                .is_bound()
+        }));
     }
 
     #[test]
@@ -2723,6 +2942,42 @@ mod tests {
                 (0.0, crate::render::constants::OIT_PAINT_STEP),
             ],
             "per-record offsets stay in the run table"
+        );
+    }
+
+    #[test]
+    fn disabled_panel_batch_records_restore_after_reenabling() {
+        let mut app = line_batch_app();
+        let panel = spawn_line_panel(&mut app, DrawZIndex::default());
+        let tool = app.world_mut().spawn(Visibility::Inherited).id();
+        app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        settle(&mut app);
+        let records = |app: &App| {
+            app.world()
+                .resource::<ShapeBatchStore>()
+                .batches()
+                .map(|(_, batch)| batch.record_count())
+                .sum::<u32>()
+        };
+        assert_eq!(records(&app), 1);
+        for owner in [panel, tool] {
+            app.world_mut().entity_mut(owner).insert(Disabled);
+            app.update();
+            assert_eq!(
+                records(&app),
+                0,
+                "disabled owners cannot leave line records"
+            );
+            app.world_mut().entity_mut(owner).remove::<Disabled>();
+            app.update();
+            assert_eq!(records(&app), 1, "reenabling restores the existing face");
+        }
+        app.world_mut().entity_mut(panel).despawn();
+        app.update();
+        assert_eq!(
+            records(&app),
+            0,
+            "tool despawn retires its lines immediately"
         );
     }
 
@@ -2768,7 +3023,8 @@ mod tests {
         settle(&mut app);
 
         let store = app.world().resource::<ShapeBatchStore>();
-        let mut z_indices: Vec<DrawZIndex> = store.batches().map(|(key, _)| key.z_index).collect();
+        let mut z_indices: Vec<DrawZIndex> =
+            store.batches().map(|(key, _)| key.path.z_index).collect();
         z_indices.sort_unstable();
         assert_eq!(z_indices, vec![DrawZIndex(-1), DrawZIndex(1)]);
 
@@ -2782,7 +3038,7 @@ mod tests {
                 let Some(material) = materials.get(&gpu.material) else {
                     panic!("line batch material should exist");
                 };
-                (key.z_index, material.base.depth_bias.to_bits())
+                (key.path.z_index, material.base.depth_bias.to_bits())
             })
             .collect();
         depth_biases.sort_by_key(|(z_index, _)| *z_index);
@@ -2918,7 +3174,7 @@ mod tests {
             let stale_records: Vec<Entity> = store
                 .batches()
                 .flat_map(|(_, batch)| &batch.records)
-                .map(|record| record.key.panel)
+                .map(|record| record.key.source.panel)
                 .filter(|panel| *panel != current)
                 .collect();
             assert!(
@@ -3286,7 +3542,7 @@ mod tests {
         let mut store = ShapeBatchStore::default();
         let first_key = test_batch_key();
         let mut second_key = test_batch_key();
-        second_key.z_index_rank = DrawZIndexRank::from(1);
+        second_key.path.z_index_rank = DrawZIndexRank::from(1);
         let panel = Entity::from_bits(1);
         let stable_member = test_batch_record(panel, 0).key;
 
@@ -3582,13 +3838,13 @@ mod tests {
         );
     }
 
-    fn test_batch_key() -> PathBatchKey {
+    fn test_batch_key() -> ShapeBatchKey {
         let mut material = StandardMaterial {
             alpha_mode: AlphaMode::Blend,
             ..Default::default()
         };
         render::apply_sidedness(&mut material, Sidedness::BothSides);
-        PathBatchKey {
+        let path = PathBatchKey {
             display_target:         PanelDisplayTarget::World,
             z_index:                DrawZIndex::default(),
             z_index_rank:           DrawZIndexRank::default(),
@@ -3597,20 +3853,27 @@ mod tests {
             layers:                 BatchRenderLayers(RenderLayers::layer(0)),
             pipeline_compatibility: batch_key::PipelineCompatibility::from(&material),
             resource_compatibility: batch_key::ResourceCompatibility::from(&material),
+        };
+        ShapeBatchKey {
+            path,
+            face: LineFace::Front,
         }
     }
 
     fn test_batch_record(panel: Entity, primitive_ordinal: usize) -> ShapeBatchRecord {
         ShapeBatchRecord {
-            key:              PanelShapeRenderKey {
-                panel,
-                source: PanelShapePrimitiveKey::new(
-                    PanelShapeSourceKey::element(primitive_ordinal, 0, 0),
-                    0,
-                ),
+            key:              ShapeBatchMember {
+                source: PanelShapeRenderKey {
+                    panel,
+                    source: PanelShapePrimitiveKey::new(
+                        PanelShapeSourceKey::element(primitive_ordinal, 0, 0),
+                        0,
+                    ),
+                },
+                face:   LineFace::Front,
             },
             draw_order_index: DrawOrderIndex::from(primitive_ordinal),
-            outline:          test_outline(),
+            outline:          Arc::new(test_outline()),
             instance:         PathQuadRecord {
                 rect_min:           Vec2::ZERO,
                 rect_size:          Vec2::ONE,
@@ -3636,7 +3899,7 @@ mod tests {
                 aa_flags:               AntiAlias::Both.aa_flags(),
                 text_coverage_bias:     0.0,
                 tooltip_depth_priority: 0,
-                padding:                0,
+                brightness:             crate::Brightness::FULL.factor(),
             },
         }
     }
@@ -3792,10 +4055,10 @@ mod tests {
 
     fn one_shape_batch_state(app: &App) -> (BatchAlphaMode, Option<Entity>) {
         let store = app.world().resource::<ShapeBatchStore>();
-        let batches: Vec<(&PathBatchKey, &ShapeBatch)> = store.batches().collect();
+        let batches: Vec<_> = store.batches().collect();
         assert_eq!(batches.len(), 1, "expected exactly one panel-line batch");
         let (key, batch) = batches[0];
-        (key.pipeline_compatibility.alpha, batch.entity())
+        (key.path.pipeline_compatibility.alpha, batch.entity())
     }
 
     #[test]

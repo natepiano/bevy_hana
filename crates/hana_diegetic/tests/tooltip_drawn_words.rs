@@ -150,24 +150,18 @@ fn tooltip(contents: DrawnPanelCase) -> Tooltip {
     } else {
         El::column().size(0.22, 0.06)
     };
-    let scale = if matches!(contents, DrawnPanelCase::StackedOutsideHelpScaled) {
-        1.9
-    } else {
-        1.0
+    let label_size = match contents {
+        // Plain help text follows its source panel's scale, so the scaled
+        // card keeps the unscaled label size.
+        DrawnPanelCase::FittedSmallHelp
+        | DrawnPanelCase::StackedOutsideHelp
+        | DrawnPanelCase::StackedOutsideHelpScaled
+        | DrawnPanelCase::TitleRowOutsideHelp => 6.0,
+        DrawnPanelCase::FittedLargeHelp => 16.5,
+        _ => 18.0,
     };
     let mut tooltip = Tooltip::new(root)
-        .with_label_size(Mm(
-            if matches!(
-                contents,
-                DrawnPanelCase::StackedOutsideHelp
-                    | DrawnPanelCase::StackedOutsideHelpScaled
-                    | DrawnPanelCase::TitleRowOutsideHelp
-            ) {
-                6.0 * scale
-            } else {
-                18.0
-            },
-        ))
+        .with_label_size(Mm(label_size))
         .show_after(Duration::ZERO);
     if fitted {
         tooltip = tooltip.font_unit(Unit::Meters);
@@ -176,22 +170,19 @@ fn tooltip(contents: DrawnPanelCase) -> Tooltip {
         DrawnPanelCase::TooltipWords => {
             tooltip.text(WORDS);
         },
-        DrawnPanelCase::FittedCapHelp | DrawnPanelCase::FittedShadowHelp => {
-            tooltip.text(("HELP", TextStyle::new(0.0153)));
-        },
-        DrawnPanelCase::FittedSmallHelp => {
-            tooltip.text(("Sets width", TextStyle::new(0.006)));
-        },
-        DrawnPanelCase::FittedLargeHelp => {
-            tooltip.text(("HELP", TextStyle::new(0.0165)));
-        },
-        DrawnPanelCase::StackedOutsideHelp
+        DrawnPanelCase::FittedCapHelp
+        | DrawnPanelCase::FittedShadowHelp
+        | DrawnPanelCase::FittedLargeHelp
+        | DrawnPanelCase::StackedOutsideHelp
         | DrawnPanelCase::StackedOutsideHelpScaled
         | DrawnPanelCase::TitleRowOutsideHelp => {
-            tooltip.text(("HELP", TextStyle::new(0.0051 * scale)));
+            tooltip.text("HELP");
+        },
+        DrawnPanelCase::FittedSmallHelp => {
+            tooltip.text("Sets width");
         },
         DrawnPanelCase::FittedDescenderHelp => {
-            tooltip.text(("H gyp", TextStyle::new(0.0153)));
+            tooltip.text("H gyp");
         },
         DrawnPanelCase::UndersizedCapHelp => {
             tooltip.text(("HELP", TextStyle::new(0.0135)));
@@ -729,13 +720,20 @@ impl PixelBounds {
     const fn height(&self) -> u32 { self.bottom - self.top + 1 }
 }
 
-/// Bounds of the pixels that match `pred` in a full-size capture.
+/// Bounds of the pixels that match `pred` in the standard capture.
 fn pixel_bounds(image: &[u8], pred: impl Fn(u32, u32, [u8; 3]) -> bool) -> Option<PixelBounds> {
+    capture_pixel_bounds(image, UVec2::new(WIDTH, HEIGHT), pred)
+}
+
+fn capture_pixel_bounds(
+    image: &[u8],
+    size: UVec2,
+    pred: impl Fn(u32, u32, [u8; 3]) -> bool,
+) -> Option<PixelBounds> {
     let mut bounds = None::<PixelBounds>;
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let offset = ((y * WIDTH + x) * 4) as usize;
-            let rgb = [image[offset], image[offset + 1], image[offset + 2]];
+    for y in 0..size.y {
+        for x in 0..size.x {
+            let rgb = capture_pixel_color(image, size.x, x, y);
             if pred(x, y, rgb) {
                 let box_ = bounds.get_or_insert(PixelBounds {
                     left:   x,
@@ -759,14 +757,15 @@ fn solid_panel_bounds(image: &[u8]) -> Result<PixelBounds, String> {
 
 /// The commonest drawn colour and the bounds of its pixels.
 fn solid_fill(image: &[u8]) -> Result<([u8; 3], PixelBounds), String> {
+    capture_solid_fill(image, UVec2::new(WIDTH, HEIGHT))
+}
+
+fn capture_solid_fill(image: &[u8], size: UVec2) -> Result<([u8; 3], PixelBounds), String> {
     let mut colors = HashMap::<[u8; 3], usize>::new();
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let offset = ((y * WIDTH + x) * 4) as usize;
-            let rgb = [image[offset], image[offset + 1], image[offset + 2]];
-            if rgb != [0, 0, 0] {
-                *colors.entry(rgb).or_default() += 1;
-            }
+    for pixel in image.as_chunks::<4>().0 {
+        let rgb = [pixel[0], pixel[1], pixel[2]];
+        if rgb != [0, 0, 0] {
+            *colors.entry(rgb).or_default() += 1;
         }
     }
     let (fill, count) = colors
@@ -776,7 +775,7 @@ fn solid_fill(image: &[u8]) -> Result<([u8; 3], PixelBounds), String> {
     if count < 30 {
         return Err(format!("tooltip has only {count} solid-fill pixels"));
     }
-    pixel_bounds(image, |_, _, rgb| rgb == fill)
+    capture_pixel_bounds(image, size, |_, _, rgb| rgb == fill)
         .map(|bounds| (fill, bounds))
         .ok_or_else(|| "tooltip drew no solid panel pixels".to_string())
 }
@@ -853,11 +852,9 @@ fn cap_bounds(image: &[u8]) -> Result<PixelBounds, String> {
 }
 
 fn help_cap_height_matches_row(cap: &PixelBounds, row_cap: &PixelBounds) -> Result<(), String> {
-    let row_height = u64::from(row_cap.height());
-    let cap_height = u64::from(cap.height());
-    let minimum = (row_height * 85).div_ceil(100).saturating_sub(1);
-    let maximum = (row_height * 90).div_ceil(100) + 1;
-    if !(minimum..=maximum).contains(&cap_height) {
+    let row_height = row_cap.height();
+    let cap_height = cap.height();
+    if cap_height.abs_diff(row_height) > 1 {
         return Err(format!(
             "help cap is {cap_height} px against row's {row_height} px after pixel rounding; help {cap:?}, row {row_cap:?}"
         ));
@@ -969,16 +966,21 @@ fn fitted_help_padding_tracks_drawn_cap_at_two_sizes() -> Result<(), String> {
             box_.bottom - cap.bottom,
         ];
         let cap_height = UVec2::splat(cap.height()).as_vec2().x;
-        let wanted = Vec2::splat((0.4 * cap_height).ceil()).as_uvec2().x;
+        // Solid-pixel bounds drop the soft edge of the glyph and the box, and
+        // this capture camera is not the camera the tooltip is sized for. So a
+        // side may round either way from the 0.4-cap gap, by one pixel at most.
+        let wanted = 0.4 * cap_height;
+        let fewest = Vec2::splat(wanted.floor() - 1.0).as_uvec2().x;
+        let most = Vec2::splat(wanted.ceil() + 1.0).as_uvec2().x;
         assert!(
             padding
                 .iter()
-                .all(|side| side.abs_diff(wanted) <= 1 && *side > 0),
-            "{contents:?}: drawn padding {padding:?}, cap height {}, wanted {wanted}",
+                .all(|side| (fewest..=most).contains(side) && *side > 0),
+            "{contents:?}: drawn padding {padding:?}, cap height {}, wanted {fewest}..={most}",
             cap.height()
         );
         eprintln!(
-            "{contents:?}: cap {} px, padding L/R/T/B {padding:?} px, wanted {wanted} px",
+            "{contents:?}: cap {} px, padding L/R/T/B {padding:?} px, wanted {fewest}..={most} px",
             cap.height()
         );
         if matches!(contents, DrawnPanelCase::FittedSmallHelp) {
@@ -993,7 +995,11 @@ fn fitted_help_padding_tracks_drawn_cap_at_two_sizes() -> Result<(), String> {
 }
 
 const fn color_at(image: &[u8], x: u32, y: u32) -> [u8; 3] {
-    let index = ((y * WIDTH + x) * 4) as usize;
+    capture_pixel_color(image, WIDTH, x, y)
+}
+
+const fn capture_pixel_color(image: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let index = ((y * width + x) * 4) as usize;
     [image[index], image[index + 1], image[index + 2]]
 }
 
@@ -1030,7 +1036,7 @@ fn world_help_softly_darkens_the_surface_below_it() -> Result<(), String> {
 }
 
 fn stacked_card_help_draws_outside_on_its_jack_row_at_scaled_spacing() -> Result<(), String> {
-    let mut painted_gaps = Vec::new();
+    let mut drawn_helps = Vec::new();
     for (contents, scale) in [
         (DrawnPanelCase::StackedOutsideHelp, 1.0),
         (DrawnPanelCase::StackedOutsideHelpScaled, 1.9),
@@ -1097,18 +1103,40 @@ fn stacked_card_help_draws_outside_on_its_jack_row_at_scaled_spacing() -> Result
             "{contents:?}: help-to-card gap {painted_gap:.2} px is not about its {cap_height} px cap"
         );
         eprintln!(
-            "{contents:?} at {scale:.1}x: gap {painted_gap:.2} px, cap {cap_height} px, card {} px",
-            card.width()
+            "{contents:?} at {scale:.1}x: gap {painted_gap:.2} px, cap {cap_height} px, help {} x {} px",
+            help.width(),
+            help.height()
         );
-        painted_gaps.push((painted_gap, card.width(), cap_height, scale));
+        drawn_helps.push((
+            painted_gap,
+            [f64::from(help.width()), f64::from(help.height())],
+            scale,
+        ));
     }
-    let [(_, _, first_cap, _), (_, _, second_cap, _)] = painted_gaps[..] else {
-        return Err(format!("expected two painted gaps, found {painted_gaps:?}"));
+    let [
+        (first_gap, first_help, first_scale),
+        (second_gap, second_help, second_scale),
+    ] = drawn_helps[..]
+    else {
+        return Err(format!("expected two drawn helps, found {drawn_helps:?}"));
     };
-    let expected_second_cap = (first_cap * painted_gaps[1].3 / painted_gaps[0].3).round();
+    // The scaled card clips at the capture edge, and the bright-pixel cap
+    // height is not linear at these sizes. So the whole help and its gap
+    // carry the scale check.
+    // Each measure rounds at both ends, so it may miss by two pixels.
+    let ratio = second_scale / first_scale;
+    let expected_help = first_help.map(|side| side * ratio);
     assert!(
-        (second_cap - expected_second_cap).abs() <= 1.0,
-        "outside-help cap does not scale 1.9x with the card: {painted_gaps:?}, expected {expected_second_cap:.2} px"
+        second_help
+            .iter()
+            .zip(expected_help)
+            .all(|(side, expected)| (side - expected).abs() <= 2.0),
+        "outside help does not scale {ratio}x with the card: {drawn_helps:?}, expected {expected_help:?} px"
+    );
+    let expected_gap = first_gap * ratio;
+    assert!(
+        (second_gap - expected_gap).abs() <= 2.0,
+        "outside-help gap does not scale {ratio}x with the card: {drawn_helps:?}, expected {expected_gap:.2} px"
     );
     Ok(())
 }
@@ -2060,18 +2088,20 @@ fn bare_words_host(
 /// first glyph, the columns from the ink's left edge to the first column without ink.
 fn words_ink(
     image: &[u8],
+    size: UVec2,
     fill_colour: [u8; 3],
     fill: &PixelBounds,
 ) -> Result<(PixelBounds, u32), String> {
     let inside =
         |x: u32, y: u32| fill.left < x && x < fill.right && fill.top < y && y < fill.bottom;
+    let ink_luminance = |x, y| luminance(capture_pixel_color(image, size.x, x, y));
     let fill_luminance = luminance(fill_colour);
     let brightest = (fill.top + 1..fill.bottom)
-        .flat_map(|y| (fill.left + 1..fill.right).map(move |x| luminance(color_at(image, x, y))))
+        .flat_map(|y| (fill.left + 1..fill.right).map(move |x| ink_luminance(x, y)))
         .fold(fill_luminance, f64::max);
     let solid_ink = f64::midpoint(fill_luminance, brightest);
-    let is_ink = |x, y| inside(x, y) && luminance(color_at(image, x, y)) >= solid_ink;
-    let ink = pixel_bounds(image, |x, y, _| is_ink(x, y))
+    let is_ink = |x, y| inside(x, y) && ink_luminance(x, y) >= solid_ink;
+    let ink = capture_pixel_bounds(image, size, |x, y, _| is_ink(x, y))
         .ok_or_else(|| format!("tooltip drew no word ink inside its fill {fill:?}"))?;
     let first_glyph_end = (ink.left..=ink.right)
         .find(|&x| !(ink.top..=ink.bottom).any(|y| is_ink(x, y)))
@@ -2087,8 +2117,19 @@ fn words_ink(
 fn drawn_words_padding(space: TooltipSpace, words: &'static str) -> Result<InkPadding, String> {
     let mut tooltip =
         show_tooltip_over_host(space, |window| bare_words_host(space, window, words))?;
-    let view = tooltip_view(&tooltip, space)?;
-    let target = tooltip.app.target(full_region());
+    let mut view = tooltip_view(&tooltip, space)?;
+    // Fit the whole tooltip at the same number of pixels per layout unit.
+    let centre = image_size() * 0.5;
+    let half_extent = (view.plane.min - centre)
+        .abs()
+        .max((view.plane.max - centre).abs());
+    let margin = SHADOW_REACH_BELOW_PX * SHADOW_SCALE;
+    let half_size = (half_extent + Vec2::splat(margin)).ceil().as_uvec2();
+    let size = (half_size * 2).max(UVec2::new(WIDTH, HEIGHT));
+    view.viewport_height *= size.as_vec2().y / image_size().y;
+    let target = tooltip
+        .app
+        .target(CaptureRegion::new(size, UVec2::ZERO, size));
     spawn_shadow_camera(
         &mut tooltip.app,
         &view,
@@ -2097,8 +2138,8 @@ fn drawn_words_padding(space: TooltipSpace, words: &'static str) -> Result<InkPa
         target.clone(),
     );
     let image = capture_after_frames(&mut tooltip.app, target)?;
-    let (fill_colour, fill) = solid_fill(&image)?;
-    let (ink, foot) = words_ink(&image, fill_colour, &fill)?;
+    let (fill_colour, fill) = capture_solid_fill(&image, size)?;
+    let (ink, foot) = words_ink(&image, size, fill_colour, &fill)?;
     let layout_pixels = |image_pixels: u32| f64::from(image_pixels) / f64::from(SHADOW_SCALE);
     Ok(InkPadding {
         left:            layout_pixels(ink.left - fill.left),

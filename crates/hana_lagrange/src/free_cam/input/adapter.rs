@@ -599,10 +599,7 @@ fn action_state_active(action: Entity, states: &Query<&TriggerState>) -> bool {
 }
 
 fn action_value<A: InputAction>(action: Entity, actions: &Query<&Action<A>>) -> A::Output {
-    actions
-        .get(action)
-        .map(|action| **action)
-        .unwrap_or_default()
+    actions.get(action).map_or_default(|action| **action)
 }
 
 #[cfg(test)]

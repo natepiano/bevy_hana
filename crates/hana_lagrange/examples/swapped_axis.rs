@@ -717,7 +717,8 @@ const LABEL_OCCLUSION_THRESHOLD: f32 = 0.6;
 // Max screen-vertical nudge once a label is fully occluded (down for the one in
 // front, up for the one behind).
 const LABEL_DEPTH_LIFT: f32 = 0.15;
-const HOME_TARGET_HALF_EXTENT: f32 = AXIS_GIZMO_LENGTH + AXIS_LABEL_OFFSET + AXIS_LABEL_SIZE * 0.5;
+const HOME_TARGET_HALF_EXTENT: f32 =
+    AXIS_LABEL_SIZE.mul_add(0.5, AXIS_GIZMO_LENGTH + AXIS_LABEL_OFFSET);
 const HOME_TARGET_NAME: &str = "Swapped axis home bounds";
 const HOME_TARGET_SIZE: f32 = HOME_TARGET_HALF_EXTENT * 2.0;
 

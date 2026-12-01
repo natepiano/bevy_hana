@@ -29,6 +29,24 @@ pub(crate) struct OrbitCameraPose {
     pub(in crate::animation::sequence) radius:       Radius,
 }
 
+impl OrbitCameraPose {
+    // Reconstructing the eye from the orbit angles and radius can round its position.
+    const EYE_POSITION_TOLERANCE_METERS: f32 = 1.0e-4;
+
+    fn eye_position(self) -> Vec3 { self.focus.0 + self.eye_offset() }
+
+    fn eye_offset(self) -> Vec3 {
+        free_camera_orbit_position(
+            Vec3::ZERO,
+            self.orbit_angles.yaw,
+            self.orbit_angles.pitch,
+            self.radius.0,
+            CameraBasis::Y_UP,
+        )
+        .0
+    }
+}
+
 /// One free-flight camera pose whose coordinates have already been captured.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FreeCameraPose {
@@ -222,7 +240,20 @@ pub(super) fn evaluate_camera_pose(
         },
     };
 
-    start.interpolate(endpoint.pose, eased)
+    let interpolated = start.interpolate(endpoint.pose, eased)?;
+    if endpoint.destination == CameraMoveDestination::LookAt
+        && let (CameraPose::Orbit(start), CameraPose::Orbit(end), CameraPose::Orbit(mut pose)) =
+            (*start, endpoint.pose, interpolated)
+    {
+        let start_eye = start.eye_position();
+        if start_eye.distance_squared(end.eye_position())
+            <= OrbitCameraPose::EYE_POSITION_TOLERANCE_METERS.powi(2)
+        {
+            pose.focus = crate::Focus(start_eye - pose.eye_offset());
+            return Ok(CameraPose::Orbit(pose));
+        }
+    }
+    Ok(interpolated)
 }
 
 /// Resolves one free-flight move endpoint without consulting later controller output.
@@ -342,6 +373,9 @@ fn interpolate_vec3(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::f32::consts::FRAC_1_SQRT_2;
+    use std::f32::consts::FRAC_PI_4;
+    use std::f32::consts::FRAC_PI_8;
     use std::time::Duration;
 
     use bevy::prelude::Transform;
@@ -351,6 +385,45 @@ mod tests {
     use crate::animation::sequence::CameraSequence;
     use crate::animation::sequence::playback::*;
     use crate::animation::sequence::support::*;
+
+    #[test]
+    fn look_at_holds_a_coincident_eye_and_orbits_a_moving_eye() -> TestResult {
+        // prepared_orbit starts one metre along +Z and looks at the origin.
+        for (end_eye, focus, midpoint_eye, midpoint_yaw) in [
+            (Vec3::Z, Vec3::X, Vec3::Z, -FRAC_PI_8),
+            (
+                Vec3::X,
+                Vec3::ZERO,
+                Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2),
+                FRAC_PI_4,
+            ),
+        ] {
+            let sequence = CameraSequence::new(free_move(
+                end_eye,
+                focus,
+                FreeCamRollTarget::InheritPrevious,
+                Duration::from_secs(1),
+            ));
+            let playback = prepared_orbit(&sequence);
+            let pose = evaluate_camera_pose(
+                moving_sample(&playback, 0.5)?,
+                |eased| SequenceEasingSample::AuthoredEasingSuppressed { eased },
+                |_, _| EasingSample::NonFinite,
+            )
+            .map_err(|_| "the LookAt midpoint evaluates")?;
+            let CameraPose::Orbit(pose) = pose else {
+                return Err("LookAt playback retains an orbit pose");
+            };
+            assert_approximately_equal(pose.orbit_angles.yaw, midpoint_yaw);
+            assert!(
+                pose.eye_position()
+                    .abs_diff_eq(midpoint_eye, OrbitCameraPose::EYE_POSITION_TOLERANCE_METERS),
+                "LookAt ending at {end_eye} must have its midpoint eye at {midpoint_eye}. Got {}.",
+                pose.eye_position(),
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn free_camera_inherited_roll_captures_the_preceding_resolved_endpoint() -> TestResult {

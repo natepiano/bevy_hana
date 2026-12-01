@@ -9,9 +9,9 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::de::Error as _;
 
-use crate::InvalidPercentile;
-use crate::MeasurementFailure;
+use crate::MeasurementError;
 use crate::MetricNumber;
+use crate::PercentileError;
 
 /// Finite percentile fraction in the inclusive range `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize)]
@@ -23,12 +23,12 @@ impl Percentile {
     ///
     /// # Errors
     /// Rejects non-finite fractions and fractions outside `[0, 1]`.
-    pub fn try_new(fraction: f64) -> Result<Self, InvalidPercentile> {
+    pub fn try_new(fraction: f64) -> Result<Self, PercentileError> {
         if !fraction.is_finite() {
-            return Err(InvalidPercentile::NonFinite);
+            return Err(PercentileError::NonFinite);
         }
         if !(0.0..=1.0).contains(&fraction) {
-            return Err(InvalidPercentile::OutOfRange);
+            return Err(PercentileError::OutOfRange);
         }
         Ok(Self(fraction))
     }
@@ -81,11 +81,11 @@ pub enum WindowReduction {
 pub(crate) fn reduce(
     samples: &[crate::RetainedObservation],
     reduction: WindowReduction,
-) -> Result<crate::MetricNumber, crate::MeasurementFailure> {
+) -> Result<crate::MetricNumber, crate::MeasurementError> {
     // Integer sample positions must remain exactly representable for rank comparisons.
-    let count = u64::try_from(samples.len()).map_err(|_| MeasurementFailure::NumericRange)?;
+    let count = u64::try_from(samples.len()).map_err(|_| MeasurementError::NumericRange)?;
     if count == 0 || count > (1_u64 << f64::MANTISSA_DIGITS) {
-        return Err(MeasurementFailure::NumericRange);
+        return Err(MeasurementError::NumericRange);
     }
     let mut values: Vec<f64> = samples
         .iter()
@@ -124,13 +124,13 @@ pub(crate) fn reduce(
             }
         },
         WindowReduction::Delta | WindowReduction::Rate => {
-            return Err(MeasurementFailure::NumericRange);
+            return Err(MeasurementError::NumericRange);
         },
     };
     if value.is_finite() {
         Ok(MetricNumber::Scalar(value))
     } else {
-        Err(MeasurementFailure::NumericRange)
+        Err(MeasurementError::NumericRange)
     }
 }
 

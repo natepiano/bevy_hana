@@ -1,9 +1,5 @@
 //! Metric metadata, sample meaning, validated policies and saved selections.
 
-use std::error::Error;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::marker::PhantomData;
 use std::time::Duration;
 
@@ -14,6 +10,7 @@ use bevy_reflect::ReflectSerialize;
 use sealed::Sealed;
 use serde::Deserialize;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::ObservationInterval;
 use crate::SampleWindow;
@@ -246,15 +243,15 @@ impl SmoothingPolicy {
     ///
     /// # Errors
     /// Rejects non-finite alpha, alpha outside `(0, 1]`, or a zero reset interval.
-    pub fn fixed_alpha(alpha: f64, reset_after: Duration) -> Result<Self, InvalidSmoothingPolicy> {
+    pub fn fixed_alpha(alpha: f64, reset_after: Duration) -> Result<Self, SmoothingPolicyError> {
         if !alpha.is_finite() {
-            return Err(InvalidSmoothingPolicy::NonFiniteAlpha);
+            return Err(SmoothingPolicyError::NonFiniteAlpha);
         }
         if alpha <= 0.0 || alpha > 1.0 {
-            return Err(InvalidSmoothingPolicy::AlphaOutOfRange);
+            return Err(SmoothingPolicyError::AlphaOutOfRange);
         }
         if reset_after.is_zero() {
-            return Err(InvalidSmoothingPolicy::ZeroResetInterval);
+            return Err(SmoothingPolicyError::ZeroResetInterval);
         }
         Ok(Self {
             method: SmoothingMethod::FixedAlpha { alpha, reset_after },
@@ -268,12 +265,12 @@ impl SmoothingPolicy {
     pub const fn time_based(
         time_constant: Duration,
         reset_after: Duration,
-    ) -> Result<Self, InvalidSmoothingPolicy> {
+    ) -> Result<Self, SmoothingPolicyError> {
         if time_constant.is_zero() {
-            return Err(InvalidSmoothingPolicy::ZeroTimeConstant);
+            return Err(SmoothingPolicyError::ZeroTimeConstant);
         }
         if reset_after.is_zero() {
-            return Err(InvalidSmoothingPolicy::ZeroResetInterval);
+            return Err(SmoothingPolicyError::ZeroResetInterval);
         }
         Ok(Self {
             method: SmoothingMethod::TimeBased {
@@ -304,12 +301,9 @@ impl IntervalGaugeSample {
     ///
     /// # Errors
     /// Rejects non-finite values.
-    pub const fn new(
-        value: f64,
-        interval: ObservationInterval,
-    ) -> Result<Self, InvalidMetricSample> {
+    pub const fn new(value: f64, interval: ObservationInterval) -> Result<Self, MetricSampleError> {
         if !value.is_finite() {
-            return Err(InvalidMetricSample::NonFinite);
+            return Err(MetricSampleError::NonFinite);
         }
         Ok(Self { value, interval })
     }
@@ -679,24 +673,24 @@ impl MetricDescriptor {
     pub fn result_unit(
         &self,
         statistic: &MetricStatistic,
-    ) -> Result<MetricUnit, MetricCapabilityFailure> {
+    ) -> Result<MetricUnit, MetricCapabilityError> {
         let kind = statistic.kind();
         if kind == StatisticKind::Smoothed && !self.smoothing.is_enabled() {
-            return Err(MetricCapabilityFailure::SmoothingDisabled);
+            return Err(MetricCapabilityError::SmoothingDisabled);
         }
         if matches!(statistic, MetricStatistic::Window { .. })
             && self.capability == MetricCapability::LatestOnly
         {
-            return Err(MetricCapabilityFailure::LatestOnlySource);
+            return Err(MetricCapabilityError::LatestOnlySource);
         }
         if !self.supported_statistics.contains(&kind) {
-            return Err(MetricCapabilityFailure::StatisticNotSupported);
+            return Err(MetricCapabilityError::StatisticNotSupported);
         }
         if kind == StatisticKind::Rate {
             return match (self.kind, self.unit) {
                 (MetricKindName::Counter, MetricUnit::Count) => Ok(MetricUnit::CountPerSecond),
                 (MetricKindName::Counter, MetricUnit::Bytes) => Ok(MetricUnit::BytesPerSecond),
-                _ => Err(MetricCapabilityFailure::StatisticNotSupported),
+                _ => Err(MetricCapabilityError::StatisticNotSupported),
             };
         }
         Ok(self.unit)
@@ -842,166 +836,112 @@ mod selection_path {
 }
 
 /// Why a requested statistic cannot be supplied.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MetricCapabilityFailure {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum MetricCapabilityError {
     /// The declaration does not support this statistic.
+    #[error("statistic is not supported by the declaration")]
     StatisticNotSupported,
     /// No smoothing policy was enabled.
+    #[error("smoothing is disabled")]
     SmoothingDisabled,
     /// The source cannot supply retained-sample windows.
+    #[error("source supplies latest readings only")]
     LatestOnlySource,
     /// The requested window exceeds retained evidence.
+    #[error("requested window exceeds retained evidence")]
     RetentionExceeded,
 }
 
-impl Display for MetricCapabilityFailure {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::StatisticNotSupported => "statistic is not supported by the declaration",
-            Self::SmoothingDisabled => "smoothing is disabled",
-            Self::LatestOnlySource => "source supplies latest readings only",
-            Self::RetentionExceeded => "requested window exceeds retained evidence",
-        })
-    }
-}
-
-impl Error for MetricCapabilityFailure {}
-
 /// Why a metric registration cannot be installed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum MetricRegistrationError {
     /// The stable path violates the registered-path grammar.
+    #[error("invalid metric path")]
     InvalidPath,
     /// The path has already been registered, even if metadata matches.
+    #[error("metric path is already registered")]
     DuplicatePath,
     /// The metrics service has not been installed in the app.
+    #[error("metrics service is not installed")]
     ServiceNotInstalled,
     /// The declared nominal interval is zero.
+    #[error("measurement interval must be nonzero")]
     InvalidCadence,
     /// The unit does not match the declared kind or sample meaning.
+    #[error("unit is incompatible with metric semantics")]
     IncompatibleUnitSemantics,
     /// The smoothing declaration is invalid or incompatible.
+    #[error("invalid smoothing declaration")]
     InvalidSmoothing,
     /// The presentation label is empty or contains only whitespace.
+    #[error("metric label must not be empty")]
     InvalidLabel,
     /// Native adoption requires an existing diagnostic.
+    #[error("native diagnostic is not installed")]
     NativeDiagnosticMissing,
 }
 
-impl Display for MetricRegistrationError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidPath => "invalid metric path",
-            Self::DuplicatePath => "metric path is already registered",
-            Self::ServiceNotInstalled => "metrics service is not installed",
-            Self::InvalidCadence => "measurement interval must be nonzero",
-            Self::IncompatibleUnitSemantics => "unit is incompatible with metric semantics",
-            Self::InvalidSmoothing => "invalid smoothing declaration",
-            Self::InvalidLabel => "metric label must not be empty",
-            Self::NativeDiagnosticMissing => "native diagnostic is not installed",
-        })
-    }
-}
-
-impl Error for MetricRegistrationError {}
-
 /// Why a smoothing policy cannot be constructed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InvalidSmoothingPolicy {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum SmoothingPolicyError {
     /// The fixed alpha is not finite.
+    #[error("smoothing alpha must be finite")]
     NonFiniteAlpha,
     /// The fixed alpha is outside `(0, 1]`.
+    #[error("smoothing alpha must be in (0, 1]")]
     AlphaOutOfRange,
     /// The exponential time constant is zero.
+    #[error("smoothing time constant must be nonzero")]
     ZeroTimeConstant,
     /// The filter reset interval is zero.
+    #[error("smoothing reset interval must be nonzero")]
     ZeroResetInterval,
 }
 
-impl Display for InvalidSmoothingPolicy {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::NonFiniteAlpha => "smoothing alpha must be finite",
-            Self::AlphaOutOfRange => "smoothing alpha must be in (0, 1]",
-            Self::ZeroTimeConstant => "smoothing time constant must be nonzero",
-            Self::ZeroResetInterval => "smoothing reset interval must be nonzero",
-        })
-    }
-}
-
-impl Error for InvalidSmoothingPolicy {}
-
 /// Why an observation cannot contribute complete evidence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InvalidMetricSample {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum MetricSampleError {
     /// The scalar value is NaN or infinite.
+    #[error("metric value must be finite")]
     NonFinite,
     /// The actual source interval is missing.
+    #[error("missing source interval")]
     MissingInterval,
     /// The operation does not match the registered sample meaning.
+    #[error("recording method does not match the declaration")]
     WrongRecordingMethod,
     /// The counter overflowed within its epoch.
+    #[error("counter overflow invalidates the epoch")]
     CounterOverflow,
     /// A cumulative total fell within an unchanged source epoch.
+    #[error("counter total fell within the same epoch")]
     FallingCounterTotal,
     /// A lost sequence leaves incomplete observation evidence.
+    #[error("observation sequence was lost")]
     LostSequence,
     /// A clock discontinuity prevents temporal attribution.
+    #[error("observation clock is discontinuous")]
     ClockDiscontinuity,
     /// The observed operation did not complete.
+    #[error("observation was aborted")]
     AbortedRecord,
 }
 
-impl Display for InvalidMetricSample {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::NonFinite => "metric value must be finite",
-            Self::MissingInterval => "missing source interval",
-            Self::WrongRecordingMethod => "recording method does not match the declaration",
-            Self::CounterOverflow => "counter overflow invalidates the epoch",
-            Self::FallingCounterTotal => "counter total fell within the same epoch",
-            Self::LostSequence => "observation sequence was lost",
-            Self::ClockDiscontinuity => "observation clock is discontinuous",
-            Self::AbortedRecord => "observation was aborted",
-        })
-    }
-}
-
-impl Error for InvalidMetricSample {}
-
 /// Why a percentile fraction cannot be constructed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InvalidPercentile {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum PercentileError {
     /// The fraction is NaN or infinite.
+    #[error("percentile fraction must be finite")]
     NonFinite,
     /// The fraction is outside the inclusive range `[0, 1]`.
+    #[error("percentile fraction must be in [0, 1]")]
     OutOfRange,
 }
 
-impl Display for InvalidPercentile {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::NonFinite => "percentile fraction must be finite",
-            Self::OutOfRange => "percentile fraction must be in [0, 1]",
-        })
-    }
-}
-
-impl Error for InvalidPercentile {}
-
 /// Why source endpoints do not form a valid interval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InvalidObservationInterval {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ObservationIntervalError {
     /// The end precedes the start.
+    #[error("source interval ends before it starts")]
     ReversedEndpoints,
 }
-
-impl Display for InvalidObservationInterval {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::ReversedEndpoints => "source interval ends before it starts",
-        })
-    }
-}
-
-impl Error for InvalidObservationInterval {}

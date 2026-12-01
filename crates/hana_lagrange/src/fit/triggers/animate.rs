@@ -231,6 +231,7 @@ fn prepare_animate_to_fit(
     };
     let fit = request::prepare_fit_for_target(
         &FitRequest {
+            controller,
             context: ANIMATE_TO_FIT_CONTEXT,
             bounds: &FitBoundsSource::MeasureTarget,
             target,
