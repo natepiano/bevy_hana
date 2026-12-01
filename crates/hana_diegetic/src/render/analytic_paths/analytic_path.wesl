@@ -39,6 +39,10 @@ import hana_diegetic::display_compensation::compensated_unlit_rgb;
 // visual debugging is not converging; shader plumbing changes do not need to
 // keep that probe in lockstep.
 
+@if(FRAGMENT_DATA_FROM_BATCHED_PATHS)
+import bevy_pbr::render::mesh_view_bindings::view;
+@if(FRAGMENT_DATA_FROM_BATCHED_PATHS)
+import bevy_pbr::render::pbr_functions::calculate_view;
 @if(!PREPASS_PIPELINE)
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -108,6 +112,11 @@ const SMALL_TEXT_CROSS_OFFSETS = array<f32, 3>(-1.0 / 3.0, 0.0, 1.0 / 3.0);
 // this tolerance the noise flips text between one and two samples, and the
 // band width with it, so ink jumps with pixel phase.
 const ANISO_RATIO_TOLERANCE: f32 = 0.001;
+// Glyph ink fades as its face turns edge-on: none at or below the first angle,
+// full at or above the second. Angles are between the face plane and the view
+// direction. Face text stays readable at 10 degrees and smears at 5.
+const EDGE_ON_FADE_ZERO_DEGREES: f32 = 3.0;
+const EDGE_ON_FADE_FULL_DEGREES: f32 = 8.0;
 const ISLAND_FADE_START_PX: f32 = 1.08;
 const ISLAND_FADE_END_PX: f32 = 1.20;
 // Diagnostic: when true the line branch returns a firing mask (dim line + bright
@@ -459,6 +468,25 @@ fn run_text_coverage_bias(in: VertexOutput) -> f32 {
 fn run_brightness(in: VertexOutput) -> f32 {
 @if(FRAGMENT_DATA_FROM_BATCHED_PATHS) {
     return run_records[render_index(in)].brightness;
+}
+@if(!FRAGMENT_DATA_FROM_BATCHED_PATHS) {
+    return 1.0;
+}
+}
+
+// Ink strength of a glyph path from the angle between its face and the view.
+// Line paths and the per-run fallback keep full strength. A screen-space
+// panel faces its camera, so its glyphs keep full strength too.
+fn edge_on_fade(in: VertexOutput, path: PackedPathRecord) -> f32 {
+@if(FRAGMENT_DATA_FROM_BATCHED_PATHS) {
+    if path.text_em_size <= 0.0 {
+        return 1.0;
+    }
+    let transform = run_records[render_index(in)].transform;
+    let face_normal = normalize(cross(transform[0].xyz, transform[1].xyz));
+    let toward_eye = calculate_view(in.world_position, view.clip_from_view[3][3] == 1.0);
+    let facing = clamp(abs(dot(face_normal, toward_eye)), 0.0, 1.0);
+    return smoothstep(EDGE_ON_FADE_ZERO_DEGREES, EDGE_ON_FADE_FULL_DEGREES, degrees(asin(facing)));
 }
 @if(!FRAGMENT_DATA_FROM_BATCHED_PATHS) {
     return 1.0;
@@ -1817,6 +1845,7 @@ fn render_coverage(
     render_mode: u32,
     aa_flags: u32,
     text_coverage_bias: f32,
+    face_fade: f32,
 ) -> f32 {
     // Derivatives stay at the top, BEFORE any branch: aa_flags is per-run data
     // recovered from an interpolated varying, so the branches below are
@@ -1865,6 +1894,7 @@ fn render_coverage(
             coverage = min(coverage, mix(1.0, counter_cap, fit_strength));
         }
     }
+    coverage *= face_fade;
 
     if render_mode == RENDER_MODE_PUNCH_OUT {
         return 1.0 - coverage;
@@ -1880,7 +1910,12 @@ fn fragment(in: VertexOutput) {
 @if(PATH_CAMERA_PREPASS) {
     let path = path_records[path_index(in)];
     let coverage = render_coverage(
-        coverage_uv(in), path, run_render_mode(in), run_aa_flags(in), run_text_coverage_bias(in),
+        coverage_uv(in),
+        path,
+        run_render_mode(in),
+        run_aa_flags(in),
+        run_text_coverage_bias(in),
+        edge_on_fade(in, path),
     );
     let material_id = run_material_id(in);
     let pbr_input = pbr_input_from_material_table(
@@ -1960,6 +1995,7 @@ fn fragment(
         run_render_mode(in),
         run_aa_flags(in),
         run_text_coverage_bias(in),
+        edge_on_fade(in, path),
     );
     let material_id = run_material_id(in);
     var pbr_input = pbr_input_from_material_table(

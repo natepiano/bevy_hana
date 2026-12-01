@@ -1221,7 +1221,7 @@ const SHADOW_OFFSET_PX: f32 = 3.0;
 /// How far below the body the shadow reaches, in tooltip layout pixels.
 const SHADOW_REACH_BELOW_PX: f32 = SHADOW_OFFSET_PX + SHADOW_BLUR_PX;
 const POINTS_PER_PX: f32 = 0.75;
-/// Largest shown-to-hidden luminance ratio that reads as a drawn shadow.
+/// Require at least 5% less linear luminance when the tooltip is visible.
 const SHADOW_DARKENING: f64 = 0.95;
 /// Largest channel difference between two pixels of one even fill.
 const FILL_TOLERANCE: u8 = 3;
@@ -1246,6 +1246,8 @@ enum TooltipSpace {
 enum ShadowFraming {
     /// The body with its whole shadow and a margin around both.
     WholeTooltip,
+    /// The whole tooltip at one image pixel per layout pixel.
+    ReadingScale,
     /// The view moved down until its top edge sits one image pixel below the drawn body, so
     /// only the shadow is in view.
     BelowBody,
@@ -1260,12 +1262,14 @@ enum CaptureTransparency {
 
 /// One view of a tooltip over its host, captured shown and then hidden.
 struct ShadowCaptures {
-    shown:  Vec<u8>,
-    hidden: Vec<u8>,
+    shown:         Vec<u8>,
+    hidden:        Vec<u8>,
+    /// Image pixels per tooltip layout pixel.
+    pixels_per_px: f32,
     /// Drawn body edges, border included, in image pixels, y down.
-    body:   Rect,
+    body:          Rect,
     /// Edges of the even fill inside the body's border.
-    fill:   Rect,
+    fill:          Rect,
 }
 
 fn shadow_host_panel() -> Result<DiegeticPanel, String> {
@@ -1713,15 +1717,28 @@ fn capture_tooltip_shadow(
     // Keep the shadow over the host ink after adding physical source clearance.
     let mut tooltip =
         show_tooltip_over_host_at_distance(space, 1.0, |window| shadow_host(space, window))?;
-    let view = tooltip_view(&tooltip, space)?;
+    let mut view = tooltip_view(&tooltip, space)?;
+    let pixels_per_px = if matches!(framing, ShadowFraming::ReadingScale) {
+        let centre = 0.5 * image_size();
+        view.viewport_height *= SHADOW_SCALE;
+        view.image_pixel_down *= SHADOW_SCALE;
+        view.plane = Rect::from_corners(
+            centre + (view.plane.min - centre) / SHADOW_SCALE,
+            centre + (view.plane.max - centre) / SHADOW_SCALE,
+        );
+        1.0
+    } else {
+        SHADOW_SCALE
+    };
     let target = tooltip.app.target(full_region());
     let camera = spawn_shadow_camera(&mut tooltip.app, &view, space, transparency, target.clone());
     let (hidden, shown) = capture_hidden_then_shown(&mut tooltip, &target, view.plane)?;
     let (body, fill) = drawn_body(&shown, &hidden, view.plane)?;
     match framing {
-        ShadowFraming::WholeTooltip => Ok(ShadowCaptures {
+        ShadowFraming::WholeTooltip | ShadowFraming::ReadingScale => Ok(ShadowCaptures {
             shown,
             hidden,
+            pixels_per_px,
             body,
             fill,
         }),
@@ -1741,6 +1758,7 @@ fn capture_tooltip_shadow(
             Ok(ShadowCaptures {
                 shown,
                 hidden,
+                pixels_per_px,
                 body: lift(body),
                 fill: lift(fill),
             })
@@ -1763,10 +1781,10 @@ fn shadow_band_darkens_host(captures: &ShadowCaptures) -> Result<(), String> {
     let body = captures.body;
     // No corner radius exceeds half the body's height.
     let corner_inset = 0.5 * body.height();
-    let band_bottom = 2.5 * SHADOW_SCALE;
+    let band_bottom = 2.5 * captures.pixels_per_px;
     let band = Rect::new(
         body.min.x + corner_inset,
-        body.max.y + SHADOW_SCALE,
+        body.max.y + captures.pixels_per_px,
         body.max.x - corner_inset,
         body.max.y + band_bottom,
     );
@@ -1814,8 +1832,8 @@ fn shadow_band_darkens_host(captures: &ShadowCaptures) -> Result<(), String> {
 /// Nothing changes past the shadow's reach: below the offset blur, or beside the side blur.
 fn nothing_drawn_past_shadow_reach(captures: &ShadowCaptures) -> Result<(), String> {
     let body = captures.body;
-    let below = (SHADOW_REACH_BELOW_PX + 1.0) * SHADOW_SCALE;
-    let side = (SHADOW_BLUR_PX + 1.0) * SHADOW_SCALE;
+    let below = (SHADOW_REACH_BELOW_PX + 1.0) * captures.pixels_per_px;
+    let side = (SHADOW_BLUR_PX + 1.0) * captures.pixels_per_px;
     let reach_below = body.max.y + below;
     let image = image_size();
     let beside_top = body.min.y.max(0.0);
@@ -1849,9 +1867,9 @@ fn body_draws_over_its_shadow(captures: &ShadowCaptures) -> Result<(), String> {
     let corner_inset = fill.height();
     let interior = Rect::new(
         fill.min.x + corner_inset,
-        fill.min.y + SHADOW_SCALE,
+        fill.min.y + captures.pixels_per_px,
         fill.max.x - corner_inset,
-        fill.max.y - SHADOW_SCALE,
+        fill.max.y - captures.pixels_per_px,
     );
     let mut colours = pixels_in(interior).map(|(x, y)| color_at(&captures.shown, x, y));
     let first = colours
@@ -1899,6 +1917,19 @@ fn world_tooltip_shadow_draws_between_body_and_host() -> Result<(), String> {
 
 fn world_tooltip_shadow_draws_between_body_and_host_under_oit() -> Result<(), String> {
     tooltip_shadow_case(TooltipSpace::World, CaptureTransparency::Stable)
+}
+
+fn world_tooltip_shadow_darkens_the_panel_at_reading_scale() -> Result<(), String> {
+    let captures = capture_tooltip_shadow(
+        TooltipSpace::World,
+        ShadowFraming::ReadingScale,
+        CaptureTransparency::Stable,
+    )?;
+    let check = shadow_band_darkens_host(&captures);
+    if check.is_err() {
+        dump_shadow_captures(&captures)?;
+    }
+    check
 }
 
 fn screen_tooltip_shadow_draws_between_body_and_host() -> Result<(), String> {
@@ -4097,6 +4128,10 @@ fn world_panel_words_match_drawn_pixels() -> Result<(), String> {
         DrawnCase {
             name: "world_tooltip_shadow_draws_between_body_and_host_under_oit",
             run:  world_tooltip_shadow_draws_between_body_and_host_under_oit,
+        },
+        DrawnCase {
+            name: "world_tooltip_shadow_darkens_the_panel_at_reading_scale",
+            run:  world_tooltip_shadow_darkens_the_panel_at_reading_scale,
         },
         DrawnCase {
             name: "screen_tooltip_shadow_draws_between_body_and_host",

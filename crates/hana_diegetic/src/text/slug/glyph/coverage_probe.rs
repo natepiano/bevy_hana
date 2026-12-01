@@ -1363,9 +1363,9 @@ fn center_dilation_bounds_corner_wing() {
 #[test]
 fn shader_mirror_matches_wesl() {
     const SHADER: &str = include_str!("../../../render/analytic_paths/analytic_path.wesl");
-    // The merge combines relative depth slack with display compensation.
-    // Display compensation changes fragment RGB after the shader computes coverage.
-    const EXPECTED_SHADER_FNV1A: u64 = 0x8edc_7cf3_5f96_1862;
+    // The edge-on fade scales glyph coverage after the mirrored math. The
+    // probe models a face-on view, where that fade is 1.
+    const EXPECTED_SHADER_FNV1A: u64 = 0x2775_2db2_66ea_a452;
     let actual = fnv1a_64(SHADER.as_bytes());
     assert_eq!(
         actual,

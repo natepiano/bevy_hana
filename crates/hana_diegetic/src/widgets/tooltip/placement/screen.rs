@@ -1789,7 +1789,7 @@ mod tests {
         let timer = bevy::prelude::Timer::new(std::time::Duration::ZERO, TimerMode::Once);
         app.world_mut()
             .entity_mut(controller)
-            .insert(crate::widgets::tooltip::declaration::TooltipPhase::WaitingToShow(timer));
+            .insert(TooltipPhase::WaitingToShow(timer));
         app.update();
         let placement = app
             .world()
@@ -1799,9 +1799,8 @@ mod tests {
         assert_eq!(placement.attachment.source_anchor(), Anchor::BottomCenter);
         assert_eq!(placement.attachment.target_anchor(), Anchor::TopCenter);
         assert!(matches!(
-            app.world()
-                .get::<crate::widgets::tooltip::declaration::TooltipPhase>(controller),
-            Some(crate::widgets::tooltip::declaration::TooltipPhase::Visible),
+            app.world().get::<TooltipPhase>(controller),
+            Some(TooltipPhase::Visible),
         ));
     }
 
@@ -1860,7 +1859,7 @@ mod tests {
             .width();
         app.world_mut()
             .entity_mut(controller)
-            .insert(crate::widgets::tooltip::declaration::TooltipPhase::Visible);
+            .insert(TooltipPhase::Visible);
         crate::test_support::tooltip_hover::hover(&mut app, target);
         let moved = PanelScreenBounds::new(Vec2::new(180.0, 130.0), Vec2::new(40.0, 20.0))
             .expect("moved bounds");

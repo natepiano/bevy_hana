@@ -12,6 +12,7 @@ import bevy_pbr::render::{
     mesh_bindings::mesh,
     mesh_functions,
     mesh_view_bindings::view,
+    pbr_functions::calculate_view,
     view_transformations::position_world_to_clip,
 };
 @if(PREPASS_PIPELINE)
@@ -162,11 +163,7 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
     // Reject a hidden back before text fitting, margin expansion, or rasterization.
     if face_x < 0.0 {
         let normal = (run.transform * vec4<f32>(0.0, 0.0, -1.0, 0.0)).xyz;
-        let toward_eye = select(
-            view.world_position - run.transform[3].xyz,
-            view.world_from_view[2].xyz,
-            view.clip_from_view[3][3] == 1.0,
-        );
+        let toward_eye = calculate_view(run.transform[3], view.clip_from_view[3][3] == 1.0);
         if dot(normal, toward_eye) <= 0.0 {
             out.clip_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
             return out;
