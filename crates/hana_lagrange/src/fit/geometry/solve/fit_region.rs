@@ -1,5 +1,5 @@
 use bevy::prelude::Vec2;
-use bevy::prelude::warn;
+use bevy::prelude::debug;
 
 use super::fit_solution::FitError;
 use super::focus;
@@ -50,7 +50,7 @@ impl FitRegion {
         if region.width_fraction() < MIN_FIT_REGION_FRACTION
             || region.height_fraction() < MIN_FIT_REGION_FRACTION
         {
-            warn!(
+            debug!(
                 "calculate_fit: viewport insets {insets:?} leave too little of the {size} viewport; framing the whole viewport"
             );
             return Ok(Self::FULL_VIEWPORT);

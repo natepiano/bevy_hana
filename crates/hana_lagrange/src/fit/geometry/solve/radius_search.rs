@@ -9,7 +9,6 @@ use bevy::prelude::Transform;
 use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
 use bevy::prelude::debug;
-use bevy::prelude::warn;
 use hana_kana::Position;
 
 use super::fit_region::FitRegion;
@@ -98,7 +97,7 @@ pub(in crate::fit) fn calculate_fit(
         reason = "clamp returns input unchanged when in bounds — bitwise identical"
     )]
     if clamped_margin != margin {
-        warn!(
+        debug!(
             "calculate_fit: clamped margin from {margin} to {clamped_margin} (expected [{MIN_MARGIN}, {MAX_MARGIN}])"
         );
     }
@@ -257,7 +256,7 @@ fn binary_search_for_fit(
     }
 
     if !converged {
-        warn!(
+        debug!(
             "Binary search did not converge in {MAX_ITERATIONS} iterations. Using best radius {best_radius:.1}"
         );
     }

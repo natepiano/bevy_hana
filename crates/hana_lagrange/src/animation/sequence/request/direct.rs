@@ -119,7 +119,9 @@ pub(in crate::animation) fn prepare_direct_camera_sequences(
                 }
             },
             Err(error) => {
-                warn!(camera = ?camera, error = ?error, "camera sequence preparation rejected captured state");
+                warn!(
+                    camera = ?camera, error = ?error, "camera sequence preparation rejected captured state"
+                );
                 if !journey_current {
                     commands
                         .entity(camera)

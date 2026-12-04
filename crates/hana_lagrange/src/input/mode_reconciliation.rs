@@ -12,7 +12,7 @@ use bevy::prelude::PreUpdate;
 use bevy::prelude::With;
 use bevy::prelude::Without;
 use bevy::prelude::World;
-use bevy::prelude::warn;
+use bevy::prelude::debug;
 use bevy_enhanced_input::prelude::Actions;
 
 use super::BindingsError;
@@ -309,7 +309,7 @@ fn restore_last_valid_input_mode<K: RuntimeInputModeKind>(
 ) where
     InputMode<K>: Clone,
 {
-    warn!(
+    debug!(
         "failed to build {} input mode for {:?}: {error}",
         K::NAME,
         reconciliation.camera

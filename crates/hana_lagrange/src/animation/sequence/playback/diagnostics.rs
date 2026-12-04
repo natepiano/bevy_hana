@@ -89,9 +89,15 @@ pub(super) fn report_camera_evaluation_failure(
             SequenceEasingError::MappingNotBoundedMonotonic
         ))
     ) {
-        warn!(camera = ?camera, source = ?source, error = ?error, "camera retained evaluation held the prior pose; a single-stage scope accepts overshoot or reversal");
+        warn!(
+            camera = ?camera, source = ?source, error = ?error,
+            "camera retained evaluation held the prior pose; a single-stage scope accepts overshoot or reversal"
+        );
     } else {
-        warn!(camera = ?camera, source = ?source, error = ?error, "camera retained evaluation held the prior pose");
+        warn!(
+            camera = ?camera, source = ?source, error = ?error,
+            "camera retained evaluation held the prior pose"
+        );
     }
 }
 

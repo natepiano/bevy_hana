@@ -235,11 +235,16 @@ pub(super) fn apply_camera_sequence_update(
             match update {
                 Ok(SequenceSeekResponse::Sought(update)) => update,
                 Ok(SequenceSeekResponse::Rejected(owner)) => {
-                    warn!(camera = ?camera, owner = ?owner, "native camera completion was rejected after interruption");
+                    warn!(
+                        camera = ?camera, owner = ?owner,
+                        "native camera completion was rejected after interruption"
+                    );
                     SequenceUpdate::NoTraversal
                 },
                 Err(error) => {
-                    warn!(camera = ?camera, error = ?error, "native camera completion movement was invalid");
+                    warn!(
+                        camera = ?camera, error = ?error, "native camera completion movement was invalid"
+                    );
                     SequenceUpdate::NoTraversal
                 },
             }
@@ -272,7 +277,10 @@ pub(super) fn apply_camera_sequence_update(
                     },
                     SequenceMovementApplication::Moved(update) => update,
                     SequenceMovementApplication::Invalid(error) => {
-                        warn!(camera = ?camera, owner = ?owner, error = ?error, "camera movement contradicted local playback and was not applied");
+                        warn!(
+                            camera = ?camera, owner = ?owner, error = ?error,
+                            "camera movement contradicted local playback and was not applied"
+                        );
                         SequenceUpdate::NoTraversal
                     },
                 }

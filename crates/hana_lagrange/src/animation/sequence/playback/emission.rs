@@ -13,6 +13,7 @@ use super::DriverEpisode;
 use super::camera_journey_matches;
 use super::camera_lifecycle_owner_and_direction;
 use super::ledger;
+use super::ledger::CameraBoundaryRecord;
 use super::ledger::CameraMoveBoundary;
 use crate::animation::events::AnimationBegin;
 use crate::animation::events::AnimationEnd;
@@ -181,7 +182,9 @@ pub(super) fn emit_camera_boundaries(
     let mut ordinals = traversal.boundaries().peekable();
     while let Some(ordinal) = ordinals.next() {
         let Some(record) = retained.boundary_ledger.records.get(ordinal) else {
-            warn!(camera = ?camera, ordinal, "camera traversal referenced no retained boundary record");
+            warn!(
+                camera = ?camera, ordinal, "camera traversal referenced no retained boundary record"
+            );
             continue;
         };
         if matches!(owner, SequenceOwner::Driver(_))
@@ -204,40 +207,20 @@ pub(super) fn emit_camera_boundaries(
             | CameraMoveBoundary::End { stage_ordinal, .. } => stage_ordinal,
         };
         let Some(camera_move) = sequence.moves().get(stage_ordinal).cloned() else {
-            warn!(camera = ?camera, stage_ordinal, "camera traversal referenced no authored move");
+            warn!(
+                camera = ?camera, stage_ordinal, "camera traversal referenced no authored move"
+            );
             continue;
         };
-        let begins = matches!(
-            (record.boundary, direction),
-            (
-                CameraMoveBoundary::Begin { .. },
-                hana_kana::SequenceDirection::Forward
-            ) | (
-                CameraMoveBoundary::End { .. },
-                hana_kana::SequenceDirection::Backward
-            )
+        emit_camera_move_boundary(
+            commands,
+            camera,
+            sequence,
+            record,
+            owner,
+            direction,
+            camera_move,
         );
-        if begins {
-            commands.trigger(CameraMoveBegin {
-                camera,
-                stage_id: ledger::stage_id_from_boundary(record.boundary),
-                owner,
-                direction,
-                camera_move,
-                boundary_elapsed: record.boundary_elapsed,
-                timing: CameraEventTiming::new(record.position, sequence.total()),
-            });
-        } else {
-            commands.trigger(CameraMoveEnd {
-                camera,
-                stage_id: ledger::stage_id_from_boundary(record.boundary),
-                owner,
-                direction,
-                camera_move,
-                boundary_elapsed: record.boundary_elapsed,
-                timing: CameraEventTiming::new(record.position, sequence.total()),
-            });
-        }
 
         let boundary_lifecycle =
             camera_boundary_lifecycle(record.boundary, direction, sequence.moves().len());
@@ -270,6 +253,44 @@ pub(super) fn emit_camera_boundaries(
                 };
             }
         }
+    }
+}
+
+fn emit_camera_move_boundary(
+    commands: &mut Commands,
+    camera: Entity,
+    sequence: &CameraSequence,
+    record: &CameraBoundaryRecord,
+    owner: SequenceOwner,
+    direction: SequenceDirection,
+    camera_move: CameraMove,
+) {
+    let stage_id = ledger::stage_id_from_boundary(record.boundary);
+    let timing = CameraEventTiming::new(record.position, sequence.total());
+    if matches!(
+        (record.boundary, direction),
+        (CameraMoveBoundary::Begin { .. }, SequenceDirection::Forward)
+            | (CameraMoveBoundary::End { .. }, SequenceDirection::Backward)
+    ) {
+        commands.trigger(CameraMoveBegin {
+            camera,
+            stage_id,
+            owner,
+            direction,
+            camera_move,
+            boundary_elapsed: record.boundary_elapsed,
+            timing,
+        });
+    } else {
+        commands.trigger(CameraMoveEnd {
+            camera,
+            stage_id,
+            owner,
+            direction,
+            camera_move,
+            boundary_elapsed: record.boundary_elapsed,
+            timing,
+        });
     }
 }
 
