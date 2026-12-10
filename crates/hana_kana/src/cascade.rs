@@ -780,6 +780,36 @@ mod tests {
     }
 
     #[test]
+    fn first_update_publishes_cascade_before_readers() {
+        let mut app = test_app();
+        let root = app.world_mut().spawn(Cascade::Override(TestValue(1))).id();
+        let child = app
+            .world_mut()
+            .spawn((Cascade::<TestValue>::Inherit, CascadeFrom::new(root)))
+            .id();
+        app.world_mut().flush();
+        app.add_systems(
+            Update,
+            (
+                (move |mut commands: Commands| {
+                    commands
+                        .entity(root)
+                        .insert(Cascade::Override(TestValue(2)));
+                })
+                .before(CascadeSet::Propagate),
+                (move |values: Query<&Resolved<TestValue>>| {
+                    assert_eq!(
+                        values.get(child).ok().map(Resolved::value),
+                        Some(&TestValue(2))
+                    );
+                })
+                .after(CascadeSet::Propagate),
+            ),
+        );
+        app.update();
+    }
+
+    #[test]
     fn pure_cascade_resolution_preserves_existing_api() {
         let layers = [Cascade::Inherit, Cascade::Override(2), Cascade::Override(1)];
 
