@@ -15,9 +15,9 @@ version.workspace    = true
 workspace = true
 
 [features]
-default = []
-render  = ["dep:bevy_render"]
-test    = []
+default      = []
+render       = ["dep:bevy_render"]
+test-support = []
 
 [dependencies]
 bevy_app.workspace        = true
@@ -31,7 +31,7 @@ serde                     = { workspace = true }
 thiserror.workspace       = true
 
 [dev-dependencies]
-hana_metrics = { workspace = true, features = ["test"] }
+hana_metrics = { workspace = true, features = ["test-support"] }
 serde_json   = { workspace = true }
 
 [[test]]

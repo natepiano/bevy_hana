@@ -57,7 +57,7 @@ pub struct LiveDisplayDevices(Vec<Entity>);
 
 impl LiveDisplayDevices {
     /// Builds one exact monitor-to-device association for downstream regression tests.
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn single_device_for_test(device: Entity) -> Self { Self(vec![device]) }
 

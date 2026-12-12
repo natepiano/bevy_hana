@@ -1,7 +1,7 @@
 //! Installed monitor topology and raw lifetime events.
 
 use std::collections::HashMap;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
@@ -20,7 +20,7 @@ use bevy::prelude::ReflectEvent;
 use bevy::prelude::ReflectResource;
 use bevy::prelude::RemovedComponents;
 use bevy::prelude::Res;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use bevy::prelude::ResMut;
 use bevy::prelude::Resource;
 use bevy::prelude::UVec2;
@@ -48,9 +48,9 @@ use super::identity::DisplayIdentity;
 use super::identity::DisplayIdentityEvidence;
 use super::identity::MonitorConfiguration;
 use super::identity::MonitorConfigurationState;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use super::identity::MonitorIdentificationError;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use super::identity::QualifiedEvidence;
 #[cfg(feature = "monitor-probe")]
 use super::monitor_probe;
@@ -356,7 +356,7 @@ impl Monitors {
     }
 
     /// Builds an installed monitor topology for downstream regression tests.
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn from_test_monitors(
         monitors: impl IntoIterator<Item = (Entity, MonitorDescriptor)>,
@@ -367,7 +367,7 @@ impl Monitors {
     }
 
     /// Builds a regression topology with explicit platform product-name evidence.
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn from_test_monitors_with_product_names(
         monitors: impl IntoIterator<Item = (Entity, MonitorDescriptor, DisplayProductName)>,
@@ -387,7 +387,7 @@ impl Monitors {
     }
 
     /// Builds a regression topology with explicit EDID image dimensions.
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn from_test_monitors_with_physical_sizes(
         monitors: impl IntoIterator<Item = (Entity, MonitorDescriptor, DisplayPhysicalSize)>,
@@ -426,7 +426,7 @@ pub(crate) struct DisplayDeviceEvidence {
 }
 
 impl DisplayDeviceEvidence {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(
         clippy::missing_const_for_fn,
         reason = "`platform_device_handle` is a `const fn` only on Windows"
@@ -479,7 +479,7 @@ pub(super) struct MonitorChanges {
     pub(super) evidence_changed: Vec<InstalledMonitor>,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TopologyProducerActivity {
     pub topology_scans:       usize,
@@ -490,7 +490,7 @@ pub(super) struct TopologyProducerActivity {
     pub evidence_loads:       usize,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default, Resource)]
 pub(crate) struct InjectedMonitorEvidence {
     evidence:        HashMap<Entity, Result<Vec<u8>, MonitorIdentificationError>>,
@@ -508,7 +508,7 @@ pub(crate) struct InjectedMonitorEvidence {
     activity:        TopologyProducerActivity,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 impl InjectedMonitorEvidence {
     #[cfg(test)]
     pub(crate) fn identified(entity: Entity, evidence: &'static [u8]) -> Self {
@@ -570,13 +570,13 @@ impl InjectedMonitorEvidence {
     }
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default, Resource)]
 pub(crate) struct InjectedWinitMonitorOrder {
     entities: Vec<Entity>,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 impl InjectedWinitMonitorOrder {
     #[cfg(test)]
     pub(crate) fn single(entity: Entity) -> Self {
@@ -663,10 +663,12 @@ fn installed_topology_changed(previous: &Monitors, rebuilt: &Monitors) -> bool {
 fn assign_cached_monitor_order(
     scanned: &mut [ScannedMonitor],
     winit_monitors: &WinitMonitors,
-    #[cfg(any(test, feature = "test"))] mut injected_evidence: Option<&mut InjectedMonitorEvidence>,
-    #[cfg(any(test, feature = "test"))] injected_order: Option<&InjectedWinitMonitorOrder>,
+    #[cfg(any(test, feature = "test-support"))] mut injected_evidence: Option<
+        &mut InjectedMonitorEvidence,
+    >,
+    #[cfg(any(test, feature = "test-support"))] injected_order: Option<&InjectedWinitMonitorOrder>,
 ) {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(injected_order) = injected_order {
         for monitor in &mut *scanned {
             if let Some(injected_evidence) = injected_evidence.as_deref_mut() {
@@ -683,7 +685,7 @@ fn assign_cached_monitor_order(
 
     let cached_handles: Vec<_> = (0..).map_while(|index| winit_monitors.nth(index)).collect();
     for monitor in &mut *scanned {
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(injected_evidence) = injected_evidence.as_deref_mut() {
             injected_evidence.activity.cached_order_lookups += 1;
         }
@@ -720,7 +722,9 @@ fn display_evidence(
     monitor: &ScannedMonitor,
     configuration: MonitorConfigurationState,
     platform: Platform,
-    #[cfg(any(test, feature = "test"))] injected_evidence: Option<&mut InjectedMonitorEvidence>,
+    #[cfg(any(test, feature = "test-support"))] injected_evidence: Option<
+        &mut InjectedMonitorEvidence,
+    >,
 ) -> (DisplayDeviceEvidence, DisplayIdentity, DisplayPhysicalSize) {
     let unavailable = |attachment| {
         (
@@ -735,7 +739,7 @@ fn display_evidence(
             DisplayPhysicalSize::NotReported,
         )
     };
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(injected_evidence) = injected_evidence {
         return scripted_display_evidence(monitor, platform, injected_evidence);
     }
@@ -769,7 +773,7 @@ fn display_evidence(
     )
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 fn scripted_display_evidence(
     monitor: &ScannedMonitor,
     platform: Platform,
@@ -835,9 +839,9 @@ fn scripted_display_evidence(
 fn display_product_name(
     monitor: &ScannedMonitor,
     platform: Platform,
-    #[cfg(any(test, feature = "test"))] injected_evidence: Option<&InjectedMonitorEvidence>,
+    #[cfg(any(test, feature = "test-support"))] injected_evidence: Option<&InjectedMonitorEvidence>,
 ) -> DisplayProductName {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(injected_evidence) = injected_evidence {
         return injected_evidence
             .product_names
@@ -858,17 +862,19 @@ fn build_monitors(
     winit_monitors: &WinitMonitors,
     configuration: MonitorConfigurationState,
     platform: Platform,
-    #[cfg(any(test, feature = "test"))] mut injected_evidence: Option<&mut InjectedMonitorEvidence>,
-    #[cfg(any(test, feature = "test"))] injected_order: Option<&InjectedWinitMonitorOrder>,
+    #[cfg(any(test, feature = "test-support"))] mut injected_evidence: Option<
+        &mut InjectedMonitorEvidence,
+    >,
+    #[cfg(any(test, feature = "test-support"))] injected_order: Option<&InjectedWinitMonitorOrder>,
 ) -> Monitors {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(injected_evidence) = injected_evidence.as_deref_mut() {
         injected_evidence.activity.topology_scans += 1;
     }
 
     let mut scanned = Vec::new();
     for (entity, monitor) in monitors.iter() {
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(injected_evidence) = injected_evidence.as_deref_mut() {
             injected_evidence.activity.component_reads += 1;
         }
@@ -886,9 +892,9 @@ fn build_monitors(
     assign_cached_monitor_order(
         &mut scanned,
         winit_monitors,
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_evidence.as_deref_mut(),
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_order,
     );
 
@@ -899,7 +905,7 @@ fn build_monitors(
                 monitor,
                 configuration,
                 platform,
-                #[cfg(any(test, feature = "test"))]
+                #[cfg(any(test, feature = "test-support"))]
                 injected_evidence.as_deref_mut(),
             );
             (monitor.entity, evidence)
@@ -915,14 +921,14 @@ fn build_monitors(
                         &monitor,
                         configuration,
                         platform,
-                        #[cfg(any(test, feature = "test"))]
+                        #[cfg(any(test, feature = "test-support"))]
                         None,
                     )
                 });
             let product_name = display_product_name(
                 &monitor,
                 platform,
-                #[cfg(any(test, feature = "test"))]
+                #[cfg(any(test, feature = "test-support"))]
                 injected_evidence.as_deref(),
             );
             InstalledMonitor {
@@ -997,10 +1003,12 @@ pub(super) fn init_monitors(
     configuration: Res<MonitorConfiguration>,
     platform: Res<Platform>,
     #[cfg(feature = "monitor-probe")] frame_count: Res<FrameCount>,
-    #[cfg(any(test, feature = "test"))] mut injected_evidence: Option<
+    #[cfg(any(test, feature = "test-support"))] mut injected_evidence: Option<
         ResMut<InjectedMonitorEvidence>,
     >,
-    #[cfg(any(test, feature = "test"))] injected_order: Option<Res<InjectedWinitMonitorOrder>>,
+    #[cfg(any(test, feature = "test-support"))] injected_order: Option<
+        Res<InjectedWinitMonitorOrder>,
+    >,
     _: NonSendMarker,
 ) {
     let configuration = configuration.state();
@@ -1009,9 +1017,9 @@ pub(super) fn init_monitors(
         &winit_monitors,
         configuration,
         *platform,
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_evidence.as_deref_mut(),
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_order.as_deref(),
     );
     debug!("[init_monitors] Found {} monitors", rebuilt.iter().len());
@@ -1050,10 +1058,12 @@ pub(super) fn update_monitors(
     configuration: Res<MonitorConfiguration>,
     platform: Res<Platform>,
     #[cfg(feature = "monitor-probe")] frame_count: Res<FrameCount>,
-    #[cfg(any(test, feature = "test"))] mut injected_evidence: Option<
+    #[cfg(any(test, feature = "test-support"))] mut injected_evidence: Option<
         ResMut<InjectedMonitorEvidence>,
     >,
-    #[cfg(any(test, feature = "test"))] injected_order: Option<Res<InjectedWinitMonitorOrder>>,
+    #[cfg(any(test, feature = "test-support"))] injected_order: Option<
+        Res<InjectedWinitMonitorOrder>,
+    >,
     _: NonSendMarker,
 ) {
     let configuration_changed = configuration.is_changed();
@@ -1069,9 +1079,9 @@ pub(super) fn update_monitors(
         &winit_monitors,
         configuration,
         *platform,
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_evidence.as_deref_mut(),
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         injected_order.as_deref(),
     );
     if !installed_topology_changed(&previous, &rebuilt) {

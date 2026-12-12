@@ -36,7 +36,7 @@
 mod constants;
 mod deadline;
 mod display_endpoint;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 mod display_test_adapter;
 mod driver;
 #[cfg(test)]
@@ -87,17 +87,17 @@ use bevy::prelude::With;
 use bevy::prelude::debug;
 use bevy::window::PrimaryWindow;
 pub use display_endpoint::DisplayEndpointPart;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestAdapter;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestAdapterInstallation;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestDescriptor;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestDeviceKey;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestEnumeration;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use display_test_adapter::DisplayTestReporterLookup;
 use driver::WindowDriverId;
 use driver::WindowEndpointDriver;
@@ -265,7 +265,7 @@ impl WindowManagerPlugin {
     }
 }
 
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 impl WindowManagerPlugin {
     /// Create a plugin with a custom state file path for an in-process fixture.
     ///
@@ -282,10 +282,10 @@ impl WindowManagerPlugin {
 /// Pins the fixture [`Platform`] before [`ConfiguredWindowManagerPlugin`] builds.
 ///
 /// Created by [`WindowManagerPlugin::with_path_for_test`].
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 pub struct FixturePlatformPlugin;
 
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 impl Plugin for FixturePlatformPlugin {
     fn build(&self, app: &mut App) { app.insert_resource(Platform::FIXTURE); }
 }
@@ -368,7 +368,7 @@ impl ConfiguredWindowManagerPlugin {
 /// [`WindowManagerPlugin::with_path_for_test`], pin the resource before adding the plugin,
 /// because [`Platform::detect`] reads the environment and would otherwise make one test
 /// exercise different branches on different hosts.
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 fn configured_platform(app: &App) -> Platform {
     app.world()
         .get_resource::<Platform>()
@@ -377,7 +377,7 @@ fn configured_platform(app: &App) -> Platform {
 }
 
 /// The platform this plugin build configures for.
-#[cfg(not(any(test, feature = "test")))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn configured_platform(_: &App) -> Platform { Platform::detect() }
 
 impl Plugin for ConfiguredWindowManagerPlugin {

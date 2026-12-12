@@ -1,5 +1,5 @@
 //! Verifies that display injection requires explicit [`DisplayTestAdapter`] installation.
-#![cfg(feature = "test")]
+#![cfg(feature = "test-support")]
 
 use bevy::prelude::App;
 use hana_clerestory::DisplayEnumerationSource;

@@ -26,7 +26,7 @@ use crate::constants::DRM_CONNECTOR_NAME_SEPARATOR;
 use crate::constants::X11_EDID_PROPERTY_NAME;
 use crate::monitors::DisplayPhysicalSize;
 use crate::monitors::DisplayProductName;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::monitors::identity;
 use crate::monitors::identity::DisplayFingerprint;
 use crate::monitors::identity::DisplayIdentityEvidence;
@@ -40,7 +40,7 @@ use crate::monitors::identity::internal_connector::InternalConnector;
 pub(in crate::monitors) enum QualifiedEvidence {
     InternalConnector(InternalConnector),
     LinuxEdid(EdidIdentityEvidence, DisplayPhysicalSize),
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     Synthetic(Vec<u8>),
 }
 
@@ -50,7 +50,7 @@ impl QualifiedEvidence {
         match self {
             Self::InternalConnector(connector) => connector.as_bytes(),
             Self::LinuxEdid(edid, _) => edid.stable_bytes(),
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(bytes) => bytes,
         }
     }
@@ -66,7 +66,7 @@ impl QualifiedEvidence {
                 serial:              ReportedSerial::PlatformCannotReport,
             },
             Self::LinuxEdid(edid, _) => edid.identity_evidence(fingerprint),
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(_) => identity::synthesized_without_serial(fingerprint),
         }
     }
@@ -75,7 +75,7 @@ impl QualifiedEvidence {
         match self {
             Self::LinuxEdid(_, size) => *size,
             Self::InternalConnector(_) => DisplayPhysicalSize::NotReported,
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(_) => DisplayPhysicalSize::NotReported,
         }
     }

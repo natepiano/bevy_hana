@@ -16,7 +16,7 @@ use bevy_ecs::prelude::SystemSet;
 use hana_kana::ToF64;
 
 use super::ClockOrderCause;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use super::ClockSource;
 use super::EvictionHistory;
 use super::MeasurementError;
@@ -27,7 +27,7 @@ use super::ObservationClock;
 use super::RegisteredMetric;
 use super::lock;
 use crate::ClockOrderError;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use crate::ManualRunClock;
 use crate::MetricDefinition;
 use crate::MetricKind;
@@ -56,7 +56,7 @@ impl Plugin for MetricsPlugin {
             app.add_plugins(DiagnosticsPlugin);
         }
         let clock = ObservationClock::monotonic();
-        #[cfg(feature = "test")]
+        #[cfg(feature = "test-support")]
         let clock = app.world().get_resource::<ManualRunClock>().map_or_else(
             || clock.clone(),
             |manual| ObservationClock {

@@ -6,12 +6,9 @@
 //! any endpoint driver, refuses none of them, and keeps the two promises no kernel reading can
 //! see — a session lease actually filed, and every cleanup verb actually acted on.
 //!
-//! The module lives in the crate rather than under `crates/hana_clerestory/tests/`. That directory
-//! is `#![cfg(feature = "test")]` and the local gate never enables that feature, so a file placed
-//! there runs no test at all. [`DisplayTestAdapter`] and
-//! [`InjectedWinitWindows`](crate::restore::InjectedWinitWindows) are also `cfg(test)`-shaped, and
-//! an in-crate `#[cfg(test)]` module is the only place they and the shipped driver exist at once.
-//! `placement_retry_tests` is the crate's precedent for that placement.
+//! This in-crate test uses [`DisplayTestAdapter`] and the crate-private
+//! [`InjectedWinitWindows`](crate::restore::InjectedWinitWindows). The `test-support` feature
+//! enables the public adapter for integration tests.
 //!
 //! # What the subject has to supply that a hand-written fake would not
 //!

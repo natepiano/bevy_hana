@@ -58,9 +58,9 @@ pub use topology::CurrentMonitorIndex;
 pub(crate) use topology::DisplayDeviceEvidence;
 pub(crate) use topology::DisplayTopologyObservation;
 pub(crate) use topology::EnumeratedDisplayEvidence;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use topology::InjectedMonitorEvidence;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use topology::InjectedWinitMonitorOrder;
 pub use topology::LiveMonitor;
 pub(crate) use topology::MonitorConnected;
@@ -76,9 +76,9 @@ use crate::ClerestoryPreStartupSet;
 use crate::ClerestoryUpdateSet;
 use crate::Platform;
 use crate::constants::MONITOR_DISCOVERY_BACKSTOP;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::display_test_adapter;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::display_test_adapter::DisplayTestAdapterInstallation;
 use crate::reporter;
 use crate::reporter::MonitorReporter;
@@ -88,11 +88,11 @@ pub(crate) struct MonitorPlugin;
 
 impl Plugin for MonitorPlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         let display_enumeration_source = display_enumeration_source_for_test_adapter_installation(
             display_test_adapter::DisplayTestAdapter::installation(app.world()),
         );
-        #[cfg(not(any(test, feature = "test")))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let display_enumeration_source = DisplayEnumerationSource::LiveWinit;
         let configuration = MonitorConfiguration::register(*app.world().resource::<Platform>());
         if let Ok(edid_serial_scheme) = reporter::edid_serial_scheme() {
@@ -149,7 +149,7 @@ impl Plugin for MonitorPlugin {
                     .chain()
                     .in_set(ClerestoryUpdateSet::CurrentMonitor),
             );
-        #[cfg(any(test, feature = "test"))]
+        #[cfg(any(test, feature = "test-support"))]
         display_test_adapter::install_scripted_display_topology(app);
     }
 
@@ -181,7 +181,7 @@ pub enum DisplayEnumerationSource {
     ExplicitAdapterWithoutInjectedSource,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 const fn display_enumeration_source_for_test_adapter_installation(
     display_test_adapter_installation: DisplayTestAdapterInstallation,
 ) -> DisplayEnumerationSource {
@@ -199,7 +199,7 @@ const fn display_enumeration_source_for_test_adapter_installation(
     }
 }
 
-#[cfg(all(feature = "test", not(test)))]
+#[cfg(all(feature = "test-support", not(test)))]
 const _: () = assert!(matches!(
     display_enumeration_source_for_test_adapter_installation(
         display_test_adapter::DisplayTestAdapterInstallation::NotInstalled,

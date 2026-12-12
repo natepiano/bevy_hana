@@ -32,7 +32,7 @@ pub(crate) const FIRST_DUPLICATE_SUFFIX: u32 = 2;
 pub(crate) const MANAGED_WINDOW_NAME_SEPARATOR: &str = "-";
 
 // monitor discovery
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const DISPLAY_TEST_ENUMERATION_FAILURE: &str =
     "the display test adapter failed the scripted enumeration";
 /// Longest the rigging kernel waits before re-enumerating displays when no operating-system

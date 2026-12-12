@@ -11,7 +11,7 @@ pub(super) use configuration::MonitorConfigurationState;
 #[cfg(any(test, not(target_os = "macos")))]
 use hana_rigging::prelude::ReportedId;
 use hana_rigging::prelude::ReportedSerial;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) use native::QualifiedEvidence;
 pub(crate) use native::active_display_detail;
 pub(super) use native::monitor_evidence;
@@ -199,7 +199,7 @@ pub(super) fn classify_display_evidence(
     (evidence.identity_evidence(fingerprint), legacy)
 }
 
-#[cfg(any(test, feature = "test", not(target_os = "macos")))]
+#[cfg(any(test, feature = "test-support", not(target_os = "macos")))]
 const fn synthesized_without_serial(fingerprint: DisplayFingerprint) -> DisplayIdentityEvidence {
     DisplayIdentityEvidence::Synthesized {
         display_fingerprint: fingerprint,

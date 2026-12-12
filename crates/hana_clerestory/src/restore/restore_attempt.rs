@@ -24,7 +24,7 @@ use super::target_position::PreparedPositionMeaning;
 use super::target_position::RestoreDiagnostics;
 use super::target_position::TargetPosition;
 use super::winit_info;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use super::winit_info::InjectedWinitWindows;
 use super::winit_info::NativeMonitorAssociation;
 use super::winit_info::NativeWindowInfo;
@@ -223,14 +223,14 @@ pub(crate) fn prepare_driver_restore_targets(
     mut driver_state: ResMut<WindowRoleDriverState>,
     mut fallback: ResMut<WindowFallbackRecoveryState>,
     _: NonSendMarker,
-    #[cfg(any(test, feature = "test"))] injected_windows: Option<Res<InjectedWinitWindows>>,
+    #[cfg(any(test, feature = "test-support"))] injected_windows: Option<Res<InjectedWinitWindows>>,
 ) {
     for (entity, restore_attempt, window, on_monitor, existing, has_target, retained) in
         &preparations
     {
         let NativeWindowInfo::Measured(native_window_frame) = winit_info::native_window_info(
             entity,
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             injected_windows.as_deref(),
         ) else {
             if has_target {
@@ -242,7 +242,7 @@ pub(crate) fn prepare_driver_restore_targets(
             entity,
             &monitors,
             &winit_monitors,
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             injected_windows.as_deref(),
         );
         let RestoreMonitorObservation::Live(current_monitor) = refresh_restore_monitor_observation(

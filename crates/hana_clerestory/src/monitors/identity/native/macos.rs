@@ -17,7 +17,7 @@ use crate::constants::CORE_GRAPHICS_SUCCESS;
 use crate::constants::MACOS_DISPLAY_UUID_BYTES;
 use crate::monitors::DisplayPhysicalSize;
 use crate::monitors::DisplayProductName;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::monitors::identity;
 use crate::monitors::identity::DisplayFingerprint;
 use crate::monitors::identity::DisplayIdentityEvidence;
@@ -26,7 +26,7 @@ use crate::monitors::identity::MonitorIdentificationError;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(in crate::monitors) enum QualifiedEvidence {
     MacOsDisplayUuid(MacOsDisplayUuid),
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     Synthetic(Vec<u8>),
 }
 
@@ -46,7 +46,7 @@ impl QualifiedEvidence {
     pub(in crate::monitors::identity) fn stable_bytes(&self) -> &[u8] {
         match self {
             Self::MacOsDisplayUuid(uuid) => uuid.as_bytes(),
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(bytes) => bytes,
         }
     }
@@ -61,7 +61,7 @@ impl QualifiedEvidence {
                 display_fingerprint: fingerprint,
                 serial:              ReportedSerial::PlatformCannotReport,
             },
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(_) => identity::synthesized_without_serial(fingerprint),
         }
     }

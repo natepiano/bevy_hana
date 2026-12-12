@@ -24,7 +24,7 @@ pub use metrics_plugin::MetricsSystems;
 pub use metrics_plugin::describe_diagnostic;
 pub(crate) use metrics_plugin::drain_metric;
 pub use metrics_plugin::register_metric;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use observation_clock::ClockSource;
 pub use observation_clock::ObservationClock;
 pub(crate) use registered_metric::EffectiveEpoch;

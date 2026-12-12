@@ -1,12 +1,12 @@
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashMap;
 
 use bevy::prelude::Component;
 use bevy::prelude::Entity;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use bevy::prelude::Resource;
 use bevy::prelude::UVec2;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use bevy::prelude::World;
 use bevy::winit::WINIT_WINDOWS;
 use bevy::winit::WinitMonitors;
@@ -42,14 +42,14 @@ pub(super) enum NativeWindowInfo {
     AwaitingNativeWindow,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default, Resource)]
 pub(crate) struct InjectedWinitWindows {
     physical_decorations: HashMap<Entity, UVec2>,
     current_monitors:     HashMap<Entity, Entity>,
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 impl InjectedWinitWindows {
     pub(crate) fn insert(&mut self, entity: Entity, physical_decoration: UVec2) {
         self.physical_decorations
@@ -68,7 +68,7 @@ impl InjectedWinitWindows {
     }
 }
 
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 impl crate::WindowManagerPlugin {
     /// Supply native presence and decoration measurements for one exact window in a test.
     ///
@@ -114,9 +114,9 @@ impl Extend<Entity> for InjectedWinitWindows {
 /// Read winit data for `entity`, awaiting the native window until that exact one exists.
 pub(super) fn native_window_info(
     entity: Entity,
-    #[cfg(any(test, feature = "test"))] injected_windows: Option<&InjectedWinitWindows>,
+    #[cfg(any(test, feature = "test-support"))] injected_windows: Option<&InjectedWinitWindows>,
 ) -> NativeWindowInfo {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(windows) = injected_windows
         && let NativeWindowInfo::Measured(frame) = windows.info(entity)
     {
@@ -152,9 +152,9 @@ pub(super) fn native_monitor_association(
     entity: Entity,
     monitors: &Monitors,
     winit_monitors: &WinitMonitors,
-    #[cfg(any(test, feature = "test"))] injected_windows: Option<&InjectedWinitWindows>,
+    #[cfg(any(test, feature = "test-support"))] injected_windows: Option<&InjectedWinitWindows>,
 ) -> NativeMonitorAssociation {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(windows) = injected_windows
         && windows.physical_decorations.contains_key(&entity)
     {
@@ -192,12 +192,12 @@ pub(super) fn native_monitor_association(
 
 pub(super) fn native_window_exists(
     entity: Entity,
-    #[cfg(any(test, feature = "test"))] injected_windows: Option<&InjectedWinitWindows>,
+    #[cfg(any(test, feature = "test-support"))] injected_windows: Option<&InjectedWinitWindows>,
 ) -> bool {
     matches!(
         native_window_info(
             entity,
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             injected_windows,
         ),
         NativeWindowInfo::Measured(_)

@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::Resource;
 
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use super::lock;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 use crate::ManualRunClock;
 use crate::RunOffset;
 
@@ -20,7 +20,7 @@ pub struct ObservationClock {
 #[derive(Clone)]
 pub(super) enum ClockSource {
     Monotonic,
-    #[cfg(feature = "test")]
+    #[cfg(feature = "test-support")]
     Manual(ManualRunClock),
 }
 
@@ -37,7 +37,7 @@ impl ObservationClock {
     pub fn now(&self) -> RunOffset {
         RunOffset::new(match &self.source {
             ClockSource::Monotonic => self.origin.elapsed(),
-            #[cfg(feature = "test")]
+            #[cfg(feature = "test-support")]
             ClockSource::Manual(clock) => *lock(&clock.elapsed),
         })
     }

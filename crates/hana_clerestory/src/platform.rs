@@ -85,7 +85,7 @@ impl Platform {
     /// Consumer fixtures get it through `WindowManagerPlugin::with_path_for_test`.
     /// On a macOS host `detect()` selects the `AppKit` fullscreen sequence, which
     /// waits on a native window a headless fixture never has.
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const FIXTURE: Self = Self::X11;
 
     /// Whether this is the Linux X11 platform.

@@ -13,7 +13,7 @@ mod recording;
 mod render_thread;
 #[cfg(test)]
 mod test_support;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 mod testing;
 mod window;
 
@@ -90,7 +90,7 @@ pub use recording::ObservationExtent;
 pub use recording::RetainedObservation;
 pub use recording::describe_diagnostic;
 pub use recording::register_metric;
-#[cfg(feature = "test")]
+#[cfg(feature = "test-support")]
 pub use testing::ManualRunClock;
 pub use window::Percentile;
 pub use window::SampleWindow;

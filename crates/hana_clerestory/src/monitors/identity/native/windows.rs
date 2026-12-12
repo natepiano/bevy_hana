@@ -49,7 +49,7 @@ use crate::Platform;
 use crate::constants::DISPLAY_CONFIG_ACQUISITION_ATTEMPTS;
 use crate::monitors::DisplayPhysicalSize;
 use crate::monitors::DisplayProductName;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::monitors::identity;
 use crate::monitors::identity::DisplayFingerprint;
 use crate::monitors::identity::DisplayIdentityEvidence;
@@ -61,7 +61,7 @@ use crate::monitors::identity::edid::EdidIdentityEvidence;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(in crate::monitors) enum QualifiedEvidence {
     WindowsEdid(EdidIdentityEvidence, DisplayPhysicalSize),
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     Synthetic(Vec<u8>),
 }
 
@@ -70,7 +70,7 @@ impl QualifiedEvidence {
     pub(in crate::monitors::identity) fn stable_bytes(&self) -> &[u8] {
         match self {
             Self::WindowsEdid(edid, _) => edid.stable_bytes(),
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(bytes) => bytes,
         }
     }
@@ -82,7 +82,7 @@ impl QualifiedEvidence {
     ) -> DisplayIdentityEvidence {
         match self {
             Self::WindowsEdid(edid, _) => edid.identity_evidence(fingerprint),
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(_) => identity::synthesized_without_serial(fingerprint),
         }
     }
@@ -90,7 +90,7 @@ impl QualifiedEvidence {
     pub(in crate::monitors) const fn physical_size(&self) -> DisplayPhysicalSize {
         match self {
             Self::WindowsEdid(_, size) => *size,
-            #[cfg(any(test, feature = "test"))]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic(_) => DisplayPhysicalSize::NotReported,
         }
     }

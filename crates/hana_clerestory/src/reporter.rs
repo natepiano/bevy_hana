@@ -38,9 +38,9 @@
 //! handles, or injected evidence remain `PlatformReportedNothing` on Windows/X11 and
 //! `PlatformHasNoConcept` on macOS/Wayland.
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use bevy::prelude::Entity;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use bevy::prelude::Resource;
 use bevy::prelude::World;
 use bevy::winit::WINIT_WINDOWS;
@@ -68,10 +68,10 @@ use hana_rigging::prelude::ReporterDeferral;
 use hana_rigging::prelude::SchemeName;
 use hana_rigging::prelude::SchemeNameError;
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::constants::DISPLAY_TEST_ENUMERATION_FAILURE;
 use crate::constants::EDID_SERIAL_SCHEME;
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::display_test_adapter::DisplayTestReporterDelivery;
 #[cfg(test)]
 use crate::monitors::DisplayIdentityEvidence;
@@ -99,7 +99,7 @@ impl DeviceReporter for MonitorReporter {
     }
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default, Resource)]
 pub(crate) struct InjectedFreshWinitDisplays {
     pub(crate) entities: Vec<Entity>,
@@ -108,7 +108,7 @@ pub(crate) struct InjectedFreshWinitDisplays {
 /// Build one complete scan from an observed topology, or retain the previous scan while startup
 /// topology is still pending.
 fn display_scan(world: &World) -> DeviceScan {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if matches!(
         crate::display_test_adapter::display_test_reporter_delivery(world),
         DisplayTestReporterDelivery::Fail
@@ -145,7 +145,7 @@ fn fresh_display_evidence(
     world: &World,
     observed: &[EnumeratedDisplayEvidence],
 ) -> Result<Vec<EnumeratedDisplayEvidence>, DeviceAccessError> {
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(injected) = world.get_resource::<InjectedFreshWinitDisplays>() {
         if injected.entities.is_empty() && !observed.is_empty() {
             return Err(discovery_transport_error(
@@ -217,7 +217,7 @@ fn distinct_monitor_handles<Handle: PartialEq>(
     distinct_handles
 }
 
-#[cfg(any(test, feature = "test"))]
+#[cfg(any(test, feature = "test-support"))]
 fn evidence_for_entity(
     entity: Entity,
     observed: &[EnumeratedDisplayEvidence],
