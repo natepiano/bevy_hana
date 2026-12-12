@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::camera::RenderTarget;
+use bevy::core_pipeline::core_3d::Transparent3d;
 use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::prepass::NormalPrepass;
@@ -30,6 +31,8 @@ use bevy::render::erased_render_asset::ErasedRenderAssets;
 use bevy::render::mesh::RenderMesh;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_phase::ViewSortedRenderPhases;
+use bevy::render::render_resource::CachedRenderPipelineId;
 use bevy::render::render_resource::PipelineCache;
 use bevy::render::render_resource::PipelineDescriptor;
 use bevy::render::render_resource::RenderPipelineDescriptor;
@@ -115,6 +118,7 @@ const STRIPPED_PREPASS_KEYS: [MeshPipelineKey; 2] = [
     MeshPipelineKey::DEPTH_PREPASS,
     MeshPipelineKey::DEPTH_PREPASS.union(MeshPipelineKey::NORMAL_PREPASS),
 ];
+const TOOLTIP_CHILD_Z_INDEX: i8 = -1;
 
 /// The transparency mode of one offscreen test camera.
 #[derive(Clone, Copy)]
@@ -195,8 +199,7 @@ fn spawn_panels(app: &mut App, window: Entity, image: &Handle<Image>) -> Result<
     Ok(())
 }
 
-fn spawn_tooltip_host(app: &mut App) -> Result<Entity, String> {
-    let tooltip = Tooltip::new(El::column().size(24.0, 8.0)).show_after(Duration::ZERO);
+fn spawn_tooltip_host(app: &mut App, tooltip: Tooltip) -> Result<Entity, String> {
     let mut tree = LayoutBuilder::with_root(El::column().size(40.0, 24.0).background(Color::WHITE));
     tree.with(
         El::new()
@@ -255,7 +258,7 @@ fn spawn_cameras(app: &mut App, window: Entity) {
     ));
 }
 
-fn diegetic_app() -> Result<App, String> {
+fn start_diegetic_app(tooltip: Tooltip) -> Result<(App, Entity, Entity), String> {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -292,10 +295,14 @@ fn diegetic_app() -> Result<App, String> {
         .add(Image::default());
     spawn_panels(&mut app, window, &image)?;
     spawn_cameras(&mut app, window);
-    let host = spawn_tooltip_host(&mut app)?;
+    let host = spawn_tooltip_host(&mut app, tooltip)?;
     for _ in 0..3 {
         app.update();
     }
+    Ok((app, window, host))
+}
+
+fn focus_tooltip(app: &mut App, window: Entity, host: Entity) -> Result<(), String> {
     let control = app
         .world_mut()
         .run_system_once(move |reader: PanelWidgetReader| {
@@ -307,6 +314,12 @@ fn diegetic_app() -> Result<App, String> {
         window,
         widget: control,
     });
+    Ok(())
+}
+
+fn diegetic_app() -> Result<App, String> {
+    let (mut app, window, host) = start_diegetic_app(shader_test_tooltip())?;
+    focus_tooltip(&mut app, window, host)?;
     let target = app
         .world_mut()
         .resource_mut::<Assets<Image>>()
@@ -341,6 +354,77 @@ fn diegetic_app() -> Result<App, String> {
     }
     hana_shader_testing::wait_for_shaders(&mut app).map_err(|error| error.to_string())?;
     Ok(app)
+}
+
+#[test]
+fn startup_warms_world_tooltip_shadow_pipelines() -> Result<(), String> {
+    check_world_tooltip_shadow_pipelines(shader_test_tooltip(), false)?;
+    let mut tooltip = shader_test_tooltip();
+    tooltip.with(
+        El::new()
+            .size(4.0, 4.0)
+            .background(Color::WHITE)
+            .z_index(TOOLTIP_CHILD_Z_INDEX),
+        |_| {},
+    );
+    check_world_tooltip_shadow_pipelines(tooltip, true)
+}
+
+fn shader_test_tooltip() -> Tooltip {
+    Tooltip::new(El::column().size(24.0, 8.0)).show_after(Duration::ZERO)
+}
+
+fn check_world_tooltip_shadow_pipelines(
+    tooltip: Tooltip,
+    has_nonzero_bias: bool,
+) -> Result<(), String> {
+    let (mut app, window, host) = start_diegetic_app(tooltip)?;
+    let pipeline_count = app
+        .sub_app(RenderApp)
+        .world()
+        .resource::<PipelineCache>()
+        .pipelines()
+        .count();
+
+    focus_tooltip(&mut app, window, host)?;
+    for _ in 0..8 {
+        app.update();
+    }
+    let world = app.sub_app(RenderApp).world();
+    let cache = world.resource::<PipelineCache>();
+    let phases = world.resource::<ViewSortedRenderPhases<Transparent3d>>();
+    let mut transparency_modes = HashSet::new();
+    for pipeline in phases
+        .0
+        .values()
+        .flat_map(|phase| phase.items.values())
+        .map(|item| item.pipeline)
+    {
+        if pipeline == CachedRenderPipelineId::INVALID {
+            continue;
+        }
+        let descriptor = cache.get_render_pipeline_descriptor(pipeline);
+        let Some(fragment) = &descriptor.fragment else {
+            continue;
+        };
+        if definition_enabled(&fragment.shader_defs, "SDF_TOOLTIP_SHADOW") {
+            let depth_stencil = descriptor
+                .depth_stencil
+                .as_ref()
+                .ok_or("tooltip shadow pipeline must have a depth state")?;
+            assert_eq!(depth_stencil.bias.constant != 0, has_nonzero_bias);
+            assert!(
+                pipeline.id() < pipeline_count,
+                "the first world tooltip queued a shadow pipeline after startup: {pipeline:?}",
+            );
+            transparency_modes.insert(definition_enabled(
+                &fragment.shader_defs,
+                "MATERIAL_OIT_ENABLED",
+            ));
+        }
+    }
+    assert_eq!(transparency_modes, HashSet::from([false, true]));
+    Ok(())
 }
 
 fn stripped_prepass_descriptor(

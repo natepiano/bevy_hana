@@ -4,6 +4,7 @@
 //! frame-local pass. Production panel backgrounds, borders, and divider
 //! rectangles render through visible `DiegeticSdfFillBatch` entities.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -18,6 +19,9 @@ use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::system::SystemParam;
 use bevy::image::Image;
 use bevy::light::NotShadowCaster;
+use bevy::material::key::ErasedMaterialKey;
+use bevy::material::key::ErasedMaterialPipelineKey;
+use bevy::material::key::ErasedMeshPipelineKey;
 use bevy::mesh::Indices;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::ExtendedMaterial;
@@ -27,7 +31,11 @@ use bevy::pbr::MaterialExtensionKey;
 use bevy::pbr::MaterialExtensionPipeline;
 use bevy::pbr::MaterialPlugin;
 use bevy::pbr::MeshMaterial3d;
+use bevy::pbr::MeshPipelineKey;
+use bevy::pbr::PreparedMaterial;
 use bevy::pbr::StandardMaterial;
+use bevy::pbr::ViewKeyCache;
+use bevy::pbr::alpha_mode_pipeline_key;
 use bevy::picking::Pickable;
 use bevy::prelude::AlphaMode;
 use bevy::prelude::App;
@@ -45,6 +53,7 @@ use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Mat4;
 use bevy::prelude::Mesh;
 use bevy::prelude::Mesh3d;
+use bevy::prelude::Msaa;
 use bevy::prelude::Or;
 use bevy::prelude::Plugin;
 use bevy::prelude::PostUpdate;
@@ -64,7 +73,17 @@ use bevy::prelude::Vec4;
 use bevy::prelude::Vec4Swizzles;
 use bevy::prelude::Visibility;
 use bevy::prelude::With;
+use bevy::prelude::World;
 use bevy::reflect::TypePath;
+use bevy::render::Extract;
+use bevy::render::ExtractSchedule;
+use bevy::render::GpuResourceAppExt;
+use bevy::render::Render;
+use bevy::render::RenderApp;
+use bevy::render::RenderSystems;
+use bevy::render::erased_render_asset::ErasedRenderAssets;
+use bevy::render::mesh::RenderMesh;
+use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::render_resource::RenderPipelineDescriptor;
@@ -99,6 +118,7 @@ use super::batch_store::MemberFamily;
 use super::batch_store::MemberRecord;
 use super::constants::OIT_PAINT_STEP;
 use super::constants::SDF_AA_PADDING;
+use super::display_compensation::DisplayCompensationTextures;
 #[cfg(test)]
 use super::draw_order;
 use super::draw_order::DrawCommandDepth;
@@ -147,6 +167,7 @@ use crate::render;
 use crate::screen_space::ScreenPixelEdgeSnap;
 use crate::screen_space::WidgetPixelEdgeSnap;
 use crate::widgets::SliderDirection;
+use crate::widgets::Tooltip;
 use crate::widgets::TooltipFor;
 use crate::widgets::TooltipPaintInsideBorder;
 use crate::widgets::VisualOverrideIndex;
@@ -1830,11 +1851,212 @@ impl Plugin for FillBatchPlugin {
                     .before(update_sdf_batch_bounds)
                     .in_set(BatchResourcesReady),
             );
+        if app.get_sub_app(RenderApp).is_some()
+            && let Some(warmup) = prepare_tooltip_shadow_assets(app.world_mut())
+        {
+            app.sub_app_mut(RenderApp)
+                .insert_resource(warmup)
+                .init_resource::<TooltipShadowRanks>()
+                .init_gpu_resource::<WarmedTooltipShadows>()
+                .add_systems(ExtractSchedule, extract_tooltip_shadow_ranks)
+                .add_systems(
+                    Render,
+                    warm_tooltip_shadow_pipelines.in_set(RenderSystems::CreateViews),
+                );
+        }
         #[cfg(test)]
         app.init_resource::<SdfBatchRouteCounts>().add_systems(
             PostUpdate,
             reset_sdf_batch_route_counts.before(route_sdf_batch_records),
         );
+    }
+}
+
+#[derive(Resource)]
+struct TooltipShadowWarmupAssets {
+    mesh:     Handle<Mesh>,
+    material: Handle<SdfExtendedMaterial>,
+    base:     StandardMaterial,
+}
+
+// The assets supply Bevy with the SDF mesh layout and material specialization.
+// No entity uses these assets for drawing.
+fn prepare_tooltip_shadow_assets(world: &mut World) -> Option<TooltipShadowWarmupAssets> {
+    let display_table = world
+        .get_resource::<DisplayCompensationTextures>()?
+        .world
+        .clone();
+    let records = world
+        .resource_mut::<Assets<ShaderBuffer>>()
+        .add(ShaderBuffer::from(vec![SdfRenderRecord::padded()]));
+    let mesh_records = world
+        .resource_mut::<Assets<ShaderBuffer>>()
+        .add(ShaderBuffer::from(padded_sdf_mesh_records(1)));
+    let base = StandardMaterial {
+        unlit: true,
+        ..material::default_panel_material()
+    };
+    let mut material = sdf_batch_material(SdfBatchMaterialInput {
+        key: SdfBatchKey {
+            display_target:         PanelDisplayTarget::World,
+            z_index:                DrawZIndex::default(),
+            z_index_rank:           DrawZIndexRank::default(),
+            batch_family:           DrawBatchFamily::SdfSurface,
+            layers:                 BatchRenderLayers(RenderLayers::default()),
+            shadow:                 VisualShadow::None,
+            contiguous_drawn_run:   ContiguousDrawnRun::default(),
+            pipeline_compatibility: PipelineCompatibility::from(&base),
+            resource_compatibility: ResourceCompatibility::from(&base),
+            transparent_sort:       SdfTransparentSort::OverHost(DrawZIndexRank::default()),
+            batch_sharing:          SdfBatchSharing::AnyPanel,
+        },
+        records: records.clone(),
+        mesh_records,
+        display_table,
+    });
+    // Material preparation needs a storage binding for `material_table`.
+    material.extension.material_table = records;
+    let base = material.base.clone();
+    Some(TooltipShadowWarmupAssets {
+        mesh: world
+            .resource_mut::<Assets<Mesh>>()
+            .add(inert_sdf_batch_mesh(1)),
+        material: world
+            .resource_mut::<Assets<SdfExtendedMaterial>>()
+            .add(material),
+        base,
+    })
+}
+
+#[derive(Resource)]
+struct TooltipShadowRanks {
+    hosts:      HashSet<DrawZIndexRank>,
+    body_limit: usize,
+}
+
+impl Default for TooltipShadowRanks {
+    fn default() -> Self {
+        Self {
+            hosts:      HashSet::from([DrawZIndexRank::default()]),
+            body_limit: 0,
+        }
+    }
+}
+
+#[derive(Default, Resource)]
+struct WarmedTooltipShadows {
+    views:           HashSet<MeshPipelineKey>,
+    host_rank_count: usize,
+    body_rank_limit: usize,
+    pipelines:       HashSet<(MeshPipelineKey, DrawZIndexRank, DrawZIndexRank)>,
+}
+
+fn extract_tooltip_shadow_ranks(
+    panels: Extract<Query<&ComputedDiegeticPanel, Changed<ComputedDiegeticPanel>>>,
+    tooltips: Extract<Query<&Tooltip, Changed<Tooltip>>>,
+    mut ranks: ResMut<TooltipShadowRanks>,
+) {
+    ranks.hosts.extend(
+        panels
+            .iter()
+            .map(|panel| panel.draw_order().deepest_z_index_rank()),
+    );
+    if let Some(limit) = tooltips.iter().map(Tooltip::body_draw_rank_limit).max()
+        && limit > ranks.body_limit
+    {
+        ranks.body_limit = limit;
+    }
+}
+
+// `base_specialize` needs `&mut World` to write Bevy's shared material pipeline cache.
+fn warm_tooltip_shadow_pipelines(world: &mut World) {
+    let view_keys = world.resource::<ViewKeyCache>();
+    let ranks = world.resource::<TooltipShadowRanks>();
+    let warmed = world.resource::<WarmedTooltipShadows>();
+    if view_keys.is_empty()
+        || (warmed.host_rank_count == ranks.hosts.len()
+            && warmed.body_rank_limit == ranks.body_limit
+            && view_keys.values().all(|key| warmed.views.contains(key)))
+    {
+        return;
+    }
+
+    let assets = world.resource::<TooltipShadowWarmupAssets>();
+    let meshes = world.resource::<RenderAssets<RenderMesh>>();
+    let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
+    let (Some(mesh), Some(material)) = (
+        meshes.get(assets.mesh.id()),
+        materials.get(assets.material.id()),
+    ) else {
+        return;
+    };
+    let properties = material.properties.clone();
+    let Some(specialize) = properties.base_specialize else {
+        return;
+    };
+    let layout = mesh.layout.clone();
+    let base_key = properties
+        .mesh_pipeline_key_bits
+        .downcast::<MeshPipelineKey>()
+        | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
+    let view_keys = view_keys.values().copied().collect::<HashSet<_>>();
+    let mesh_keys = view_keys
+        .iter()
+        .map(|&view_key| {
+            view_key
+                | base_key
+                | alpha_mode_pipeline_key(
+                    properties.alpha_mode,
+                    &Msaa::from_samples(view_key.msaa_samples()),
+                )
+        })
+        .collect::<HashSet<_>>();
+    let mut requests = Vec::new();
+    for mesh_key in mesh_keys {
+        for &host_rank in &ranks.hosts {
+            // `StandardMaterialKey` stores the integer part of the sort bias.
+            // `after_earlier_runs` keeps the bias in the same rank.
+            let mut host_key = properties
+                .material_key
+                .to_key::<<SdfExtendedMaterial as AsBindGroup>::Data>();
+            let mut base = assets.base.clone();
+            base.depth_bias = host_rank.screen_tooltip_shadow_depth_bias().get();
+            host_key.base = (&base).into();
+            // `DrawOrder` only counts painted levels. Layout can omit lower
+            // levels, so the body rank can be less than the authored limit.
+            for body_rank in (0..=ranks.body_limit).map(DrawZIndexRank::from) {
+                let signature = (mesh_key, host_rank, body_rank);
+                if warmed.pipelines.contains(&signature) {
+                    continue;
+                }
+                let mut material_key = host_key;
+                material_key.extension.hardware_depth_bias = body_rank.hardware_depth_bias();
+                requests.push((
+                    signature,
+                    ErasedMaterialPipelineKey {
+                        type_id:      TypeId::of::<SdfExtendedMaterial>(),
+                        mesh_key:     ErasedMeshPipelineKey::new(mesh_key),
+                        material_key: ErasedMaterialKey::new(material_key),
+                    },
+                ));
+            }
+        }
+    }
+    let host_rank_count = ranks.hosts.len();
+    let body_rank_limit = ranks.body_limit;
+    {
+        let mut warmed = world.resource_mut::<WarmedTooltipShadows>();
+        warmed.views.extend(view_keys);
+        warmed.host_rank_count = host_rank_count;
+        warmed.body_rank_limit = body_rank_limit;
+        warmed
+            .pipelines
+            .extend(requests.iter().map(|(signature, _)| *signature));
+    }
+    for (_, key) in requests {
+        if let Err(error) = specialize(world, key, &layout, &properties) {
+            bevy::log::error!(%error, "tooltip shadow pipeline warmup failed");
+        }
     }
 }
 

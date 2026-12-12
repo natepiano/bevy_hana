@@ -496,6 +496,19 @@ pub struct LayoutTree {
 }
 
 impl LayoutTree {
+    // Only drawn z-index levels count toward the resolved rank of the root.
+    pub(crate) fn root_draw_rank_limit(&self) -> usize {
+        let Some(root) = self.root.and_then(|index| self.elements.get(index)) else {
+            return 0;
+        };
+        self.elements
+            .iter()
+            .map(|element| element.z_index)
+            .filter(|&z_index| z_index < root.z_index)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
     /// The root's authored sizing, before a panel builder applies its own sizing.
     pub(crate) fn root_sizing(&self) -> (Sizing, Sizing) {
         self.root

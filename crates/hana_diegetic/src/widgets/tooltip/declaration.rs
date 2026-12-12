@@ -447,6 +447,8 @@ impl Tooltip {
 
     pub(super) const fn blueprint(&self) -> &Arc<LayoutTree> { &self.blueprint }
 
+    pub(crate) fn body_draw_rank_limit(&self) -> usize { self.blueprint.root_draw_rank_limit() }
+
     /// Default-styled text follows the source label's drawn world scale.
     pub(super) const fn has_source_label_sized_text(&self) -> bool {
         !self.authoring.unstyled_text.is_empty()

@@ -64,7 +64,6 @@ use super::world_text;
 use crate::cascade;
 use crate::cascade::Brightness;
 use crate::cascade::Cascade;
-use crate::cascade::CascadeSet;
 use crate::cascade::TextAlpha;
 use crate::layout::GlyphRenderMode;
 use crate::layout::GlyphShadowMode;
@@ -138,12 +137,6 @@ impl Plugin for TextRenderPlugin {
         app.add_plugins(cascade::cascade_plugin::<GlyphShadowMode>());
         app.add_plugins(cascade::cascade_plugin::<Lighting>());
         app.add_plugins(cascade::cascade_plugin::<Brightness>());
-        app.configure_sets(
-            PostUpdate,
-            CascadeSet::Propagate
-                .before(MaterialTableAppendReady)
-                .before(BatchAssetWrites),
-        );
         app.add_plugins(cascade::cascade_plugin::<Sidedness>());
         app.add_plugins(PanelTextCascadeBridgePlugin);
         app.add_observer(precompose::release_precompose_rig_layer);
