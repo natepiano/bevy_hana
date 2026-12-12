@@ -1851,6 +1851,15 @@ impl Plugin for FillBatchPlugin {
                     .before(update_sdf_batch_bounds)
                     .in_set(BatchResourcesReady),
             );
+        #[cfg(test)]
+        app.init_resource::<SdfBatchRouteCounts>().add_systems(
+            PostUpdate,
+            reset_sdf_batch_route_counts.before(route_sdf_batch_records),
+        );
+    }
+
+    fn finish(&self, app: &mut App) {
+        // DisplayCompensationPlugin inserts the textures during build.
         if app.get_sub_app(RenderApp).is_some()
             && let Some(warmup) = prepare_tooltip_shadow_assets(app.world_mut())
         {
@@ -1864,11 +1873,6 @@ impl Plugin for FillBatchPlugin {
                     warm_tooltip_shadow_pipelines.in_set(RenderSystems::CreateViews),
                 );
         }
-        #[cfg(test)]
-        app.init_resource::<SdfBatchRouteCounts>().add_systems(
-            PostUpdate,
-            reset_sdf_batch_route_counts.before(route_sdf_batch_records),
-        );
     }
 }
 
