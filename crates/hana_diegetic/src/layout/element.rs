@@ -496,7 +496,8 @@ pub struct LayoutTree {
 }
 
 impl LayoutTree {
-    // Only drawn z-index levels count toward the resolved rank of the root.
+    /// Returns an upper bound for the root's draw rank.
+    /// Each distinct authored z-index below the root can add one rank.
     pub(crate) fn root_draw_rank_limit(&self) -> usize {
         let Some(root) = self.root.and_then(|index| self.elements.get(index)) else {
             return 0;
