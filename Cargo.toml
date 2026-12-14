@@ -183,6 +183,7 @@ thiserror = "2.0.21"
 toml = "1.1.6"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25"
+unicode-segmentation = "1.13"
 ureq = "3.4"
 v4l = "0.14.0"
 windows = "0.62.2"

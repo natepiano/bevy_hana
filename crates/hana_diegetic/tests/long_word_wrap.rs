@@ -14,6 +14,7 @@ use hana_diegetic::LayoutBuilder;
 use hana_diegetic::LayoutTree;
 use hana_diegetic::Mm;
 use hana_diegetic::PanelBuildError;
+use hana_diegetic::RenderCommandKind;
 use hana_diegetic::Sizing;
 use hana_diegetic::Text;
 use hana_diegetic::TextStyle;
@@ -74,22 +75,39 @@ fn spawn_fixed_word_panel(app: &mut App, width_points: f32) -> Result<Entity, Pa
     Ok(entity)
 }
 
-fn laid_out_word_line(
-    computed: &ComputedDiegeticPanel,
-) -> Option<(BoundingBox, BoundingBox, String)> {
-    let layout = computed.layout().solved()?;
+fn assert_word_wrap(app: &mut App, box_width: f32) -> Result<(), String> {
+    let (word_width, line_height) = word_dimensions(app);
+    assert!(word_width > box_width);
+    let panel = spawn_fixed_word_panel(app, box_width).map_err(|error| error.to_string())?;
+    let computed = app
+        .world()
+        .get::<ComputedDiegeticPanel>(panel)
+        .ok_or("computed word panel")?;
+    let bounds = computed
+        .content_bounds()
+        .ok_or("word panel content bounds")?;
+    assert!(bounds.width <= box_width + TOLERANCE);
+    let layout = computed.layout().solved().ok_or("solved word panel")?;
     let fixed_box = layout.computed[FIXED_COLUMN_INDEX].bounds;
-    let lines: Vec<_> = layout
-        .commands
-        .iter()
-        .filter(|command| command.element_idx == WORD_ELEMENT_INDEX)
-        .collect();
-    assert_eq!(lines.len(), 1, "one unbroken word should occupy one line");
-    // The command kind is private to the library, so its Debug view is the
-    // external client's only way to read the laid-out text.
-    let debug = format!("{:?}", lines[0].kind);
-    let text = debug.strip_prefix("Text { text: \"")?.split('"').next()?;
-    Some((fixed_box, lines[0].bounds, text.to_string()))
+    assert!((fixed_box.width - box_width).abs() < TOLERANCE);
+    let mut lines = Vec::new();
+    let mut next_line_y = fixed_box.y;
+    for command in &layout.commands {
+        if command.element_idx == WORD_ELEMENT_INDEX
+            && let RenderCommandKind::Text { text, .. } = &command.kind
+        {
+            let line = command.bounds;
+            assert_line_inside_box(fixed_box, line);
+            assert!((line.y - next_line_y).abs() < TOLERANCE);
+            assert!((line.height - line_height).abs() < TOLERANCE);
+            next_line_y += line_height;
+            lines.push(text.as_str());
+        }
+    }
+    assert!(lines.len() > 1, "expected multiple lines: {lines:?}");
+    assert_eq!(lines.concat(), WORD);
+    assert!((next_line_y - fixed_box.y - fixed_box.height).abs() < TOLERANCE);
+    Ok(())
 }
 
 fn assert_line_inside_box(fixed_box: BoundingBox, line: BoundingBox) {
@@ -110,46 +128,17 @@ fn drawn_lines(computed: &ComputedDiegeticPanel) -> Vec<String> {
     layout
         .commands
         .iter()
-        .filter_map(|command| {
-            // RenderCommandKind is intentionally private to the library. Its
-            // derived Debug view still exposes the emitted text for a client test.
-            let debug = format!("{:?}", command.kind);
-            let text = debug.strip_prefix("Text { text: \"")?;
-            Some(text.split('"').next()?.to_string())
+        .filter_map(|command| match &command.kind {
+            RenderCommandKind::Text { text, .. } => Some(text.clone()),
+            _ => None,
         })
         .collect()
 }
 
 #[test]
-fn oversized_unbroken_word_uses_one_ellipsis_line_inside_fixed_panel() {
-    let panel = DiegeticPanel::world()
-        .size(Mm(PANEL_WIDTH_MM), Fit)
-        .font_unit(Unit::Millimeters)
-        .with_tree(word_tree(Sizing::fixed(PANEL_WIDTH_MM), PANEL_WIDTH_MM))
-        .build();
-    assert!(panel.is_ok());
-    let Ok(panel) = panel else { return };
+fn oversized_unbroken_word_wraps_inside_fixed_panel() -> Result<(), String> {
     let mut app = headless_app();
-    let (word_width, line_height) = word_dimensions(&app);
-    let panel_width = PANEL_WIDTH_MM * Unit::Millimeters.to_points();
-    assert!(word_width > panel_width);
-    let panel = app.world_mut().spawn(panel).id();
-    app.update();
-
-    let computed = app.world().get::<ComputedDiegeticPanel>(panel);
-    assert!(computed.is_some());
-    let Some(computed) = computed else { return };
-    let bounds = computed.content_bounds();
-    assert!(bounds.is_some());
-    let Some(bounds) = bounds else { return };
-    assert!(bounds.width <= panel_width + TOLERANCE);
-    assert!((bounds.height - line_height).abs() < TOLERANCE);
-    let lines = drawn_lines(computed);
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].ends_with('…'),
-        "expected visible ellipsis: {lines:?}"
-    );
+    assert_word_wrap(&mut app, PANEL_WIDTH_MM * Unit::Millimeters.to_points())
 }
 
 #[test]
@@ -178,65 +167,20 @@ fn fit_panel_keeps_whole_unbroken_word_on_one_line() {
 }
 
 #[test]
-fn box_narrower_than_ellipsis_lays_out_no_glyph_and_keeps_line_height() {
+fn word_wrap_keeps_letters_when_ellipsis_is_too_wide() -> Result<(), String> {
     let mut app = headless_app();
     let ellipsis_width = measured_width(&app, "…");
-    let (_, line_height) = word_dimensions(&app);
     let box_width = ellipsis_width - 0.25;
-    assert!(box_width > 0.0);
-    let panel = spawn_fixed_word_panel(&mut app, box_width);
-    assert!(panel.is_ok(), "fixed word panel failed to build: {panel:?}");
-    let Ok(panel) = panel else { return };
-    let computed = app.world().get::<ComputedDiegeticPanel>(panel);
-    assert!(computed.is_some());
-    let Some(computed) = computed else { return };
-    let line = laid_out_word_line(computed);
-    assert!(line.is_some());
-    let Some((fixed_box, line, text)) = line else {
-        return;
-    };
-
-    assert!(
-        (fixed_box.width - box_width).abs() < TOLERANCE,
-        "fixed box {fixed_box:?}, requested width {box_width}, line {line:?}"
-    );
-    assert!((fixed_box.height - line_height).abs() < TOLERANCE);
-    assert_eq!(
-        line.width, 0.0,
-        "a narrower box must lay out no glyph: {line:?}"
-    );
-    assert!((line.height - line_height).abs() < TOLERANCE);
-    assert_eq!(text, "", "a narrower box must emit no text");
-    assert_line_inside_box(fixed_box, line);
+    assert!(box_width > measured_width(&app, "N"));
+    assert_word_wrap(&mut app, box_width)
 }
 
 #[test]
-fn box_just_wide_enough_lays_out_ellipsis_inside_box() {
+fn word_wrap_keeps_letters_when_only_ellipsis_would_fit() -> Result<(), String> {
     let mut app = headless_app();
     let ellipsis_width = measured_width(&app, "…");
     let first_character_and_ellipsis_width = measured_width(&app, "N…");
     let box_width = ellipsis_width + 0.25;
     assert!(box_width < first_character_and_ellipsis_width);
-    let panel = spawn_fixed_word_panel(&mut app, box_width);
-    assert!(panel.is_ok(), "fixed word panel failed to build: {panel:?}");
-    let Ok(panel) = panel else { return };
-    let computed = app.world().get::<ComputedDiegeticPanel>(panel);
-    assert!(computed.is_some());
-    let Some(computed) = computed else { return };
-    let line = laid_out_word_line(computed);
-    assert!(line.is_some());
-    let Some((fixed_box, line, text)) = line else {
-        return;
-    };
-
-    assert!(
-        (fixed_box.width - box_width).abs() < TOLERANCE,
-        "fixed box {fixed_box:?}, requested width {box_width}, line {line:?}"
-    );
-    assert!(
-        (line.width - ellipsis_width).abs() < TOLERANCE,
-        "only the ellipsis should fit: {line:?}, ellipsis advance {ellipsis_width}"
-    );
-    assert_eq!(text, "…", "the laid-out line must contain the ellipsis");
-    assert_line_inside_box(fixed_box, line);
+    assert_word_wrap(&mut app, box_width)
 }

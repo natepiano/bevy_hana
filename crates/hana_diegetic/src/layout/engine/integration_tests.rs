@@ -57,6 +57,7 @@ use crate::layout::ResolvedPanelShape;
 use crate::layout::ScrollClip;
 use crate::layout::Sizing;
 use crate::layout::Text;
+use crate::layout::TextAlign;
 use crate::layout::TextDimensions;
 use crate::layout::TextMeasure;
 use crate::layout::TextStyle;
@@ -2544,7 +2545,7 @@ fn fit_text_with_padding_does_not_split_at_rounding_boundary() {
 }
 
 #[test]
-fn real_font_fit_box_preserves_the_whole_unbroken_word() {
+fn real_font_fit_box_wraps_the_whole_unbroken_word_within_its_parent() {
     let registry = crate::text::FontRegistry::new().expect("embedded font should load");
     let measure = text::create_parley_measurer(registry.font_context(), registry.family_names());
     let word = "NotRequestedWithoutBreak";
@@ -2557,20 +2558,26 @@ fn real_font_fit_box_preserves_the_whole_unbroken_word() {
     );
     let scale = Unit::Millimeters.to_points();
     let tree = builder.build().scaled(scale, scale);
-    let result =
-        LayoutEngine::new(measure.clone()).compute(&tree, 20.0 * scale, 200.0 * scale, 1.0);
+    let width = 20.0 * scale;
+    let result = LayoutEngine::new(measure.clone()).compute(&tree, width, 200.0 * scale, 1.0);
     let lines: Vec<_> = result
         .commands
         .iter()
         .filter_map(|command| match &command.kind {
-            RenderCommandKind::Text { text, .. } => Some(text.as_str()),
+            RenderCommandKind::Text { text, .. } => {
+                assert!(command.bounds.x >= -0.001);
+                assert!(command.bounds.x + command.bounds.width <= width + 0.001);
+                Some(text.as_str())
+            },
             _ => None,
         })
         .collect();
 
-    assert_eq!(lines, [word]);
     let text_width = measure(word, &TextStyle::new(4.0 * scale).as_measure()).width;
-    assert!(result.computed[1].width + 0.001 >= text_width);
+    assert!(text_width > width);
+    assert!(result.computed[1].width <= width + 0.001);
+    assert!(lines.len() > 1);
+    assert_eq!(lines.concat(), word);
 }
 
 #[test]
@@ -2609,6 +2616,53 @@ fn text_wraps_at_word_boundaries() {
         .filter(|cmd| matches!(cmd.kind, RenderCommandKind::Text { .. }))
         .collect();
     assert_eq!(text_commands.len(), 3, "Should have 3 wrapped text lines");
+}
+
+#[test]
+fn right_aligned_value_wraps_inside_its_fixed_column() {
+    let row_width = 120.0;
+    let gap = 5.0;
+    let font_size = 10.0;
+    let value = "abc::defghijklmnopqrst";
+    let value_width = text_width("abc::", font_size);
+    let mut builder = LayoutBuilder::with_root(
+        El::row()
+            .width(Sizing::fixed(row_width))
+            .height(Sizing::FIT)
+            .gap(gap),
+    );
+    builder.text(
+        Text::new("label", TextStyle::new(font_size))
+            .layout(El::new().width(Sizing::GROW).height(Sizing::FIT)),
+    );
+    builder.text(
+        Text::new(
+            value,
+            TextStyle::new(font_size).with_align(TextAlign::Right),
+        )
+        .wrap(TextWrap::Words)
+        .layout(
+            El::new()
+                .width(Sizing::fixed(value_width))
+                .height(Sizing::FIT),
+        ),
+    );
+
+    let result =
+        LayoutEngine::new(monospace_measure()).compute(&builder.build(), row_width, VIEWPORT, 1.0);
+    let label = result.computed[1].bounds;
+    let mut lines = Vec::new();
+    for command in &result.commands {
+        if command.element_idx == 2
+            && let RenderCommandKind::Text { text, .. } = &command.kind
+        {
+            let line = command.bounds;
+            assert!(line.x >= label.x + label.width + gap - 0.01);
+            assert!(approx_eq(line.x + line.width, row_width));
+            lines.push(text.as_str());
+        }
+    }
+    assert_eq!(lines, ["abc::", "defgh", "ijklm", "nopqr", "st"]);
 }
 
 #[test]
@@ -2677,10 +2731,8 @@ fn fit_chain_wraps_words_text_at_ancestor_bound() {
 }
 
 #[test]
-fn fit_words_text_floors_at_widest_word() {
+fn fit_words_text_inside_a_narrow_column_breaks_oversized_words() {
     let font_size = 16.0;
-    let widest_word_width = text_width("Alpha", font_size);
-    // Bound narrower than the widest word: the Fit chain floors at the word.
     let bound = text_width("Alph", font_size);
     let mut b = LayoutBuilder::new(500.0, 200.0);
     b.with(
@@ -2698,16 +2750,24 @@ fn fit_words_text_floors_at_widest_word() {
     let engine = LayoutEngine::new(monospace_measure());
     let result = engine.compute(&tree, 500.0, 200.0, 1.0);
 
-    // The text leaf's propagated minimum is its widest word.
-    assert!(approx_eq(result.computed[3].min_width, widest_word_width));
-    // Both the Fit column and the text floor at the widest word, overflowing
-    // the narrower fixed ancestor instead of breaking inside a word.
-    assert!(approx_eq(result.computed[2].width, widest_word_width));
-    assert!(approx_eq(result.computed[3].width, widest_word_width));
-    // One word per line.
+    assert!(approx_eq(
+        result.computed[3].min_width,
+        text_width("A", font_size)
+    ));
+    assert!(approx_eq(result.computed[2].width, bound));
+    assert!(approx_eq(result.computed[3].width, bound));
+    let lines = result
+        .commands
+        .iter()
+        .filter_map(|command| match &command.kind {
+            RenderCommandKind::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lines, ["Alph", "a", "Beta", "Gamm", "a"]);
     assert!(approx_eq(
         result.computed[3].height,
-        text_height(3, font_size)
+        text_height(5, font_size)
     ));
 }
 
@@ -2821,7 +2881,7 @@ fn text_wraps_at_newlines_only() {
 }
 
 #[test]
-fn word_wrap_unbroken_word_truncates_on_one_line_within_width() {
+fn word_wrap_unbroken_word_breaks_across_lines_within_width() {
     let font_size = 16.0;
     let word = "Supercalifragilistic";
     let word_width = text_width(word, font_size);
@@ -2847,9 +2907,16 @@ fn word_wrap_unbroken_word_truncates_on_one_line_within_width() {
             _ => None,
         })
         .collect();
-    assert_eq!(lines.len(), 1);
-    assert!(approx_eq(result.computed[2].height, line_height(font_size)));
-    assert!(lines[0].0.ends_with('…'));
+    assert!(lines.len() > 1);
+    assert!(approx_eq(
+        result.computed[2].height,
+        lines.len().to_f32() * line_height(font_size),
+    ));
+    assert!(lines.iter().all(|(text, _)| !text.contains('…')));
+    assert_eq!(
+        lines.iter().map(|(text, _)| *text).collect::<String>(),
+        word
+    );
     for (_, bounds) in lines {
         assert!(bounds.x >= container_bounds.x - 0.01);
         assert!(bounds.x + bounds.width <= container_bounds.x + container_bounds.width + 0.01);

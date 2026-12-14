@@ -106,13 +106,8 @@ pub(super) fn propagate_fit_sizes(
     let children = tree.children_of(index);
     let sizing = get_sizing(element, axis);
 
-    // Leaf node: set `minDimensions` from the element's content.
-    //
-    // For text elements, Clay sets `minDimensions = { minWidth, height }`:
-    // - height: measured height — text can't be compressed vertically.
-    // - width: widest single word for `TextWrap::Words` (stored in
-    //   `ComputedLayout::min_text_width`) — wrapped text compresses to its longest unbreakable word
-    //   and no further. Zero for other wrap modes, leaving the sizing floor in charge.
+    // Text reserves its measured height on the vertical axis.
+    // On the horizontal axis, `TextWrap::Words` reserves the word minimum plus padding and border.
     if children.is_empty() {
         let current_size = get_size(computed[index], axis);
         let content_min = match axis {
@@ -243,8 +238,7 @@ pub(super) fn propagate_fit_sizes_xy(
     if children.is_empty() {
         let current_width = computed[index].width;
         let current_height = computed[index].height;
-        // Widest single word for `TextWrap::Words` text, zero otherwise —
-        // see the leaf `minDimensions` comment in `propagate_fit_sizes`.
+        // Use the text minimum from measurement and keep the authored size limits.
         let min_width = computed[index]
             .min_text_width
             .clamp(width_sizing.min_size(), width_sizing.max_size());
@@ -379,6 +373,47 @@ fn finish_propagated_axis(
     content_size
 }
 
+/// Recompute the horizontal floor when the estimated text minimum blocks sizing.
+fn refine_width_floor(
+    tree: &LayoutTree,
+    computed: &mut [ComputedLayout],
+    index: usize,
+    refine_text_width: &mut impl FnMut(usize, &ComputedLayout) -> f32,
+) -> f32 {
+    let element = &tree.elements[index];
+    let estimate = computed[index].min_width;
+    if estimate <= element.width.min_size() || element.overflow.clips() {
+        return estimate;
+    }
+
+    let children = tree.children_of(index);
+    let floor = if children.is_empty() {
+        refine_text_width(index, &computed[index])
+    } else {
+        let child_minima = children
+            .iter()
+            .map(|&child| refine_width_floor(tree, computed, child, refine_text_width));
+        let horizontal = matches!(
+            child_axis_role(&element.child_layout, Axis::X),
+            AxisRole::RowMain
+        );
+        let (child_minimum, gap_total) = if horizontal {
+            let gap = element.child_layout.main_gap().map_or(0.0, |gap| gap.value);
+            (
+                child_minima.sum::<f32>(),
+                gap * (children.len() - 1).to_f32(),
+            )
+        } else {
+            (child_minima.fold(0.0_f32, f32::max), 0.0)
+        };
+        let chrome = element.padding.horizontal() + border_inset(element, Axis::X);
+        child_minimum + chrome + gap_total
+    };
+    let floor = floor.clamp(element.width.min_size(), element.width.max_size());
+    computed[index].min_width = floor;
+    floor
+}
+
 /// BFS sizing pass along one axis.
 ///
 /// When `axis` is `Axis::X`, sizes widths; when `Axis::Y`, sizes heights.
@@ -388,6 +423,7 @@ pub(super) fn size_along_axis(
     root: usize,
     axis: Axis,
     viewport_size: f32,
+    refine_text_width: &mut impl FnMut(usize, &ComputedLayout) -> f32,
 ) {
     // Set root size from the viewport.
     // - Fixed roots keep their declared size (already set by initialize_leaf_sizes).
@@ -472,6 +508,7 @@ pub(super) fn size_along_axis(
                         border,
                         gap_total,
                     },
+                    refine_text_width,
                 );
             },
             AxisRole::Cross => {
@@ -482,6 +519,7 @@ pub(super) fn size_along_axis(
                     axis,
                     parent_size,
                     parent_content_size,
+                    refine_text_width,
                 );
             },
             AxisRole::Overlay => {
@@ -547,6 +585,7 @@ fn size_children_along_axis(
     children: &[usize],
     axis: Axis,
     metrics: AxisMetrics,
+    refine_text_width: &mut impl FnMut(usize, &ComputedLayout) -> f32,
 ) {
     let parent_element = &tree.elements[parent_idx];
 
@@ -568,6 +607,14 @@ fn size_children_along_axis(
     // Overflow compression: largest-first heuristic.
     if to_distribute < 0.0 && matches!(parent_element.overflow, ChildOverflow::Visible) {
         compress_children(tree, computed, children, axis, &mut to_distribute);
+        if axis == Axis::X && to_distribute < -LAYOUT_EPSILON {
+            for &child in children {
+                if tree.elements[child].width.is_resizable() {
+                    refine_width_floor(tree, computed, child, refine_text_width);
+                }
+            }
+            compress_children(tree, computed, children, axis, &mut to_distribute);
+        }
     }
 
     // Growth expansion: smallest-first heuristic.
@@ -587,12 +634,13 @@ fn size_children_cross_axis(
     axis: Axis,
     parent_size: f32,
     content_size: f32,
+    refine_text_width: &mut impl FnMut(usize, &ComputedLayout) -> f32,
 ) {
     for &child_idx in children {
         let child_element = &tree.elements[child_idx];
         let child_sizing = get_sizing(child_element, axis);
         let current = get_size(computed[child_idx], axis);
-        let min_dim = get_min_size(computed[child_idx], axis);
+        let mut min_dim = get_min_size(computed[child_idx], axis);
 
         let new_size = match child_sizing {
             Sizing::Grow { min, max } => content_size.clamp(min.value, max.value),
@@ -618,6 +666,9 @@ fn size_children_cross_axis(
             Sizing::Percent(frac) => (parent_size * frac).max(0.0),
         };
 
+        if axis == Axis::X && new_size < min_dim && child_sizing.is_resizable() {
+            min_dim = refine_width_floor(tree, computed, child_idx, refine_text_width);
+        }
         // Apply minDimensions floor: MAX(minDimensions, MIN(childSize, maxSize)).
         let floored = new_size.max(min_dim);
         set_size(&mut computed[child_idx], axis, floored);

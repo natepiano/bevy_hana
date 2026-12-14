@@ -10,6 +10,7 @@ use super::positioning::CaretOffsetCorrection;
 use super::sizing;
 use super::sizing::Axis;
 use super::wrapping;
+use super::wrapping::WrapWidthCache;
 use super::wrapping::WrappedText;
 use crate::PanelElementId;
 use crate::layout::BoundingBox;
@@ -139,9 +140,7 @@ pub struct ComputedLayout {
     pub height:                    f32,
     /// Propagated minimum width from children's content.
     ///
-    /// Computed bottom-up alongside `propagate_fit_sizes`. Used as a hard
-    /// floor during overflow compression and cross-axis sizing — an element
-    /// must never shrink below its children's irreducible content size.
+    /// Computed bottom-up. Horizontal sizing refines the text estimate on overflow.
     pub(super) min_width:          f32,
     /// Propagated minimum height from children's content.
     pub(super) min_height:         f32,
@@ -156,12 +155,9 @@ pub struct ComputedLayout {
     pub(super) drawn_text_width:   f32,
     /// Height of the visible, unwrapped text inside the element's content box.
     pub(super) drawn_text_height:  f32,
-    /// Width of the widest single word for `TextWrap::Words` elements.
-    ///
-    /// Measured once during `initialize_leaf_sizes` and propagated into
-    /// `min_width` so overflow compression stops at the longest unbreakable
-    /// word instead of collapsing wrapped text to zero. Zero for non-text
-    /// elements and other wrap modes.
+    /// Estimated minimum width of the wrapped words plus padding and border.
+    /// The engine propagates this width into `min_width` before compression.
+    /// Other wrap modes and elements without text use zero.
     pub(super) min_text_width:     f32,
 }
 
@@ -324,12 +320,17 @@ impl LayoutEngine {
         let mut computed = vec![ComputedLayout::default(); element_count];
 
         let mut sizing_tree = field_sizing_tree(tree);
+        let mut wrap_widths = WrapWidthCache::default();
 
         // Initialize leaf sizes (text measurement, fixed values).
         let rich_geometry = if sizing_tree.contains_rich_text() {
             sizing_tree = paragraph_sizing_tree(sizing_tree);
-            let mut keys =
-                self.initialize_leaf_sizes::<true>(&sizing_tree, &mut computed, font_scale);
+            let mut keys = self.initialize_leaf_sizes::<true>(
+                &sizing_tree,
+                &mut computed,
+                font_scale,
+                &mut wrap_widths,
+            );
             for (index, element) in tree.elements.iter().enumerate() {
                 if let ElementContent::RichText(paragraph) = &element.content
                     && paragraph.uses_base_geometry()
@@ -339,7 +340,12 @@ impl LayoutEngine {
             }
             keys
         } else {
-            self.initialize_leaf_sizes::<false>(&sizing_tree, &mut computed, font_scale)
+            self.initialize_leaf_sizes::<false>(
+                &sizing_tree,
+                &mut computed,
+                font_scale,
+                &mut wrap_widths,
+            )
         };
         let sizing_tree = sizing_tree.as_ref();
         let measure_text = self.measurement.plain();
@@ -348,7 +354,14 @@ impl LayoutEngine {
         sizing::propagate_fit_sizes_xy(sizing_tree, &mut computed, root);
 
         // Phase 1: Size along X axis (BFS top-down).
-        sizing::size_along_axis(sizing_tree, &mut computed, root, Axis::X, viewport_width);
+        self.size_widths(
+            sizing_tree,
+            &mut computed,
+            root,
+            viewport_width,
+            font_scale,
+            &mut wrap_widths,
+        );
 
         // Phase 2: Re-wrap text elements within their resolved widths.
         // This may change text heights (more lines), so Y is re-propagated and
@@ -360,7 +373,14 @@ impl LayoutEngine {
         }
 
         // Phase 3: Size along Y axis (BFS top-down) with wrap-corrected heights.
-        sizing::size_along_axis(sizing_tree, &mut computed, root, Axis::Y, viewport_height);
+        sizing::size_along_axis(
+            sizing_tree,
+            &mut computed,
+            root,
+            Axis::Y,
+            viewport_height,
+            &mut |_, layout| layout.min_text_width,
+        );
 
         // Phase 4: Position elements and generate the complete render
         // command stream (DFS).
@@ -407,12 +427,54 @@ impl LayoutEngine {
         }
     }
 
-    /// Initializes leaf element dimensions from text measurement and fixed sizing rules.
-    fn initialize_leaf_sizes<const RICH: bool>(
+    fn size_widths<'a>(
         &self,
-        tree: &LayoutTree,
+        tree: &'a LayoutTree,
+        computed: &mut [ComputedLayout],
+        root: usize,
+        viewport_width: f32,
+        font_scale: f32,
+        wrap_widths: &mut WrapWidthCache<'a>,
+    ) {
+        let measure_text = self.measurement.plain();
+        sizing::size_along_axis(
+            tree,
+            computed,
+            root,
+            Axis::X,
+            viewport_width,
+            &mut |index, layout| {
+                let element = &tree.elements[index];
+                let ElementContent::Text {
+                    ref text,
+                    ref config,
+                    sizing:
+                        TextSizing::Natural {
+                            wrap: TextWrap::Words,
+                        },
+                    ..
+                } = element.content
+                else {
+                    return layout.min_text_width;
+                };
+                wrap_widths.refined_min_content_width(
+                    text,
+                    layout.natural_text_width,
+                    &config.as_measure().scaled(font_scale),
+                    measure_text,
+                ) + element.padding.horizontal()
+                    + sizing::border_inset(element, Axis::X)
+            },
+        );
+    }
+
+    /// Initializes leaf element dimensions from text measurement and fixed sizing rules.
+    fn initialize_leaf_sizes<'a, const RICH: bool>(
+        &self,
+        tree: &'a LayoutTree,
         computed: &mut [ComputedLayout],
         font_scale: f32,
+        wrap_widths: &mut WrapWidthCache<'a>,
     ) -> Vec<(usize, RichShapedCacheKey)> {
         let mut rich_geometry = Vec::new();
         let measure_text = self.measurement.plain();
@@ -455,10 +517,13 @@ impl LayoutEngine {
                         wrap: TextWrap::Words,
                     }
                 ) {
-                    computed[index].min_text_width =
-                        wrapping::min_content_width(measurement_text, &text_measure, measure_text)
-                            + element.padding.horizontal()
-                            + sizing::border_inset(element, Axis::X);
+                    computed[index].min_text_width = wrap_widths.min_content_width(
+                        measurement_text,
+                        dims.width,
+                        &text_measure,
+                        measure_text,
+                    ) + element.padding.horizontal()
+                        + sizing::border_inset(element, Axis::X);
                 }
                 if element.width.is_fit() {
                     computed[index].width = (dims.width

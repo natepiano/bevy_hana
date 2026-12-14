@@ -47,6 +47,7 @@ parley = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 ttf-parser = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
 bevy                          = { workspace = true }
