@@ -24,6 +24,7 @@ use bevy::prelude::Remove;
 use bevy::prelude::ResMut;
 use bevy::prelude::With;
 use bevy::prelude::World;
+use hana_kana::Brightness;
 use hana_kana::resolve_entity_cascade;
 use hana_kana::resolve_entity_cascade_with;
 use hana_valence::AnchoredHere;
@@ -226,6 +227,7 @@ pub(super) struct PanelCascadeOwnership<A: CascadeAttribute> {
 
 /// Builder-authored shared state installed when a panel role begins.
 pub(super) struct PanelSeedValues {
+    pub(super) brightness:                 Cascade<Brightness>,
     pub(super) font_unit:                  Cascade<FontUnit>,
     pub(super) sdf_material:               Cascade<SdfMaterial>,
     pub(super) text_material:              Cascade<TextMaterial>,
@@ -655,6 +657,7 @@ pub(super) fn seed_panel_bundle(world: &mut World, entity: Entity, seeds: PanelS
     }
 
     let written = world.change_tick();
+    let brightness = prepare_cascade_seed(world, entity, seeds.brightness, written);
     let font_unit = prepare_cascade_seed(world, entity, seeds.font_unit, written);
     let sdf_material = prepare_cascade_seed(world, entity, seeds.sdf_material, written);
     let text_material = prepare_cascade_seed(world, entity, seeds.text_material, written);
@@ -681,6 +684,7 @@ pub(super) fn seed_panel_bundle(world: &mut World, entity: Entity, seeds: PanelS
     let mut writer = scratch.writer();
     {
         let mut components = world.components_registrator();
+        push_cascade_seed(&mut writer, &mut components, brightness);
         push_cascade_seed(&mut writer, &mut components, font_unit);
         push_cascade_seed(&mut writer, &mut components, sdf_material);
         push_cascade_seed(&mut writer, &mut components, text_material);
@@ -1055,6 +1059,7 @@ fn teardown_owned_shared_state(world: &mut World, panel: Entity) {
     remove_seeded_cascade::<WidgetFocusedAppearance>(world, panel);
     remove_seeded_cascade::<WidgetDisabledAppearance>(world, panel);
     remove_seeded_cascade::<TextAlpha>(world, panel);
+    remove_seeded_cascade::<Brightness>(world, panel);
     remove_seeded_cascade::<FontUnit>(world, panel);
     remove_seeded_cascade::<HdrTextCoverageBias>(world, panel);
     remove_seeded_cascade::<Lighting>(world, panel);

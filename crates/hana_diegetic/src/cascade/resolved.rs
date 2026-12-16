@@ -300,6 +300,10 @@ mod tests {
     use bevy::prelude::MinimalPlugins;
 
     use super::*;
+    use crate::DiegeticPanel;
+    use crate::DiegeticTextMeasurer;
+    use crate::HeadlessLayoutPlugin;
+    use crate::Mm;
     use crate::cascade;
     use crate::cascade::Cascade;
     use crate::cascade::CascadeFrom;
@@ -351,6 +355,51 @@ mod tests {
                 .map(|resolved| resolved.0.clone()),
             Some(default_value),
         );
+    }
+
+    #[test]
+    fn panel_brightness_cascade_follows_the_parent_override_and_root() -> Result<(), String> {
+        let root = Brightness::new(0.75);
+        let dimmed = Brightness::new(0.15);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(DiegeticTextMeasurer::default())
+            .insert_resource(root)
+            .add_plugins((
+                HeadlessLayoutPlugin,
+                cascade::cascade_plugin::<Brightness>(),
+            ));
+
+        let build_panel = || {
+            DiegeticPanel::world()
+                .size(Mm(100.0), Mm(50.0))
+                .layout(|_| {})
+                .build()
+                .map_err(|error| error.to_string())
+        };
+        let parent = app
+            .world_mut()
+            .spawn((build_panel()?, Cascade::Override(dimmed)))
+            .id();
+        let child = app
+            .world_mut()
+            .spawn((build_panel()?, CascadeFrom::new(parent)))
+            .id();
+        app.update();
+
+        let resolve = |app: &App| {
+            [parent, child]
+                .map(|panel| hana_kana::resolved_cascade::<Brightness>(app.world(), panel).copied())
+        };
+        assert_eq!(resolve(&app), [Some(dimmed); 2]);
+
+        app.world_mut()
+            .entity_mut(parent)
+            .insert(Cascade::<Brightness>::Inherit);
+        app.update();
+
+        assert_eq!(resolve(&app), [Some(root); 2]);
+        Ok(())
     }
 
     #[test]

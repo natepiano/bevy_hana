@@ -97,6 +97,7 @@ pub(crate) use events::trigger_panel_dimensions_changed;
 pub(crate) use field::PanelFieldPresentation;
 pub use field::PanelFieldRecord;
 pub use gizmos::ShowTextGizmos;
+use hana_kana::Brightness;
 use hana_valence::AnchorResolveDiagnostics;
 use hana_valence::AnchorSystems;
 use hana_valence::HingePlugin;
@@ -214,6 +215,7 @@ macro_rules! add_cascade_ownership_tracking {
 fn register_cascade_ownership_tracking(app: &mut App) {
     add_cascade_ownership_tracking!(
         app,
+        Brightness,
         FontUnit,
         AntiAlias,
         HairlineFade,

@@ -1716,6 +1716,7 @@ pub(super) fn seed_panel_overrides(
             world,
             entity,
             PanelSeedValues {
+                brightness: Cascade::Inherit,
                 font_unit: Cascade::Override(FontUnit(font_unit)),
                 sdf_material,
                 text_material,
