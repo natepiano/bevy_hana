@@ -35,6 +35,7 @@ mod panel_shapes;
 mod panel_text;
 mod precompose;
 pub(crate) mod text_shaping;
+mod tooltip_batch;
 mod transparency;
 mod view_layers;
 mod world_text;
@@ -190,7 +191,6 @@ use bevy::prelude::With;
 use bevy::render::Render;
 use bevy::render::RenderApp;
 use bevy::render::RenderSystems;
-use bevy::render::render_phase::DrawFunctionId;
 use bevy::window::PrimaryWindow;
 #[cfg(test)]
 use bytemuck::Zeroable;
@@ -274,23 +274,6 @@ use crate::cascade::TextMaterial;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
 #[cfg(test)]
 use crate::layout::DrawBatchFamily;
-
-/// The transparent and post-OIT phases assign independent IDs to tooltip draws.
-#[derive(Resource)]
-struct TooltipPostResolve {
-    transparent: DrawFunctionId,
-    post:        DrawFunctionId,
-}
-
-impl TooltipPostResolve {
-    fn select(&self, source: DrawFunctionId, ordinary: DrawFunctionId) -> DrawFunctionId {
-        if source == self.transparent {
-            self.post
-        } else {
-            ordinary
-        }
-    }
-}
 
 /// Places readable content on the opposite face of its stock.
 #[derive(Clone, Copy)]

@@ -68,7 +68,7 @@ use indexmap::IndexMap;
 use super::material::PathExtendedMaterial;
 use super::material::PathExtensionKey;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
-use crate::render::TooltipPostResolve;
+use crate::render::tooltip_batch::TooltipPostResolve;
 
 /// A path draw whose blend operation needs the resolved OIT color target.
 pub struct PostOitResolveText3d {
