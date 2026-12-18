@@ -68,6 +68,7 @@ use indexmap::IndexMap;
 use super::material::PathExtendedMaterial;
 use super::material::PathExtensionKey;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
+use crate::render::TooltipPostResolve;
 
 /// A path draw whose blend operation needs the resolved OIT color target.
 pub struct PostOitResolveText3d {
@@ -166,6 +167,7 @@ fn move_post_resolve_text(
     material_instances: Res<RenderMaterialInstances>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     draw_functions: Res<DrawFunctions<PostOitResolveText3d>>,
+    tooltip: Option<Res<TooltipPostResolve>>,
     mut transparent_phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
     mut post_phases: ResMut<ViewSortedRenderPhases<PostOitResolveText3d>>,
     mut queued_meshes: Local<MainEntityHashSet>,
@@ -211,7 +213,11 @@ fn move_post_resolve_text(
         move_items_for_view(
             transparent_phase,
             post_phase,
-            draw_function,
+            |source| {
+                tooltip
+                    .as_ref()
+                    .map_or(draw_function, |ids| ids.select(source, draw_function))
+            },
             candidates,
             |item| {
                 let Some(material_instance) = material_instances.instances.get(&item.entity.1)
@@ -257,7 +263,7 @@ const fn draws_after_oit_resolve(alpha_mode: AlphaMode, key: PathExtensionKey) -
 fn move_items_for_view(
     transparent_phase: &mut SortedRenderPhase<Transparent3d>,
     post_phase: &mut SortedRenderPhase<PostOitResolveText3d>,
-    draw_function: DrawFunctionId,
+    select_draw: impl Fn(DrawFunctionId) -> DrawFunctionId,
     candidates: impl IntoIterator<Item = MainEntity>,
     should_move: impl Fn(&Transparent3d) -> bool,
 ) {
@@ -266,6 +272,7 @@ fn move_items_for_view(
         if transparent_phase.items.get(&key).is_some_and(&should_move)
             && let Some(source) = transparent_phase.items.swap_remove(&key)
         {
+            let draw_function = select_draw(source.draw_function());
             post_phase.add_retained(PostOitResolveText3d::from_transparent(
                 source,
                 draw_function,
@@ -400,7 +407,7 @@ mod tests {
         move_items_for_view(
             &mut transparent,
             &mut post,
-            DrawFunctionId(2),
+            |_| DrawFunctionId(2),
             [add_key.1, multiply_key.1, blend_key.1],
             is_add_or_multiply,
         );
@@ -425,7 +432,7 @@ mod tests {
         move_items_for_view(
             &mut transparent,
             &mut post,
-            DrawFunctionId(2),
+            |_| DrawFunctionId(2),
             [queued_key.1],
             |_| true,
         );
@@ -458,14 +465,26 @@ mod tests {
             source,
             draw_function: DrawFunctionId(2),
         });
-        move_items_for_view(&mut transparent, &mut post, DrawFunctionId(2), [], |_| true);
+        move_items_for_view(
+            &mut transparent,
+            &mut post,
+            |_| DrawFunctionId(2),
+            [],
+            |_| true,
+        );
         assert_eq!(
             post.items.len(),
             1,
             "unchanged retained draws survive another frame"
         );
         remove_dequeued_items(&mut post, [&main_entity]);
-        move_items_for_view(&mut transparent, &mut post, DrawFunctionId(2), [], |_| true);
+        move_items_for_view(
+            &mut transparent,
+            &mut post,
+            |_| DrawFunctionId(2),
+            [],
+            |_| true,
+        );
         assert!(post.items.is_empty());
     }
 }

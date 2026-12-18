@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use bevy::log::error;
+use hana_kana::error_chain;
 
 use super::MonitorConfigurationGenerationTracker;
 use super::constants::MACOS_BEGIN_CONFIGURATION_FLAG;
@@ -43,7 +44,7 @@ impl ConfigurationNotification {
 
     pub(super) fn unregister(&mut self) {
         if let Err(error) = self.registration.unregister() {
-            error!("[MonitorConfiguration] {error}");
+            error!("[MonitorConfiguration] {}", error_chain(&error));
         }
     }
 }

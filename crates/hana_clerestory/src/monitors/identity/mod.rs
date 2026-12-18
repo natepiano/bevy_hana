@@ -126,7 +126,7 @@ impl DisplayIdentityEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub(super) enum MonitorIdentificationError {
     /// A platform query needed for the reporter failed.
-    #[error("operating-system monitor query failed: {0}")]
+    #[error("operating-system monitor query failed")]
     OperatingSystemQuery(#[from] OperatingSystemQueryError),
     /// The platform returned identity data that failed its format or placeholder checks.
     #[cfg(any(test, not(target_os = "macos")))]
@@ -208,3 +208,19 @@ const fn synthesized_without_serial(fingerprint: DisplayFingerprint) -> DisplayI
 }
 
 pub(super) use native::attachment_path_when_unreported;
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigurationNotificationError;
+    use super::MonitorIdentificationError;
+
+    #[test]
+    fn rejected_monitor_query_preserves_the_notification_reason() {
+        let error = MonitorIdentificationError::from(ConfigurationNotificationError::Registration);
+        assert_eq!(error.to_string(), "operating-system monitor query failed");
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            "operating-system monitor query failed: monitor configuration-notification registration failed"
+        );
+    }
+}

@@ -32,6 +32,7 @@ use std::fmt::Formatter;
 use std::time::Duration;
 
 use bevy::prelude::warn;
+use hana_kana::error_chain;
 use hana_rigging::prelude::ApplyDeadline;
 use hana_rigging::prelude::BindingPolicy;
 use hana_rigging::prelude::DeviceKey;
@@ -313,7 +314,7 @@ pub(crate) enum PersistedWindowIdentityMigrationError {
         found: DeviceKind,
     },
     /// A reported key's scheme was not registered by the running application.
-    #[error("fresh monitor association named an unregistered reported scheme: {error}")]
+    #[error("fresh monitor association named an unregistered reported scheme")]
     UnregisteredScheme {
         /// Kernel validation error naming the missing scheme.
         #[from]
@@ -414,9 +415,9 @@ fn decode_v6(
 
 #[derive(Debug, ThisError)]
 enum PersistedWindowEntryError {
-    #[error("{0}")]
+    #[error(transparent)]
     Decode(#[from] SpannedError),
-    #[error("{0}")]
+    #[error(transparent)]
     Target(#[from] PersistedWindowIdentityMigrationError),
 }
 
@@ -455,6 +456,7 @@ fn decode_entries(
         let (persisted_role, state) = match decode_entry(&entry) {
             Ok(decoded) => decoded,
             Err(error) => {
+                let error = error_chain(&error);
                 match recover_rejected_entry_role(&entry) {
                     RejectedEntryRoleEvidence::Known(persisted_role) => {
                         warn!(
@@ -681,6 +683,15 @@ mod tests {
                 "inspector"
             )))
         );
+        let Err(error) = decode_v5_entry::<PersistedEntryV5>(&entry) else {
+            panic!("a malformed window state must be rejected");
+        };
+        let PersistedWindowEntryError::Decode(cause) = &error else {
+            panic!("a malformed window state must retain the RON error");
+        };
+        let expected = cause.to_string();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(error_chain(&error).to_string(), expected);
     }
 
     #[test]
@@ -883,6 +894,25 @@ mod tests {
                 ..awaiting_state()
             },
         };
+        let Err(error) = validate_window_target(&unregistered.window_state.target, &schemes())
+        else {
+            panic!("an unregistered target scheme must be rejected");
+        };
+        let outer = "fresh monitor association named an unregistered reported scheme";
+        let expected = "fresh monitor association named an unregistered reported scheme: \
+                        device key uses unregistered scheme `unregistered`";
+        assert_eq!(error.to_string(), outer);
+        assert_eq!(error_chain(&error).to_string(), expected);
+
+        let entry_error = PersistedWindowEntryError::from(error);
+        assert!(matches!(
+            entry_error,
+            PersistedWindowEntryError::Target(
+                PersistedWindowIdentityMigrationError::UnregisteredScheme { .. }
+            )
+        ));
+        assert_eq!(entry_error.to_string(), outer);
+        assert_eq!(error_chain(&entry_error).to_string(), expected);
         let contents = to_string_pretty(
             &PersistedStateV5 {
                 version: PERSISTED_STATE_VERSION_V5,

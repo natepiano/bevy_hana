@@ -16,3 +16,6 @@ workspace = true
 bevy.workspace      = true
 hana_rigging        = { workspace = true, features = ["test-support"] }
 thiserror.workspace = true
+
+[dev-dependencies]
+hana_kana = { workspace = true, default-features = false }

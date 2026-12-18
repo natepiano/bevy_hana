@@ -75,6 +75,7 @@ use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
 use bevy::prelude::Visibility;
 use bevy::prelude::With;
+use bevy::render::batching::NoAutomaticBatching;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::erased_render_asset::ErasedRenderAssets;
 use bevy::render::mesh::RenderMesh;
@@ -135,11 +136,11 @@ use crate::render::analytic_paths::PathAtlasHandles;
 use crate::render::analytic_paths::PostOitResolveText3d;
 use crate::render::ancestor_visibility::BatchVisibilityChanges;
 use crate::render::batch_key;
-use crate::render::batch_key::PipelineCompatibility;
-use crate::render::batch_key::ResourceCompatibility;
 use crate::render::constants::TEXT_Z_OFFSET;
 use crate::render::display_compensation::DisplayCompensationTextures;
 use crate::render::draw_order::DrawOrderIndex;
+use crate::render::fill_batch::TooltipBatch;
+use crate::render::fill_batch::TooltipBatchPart;
 use crate::render::fill_batch::WorldPanelPlane;
 use crate::render::material::PanelDisplayTarget;
 use crate::render::material_table;
@@ -156,6 +157,7 @@ use crate::text::GlyphCache;
 use crate::text::GlyphQuadExtents;
 use crate::text::PreparedTextRun;
 use crate::text::RunStorageKey;
+use crate::widgets::TooltipFor;
 use crate::widgets::VisualOverrideIndex;
 use crate::widgets::VisualSlotOverride;
 
@@ -521,6 +523,7 @@ pub(super) struct TextRunPanels<'w, 's> {
             Option<&'static RenderLayers>,
             &'static GlobalTransform,
             Has<TooltipDepthPriority>,
+            Has<TooltipFor>,
             Option<&'static ReadableBackFrame>,
         ),
     >,
@@ -691,6 +694,7 @@ type ChangedTextPanelInput = Or<(
     Changed<RenderLayers>,
     Changed<GlobalTransform>,
     Changed<TooltipDepthPriority>,
+    Changed<TooltipFor>,
     Changed<ReadableBackFrame>,
     (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
 )>;
@@ -789,6 +793,7 @@ struct RemovedTextPanelInputs<'w, 's> {
     world_transform: RemovedComponents<'w, 's, GlobalTransform>,
     layers:          RemovedComponents<'w, 's, RenderLayers>,
     tooltip:         RemovedComponents<'w, 's, TooltipDepthPriority>,
+    tooltip_owner:   RemovedComponents<'w, 's, TooltipFor>,
     back_frame:      RemovedComponents<'w, 's, ReadableBackFrame>,
     brightness:      RemovedComponents<'w, 's, Resolved<Brightness>>,
 }
@@ -801,6 +806,7 @@ impl RemovedTextPanelInputs<'_, '_> {
             self.world_transform.read().count(),
             self.layers.read().count(),
             self.tooltip.read().count(),
+            self.tooltip_owner.read().count(),
             self.back_frame.read().count(),
             self.brightness.read().count(),
         ]
@@ -815,6 +821,7 @@ impl RemovedTextPanelInputs<'_, '_> {
         panels.extend(self.world_transform.read());
         panels.extend(self.layers.read());
         panels.extend(self.tooltip.read());
+        panels.extend(self.tooltip_owner.read());
         panels.extend(self.back_frame.read());
         panels.extend(self.brightness.read());
         panels
@@ -1257,7 +1264,7 @@ fn route_changed_text_run(
         return;
     };
     let hidden = run_panels.run_is_hidden(label_visibility, child_of.parent());
-    let Ok((panel, panel_layers, panel_transform, tooltip_depth_priority, back_frame)) =
+    let Ok((panel, panel_layers, panel_transform, tooltip_depth_priority, is_tooltip, back_frame)) =
         run_panels.panels.get(child_of.parent())
     else {
         remove_text_run_faces(&mut route.backend, storage_key);
@@ -1302,15 +1309,17 @@ fn route_changed_text_run(
     }
     let back_placement =
         run_panels.back_placement(&prepared, &placement, panel, panel_transform, back_frame);
-    let batch_key = batch_key_for_run(
-        render::material::PanelDisplayTarget::from(panel.coordinate_space()),
-        panel_layers,
-        *z_index,
-        *z_index_rank,
+    let batch_key = PathBatchKey {
+        display_target: PanelDisplayTarget::from(panel.coordinate_space()),
+        z_index: z_index.0,
+        z_index_rank: z_index_rank.0,
+        batch_family: DrawBatchFamily::Text,
+        tooltip_owner: is_tooltip.then_some(child_of.parent()),
         shadow,
-        material_candidate.pipeline_compatibility,
-        material_candidate.resource_compatibility.clone(),
-    );
+        layers: BatchRenderLayers(panel_layers.cloned().unwrap_or(RenderLayers::layer(0))),
+        pipeline_compatibility: material_candidate.pipeline_compatibility,
+        resource_compatibility: material_candidate.resource_compatibility.clone(),
+    };
     apply_routed_text_run_update(
         TextRunUpdate {
             backend: &mut route.backend,
@@ -1818,27 +1827,6 @@ fn append_text_material_row(
     match builder.upsert_values(storage_key.into(), candidate.values) {
         FrameMaterialSlotAppend::Appended(slot) => Some(slot),
         FrameMaterialSlotAppend::DroppedLimit => None,
-    }
-}
-
-fn batch_key_for_run(
-    display_target: PanelDisplayTarget,
-    panel_layers: Option<&RenderLayers>,
-    z_index: PanelTextDrawZIndex,
-    z_index_rank: PanelTextDrawZIndexRank,
-    shadow: VisualShadow,
-    pipeline_compatibility: PipelineCompatibility,
-    resource_compatibility: ResourceCompatibility,
-) -> PathBatchKey {
-    PathBatchKey {
-        display_target,
-        z_index: z_index.0,
-        z_index_rank: z_index_rank.0,
-        batch_family: DrawBatchFamily::Text,
-        shadow,
-        layers: BatchRenderLayers(panel_layers.cloned().unwrap_or(RenderLayers::layer(0))),
-        pipeline_compatibility,
-        resource_compatibility,
     }
 }
 
@@ -2356,6 +2344,15 @@ fn spawn_batch_entity(input: SpawnBatchEntity<'_, '_, '_>) {
     ));
     if key.shadow == VisualShadow::None {
         batch_entity.insert(NotShadowCaster);
+    }
+    if let Some(panel) = key.tooltip_owner {
+        batch_entity.insert((
+            TooltipBatch {
+                panel,
+                part: TooltipBatchPart::Text,
+            },
+            NoAutomaticBatching,
+        ));
     }
     let entity = batch_entity.id();
 

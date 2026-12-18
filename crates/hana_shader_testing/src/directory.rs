@@ -12,10 +12,10 @@ use std::time::UNIX_EPOCH;
 #[derive(Debug, thiserror::Error)]
 pub enum ShaderTestDirectoryError {
     /// The system clock is earlier than the Unix epoch.
-    #[error("{0}")]
+    #[error(transparent)]
     Clock(#[from] SystemTimeError),
     /// The directory could not be created.
-    #[error("{source}")]
+    #[error("could not create shader test directory {path:?}")]
     Create {
         /// Path of the directory to create.
         path:   PathBuf,
@@ -58,6 +58,47 @@ impl Drop for ShaderTestDirectory {
         assert!(
             removed.is_ok(),
             "remove this test's own shader directory: {removed:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
+
+    use hana_kana::error_chain;
+
+    use super::ShaderTestDirectoryError;
+
+    #[test]
+    fn clock_error_preserves_the_clock_message() {
+        let source = UNIX_EPOCH
+            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+            .err();
+        let expected = source.as_ref().map(ToString::to_string);
+        let error = source.map(ShaderTestDirectoryError::from);
+        assert!(matches!(&error, Some(ShaderTestDirectoryError::Clock(_))));
+        assert_eq!(error.as_ref().map(ToString::to_string), expected);
+        assert_eq!(error.map(|error| error_chain(&error).to_string()), expected);
+    }
+
+    #[test]
+    fn directory_creation_error_reports_the_path_and_io_cause() {
+        let error = ShaderTestDirectoryError::Create {
+            path:   PathBuf::from("linked-shaders"),
+            source: Error::other("cannot write test files"),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "could not create shader test directory \"linked-shaders\""
+        );
+        assert_eq!(
+            error_chain(&error).to_string(),
+            "could not create shader test directory \"linked-shaders\": cannot write test files"
         );
     }
 }

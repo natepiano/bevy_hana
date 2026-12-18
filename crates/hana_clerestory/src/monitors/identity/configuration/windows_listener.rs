@@ -7,6 +7,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use bevy::log::error;
+use hana_kana::error_chain;
 
 use super::MonitorConfigurationGenerationTracker;
 use super::constants::WINDOWS_NOTIFICATION_WAIT_MILLISECONDS;
@@ -336,7 +337,7 @@ impl WindowsListenerStatus {
 
 pub(super) fn log_removal_error() {
     let error = MonitorIdentificationError::from(ConfigurationNotificationError::Removal);
-    error!("[MonitorConfiguration] {error}");
+    error!("[MonitorConfiguration] {}", error_chain(&error));
 }
 
 #[cfg(test)]

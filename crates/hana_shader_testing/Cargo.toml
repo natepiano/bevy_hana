@@ -13,3 +13,6 @@ workspace = true
 bevy.workspace      = true
 naga.workspace      = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hana_kana = { workspace = true, default-features = false }

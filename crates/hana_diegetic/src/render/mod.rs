@@ -94,6 +94,7 @@ pub(crate) fn glyph_atlas_test_batch(
         z_index:                0.into(),
         z_index_rank:           DrawZIndexRank::default(),
         batch_family:           DrawBatchFamily::Text,
+        tooltip_owner:          None,
         shadow:                 VisualShadow::Cast,
         layers:                 BatchRenderLayers(bevy::camera::visibility::RenderLayers::default()),
         pipeline_compatibility: batch_key::PipelineCompatibility::from(&base),
@@ -189,6 +190,7 @@ use bevy::prelude::With;
 use bevy::render::Render;
 use bevy::render::RenderApp;
 use bevy::render::RenderSystems;
+use bevy::render::render_phase::DrawFunctionId;
 use bevy::window::PrimaryWindow;
 #[cfg(test)]
 use bytemuck::Zeroable;
@@ -272,6 +274,23 @@ use crate::cascade::TextMaterial;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
 #[cfg(test)]
 use crate::layout::DrawBatchFamily;
+
+/// The transparent and post-OIT phases assign independent IDs to tooltip draws.
+#[derive(Resource)]
+struct TooltipPostResolve {
+    transparent: DrawFunctionId,
+    post:        DrawFunctionId,
+}
+
+impl TooltipPostResolve {
+    fn select(&self, source: DrawFunctionId, ordinary: DrawFunctionId) -> DrawFunctionId {
+        if source == self.transparent {
+            self.post
+        } else {
+            ordinary
+        }
+    }
+}
 
 /// Places readable content on the opposite face of its stock.
 #[derive(Clone, Copy)]

@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 use bevy::prelude::Resource;
 use bevy::prelude::error;
+use hana_kana::error_chain;
 use native::ConfigurationNotification;
 
 use super::ConfigurationNotificationError;
@@ -148,7 +149,10 @@ impl MonitorConfiguration {
         let tracker = Arc::new(MonitorConfigurationGenerationTracker::default());
         let registration = ConfigurationNotificationRegistration::register(platform, &tracker);
         if let Err(error) = registration {
-            error!("[MonitorConfiguration] stable monitor identity disabled: {error}");
+            error!(
+                "[MonitorConfiguration] stable monitor identity disabled: {}",
+                error_chain(&error)
+            );
         }
         Self {
             tracker,

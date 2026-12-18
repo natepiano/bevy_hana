@@ -19,10 +19,10 @@ use bevy::tasks::futures_lite::StreamExt;
 #[derive(Debug, thiserror::Error)]
 pub enum ShaderWaitError {
     /// The embedded asset source is unavailable.
-    #[error("{0}")]
+    #[error(transparent)]
     MissingSource(#[from] MissingAssetSourceError),
     /// The embedded asset reader could not inspect a path.
-    #[error("{source}")]
+    #[error("could not inspect embedded shader path {path:?}")]
     ReadSource {
         /// Path that the asset reader could not inspect.
         path:   PathBuf,
@@ -131,4 +131,46 @@ pub fn wait_for_shaders(app: &mut App) -> Result<(), ShaderWaitError> {
         }
     }
     Err(ShaderWaitError::NotReady { missing, pending })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use bevy::asset::io::AssetReaderError;
+    use bevy::asset::io::AssetSourceBuilders;
+    use hana_kana::error_chain;
+
+    use super::ShaderWaitError;
+
+    #[test]
+    fn missing_embedded_source_preserves_the_asset_source_message() {
+        let mut builders = AssetSourceBuilders::default();
+        builders.init_default_source("assets", None);
+        let sources = builders.build_sources(false, false);
+        let source = sources.get("embedded").err();
+        let expected = source.as_ref().map(ToString::to_string);
+        let error = source.map(ShaderWaitError::from);
+
+        assert!(matches!(&error, Some(ShaderWaitError::MissingSource(_))));
+        assert_eq!(error.as_ref().map(ToString::to_string), expected);
+        assert_eq!(error.map(|error| error_chain(&error).to_string()), expected);
+    }
+
+    #[test]
+    fn embedded_shader_read_error_reports_the_path_and_reader_cause() {
+        let path = PathBuf::from("shaders");
+        let source = AssetReaderError::NotFound(path.clone());
+        let reason = source.to_string();
+        let error = ShaderWaitError::ReadSource { path, source };
+
+        assert_eq!(
+            error.to_string(),
+            "could not inspect embedded shader path \"shaders\""
+        );
+        assert_eq!(
+            error_chain(&error).to_string(),
+            format!("could not inspect embedded shader path \"shaders\": {reason}")
+        );
+    }
 }

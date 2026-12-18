@@ -30,6 +30,7 @@ mod brightness;
 mod cascade;
 #[cfg(feature = "bevy")]
 mod easing;
+mod error_chain;
 mod math;
 /// Convenience re-exports for glob imports.
 #[cfg(feature = "bevy")]
@@ -102,6 +103,7 @@ pub use easing::EasingSampler;
 pub use easing::EasingSlope;
 #[cfg(feature = "bevy")]
 pub use easing::EasingSlopes;
+pub use error_chain::error_chain;
 #[cfg(feature = "math")]
 pub use math::Angle;
 #[cfg(feature = "math")]

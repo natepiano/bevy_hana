@@ -352,7 +352,8 @@ fn diegetic_app() -> Result<App, String> {
     for _ in 0..4 {
         app.update();
     }
-    hana_shader_testing::wait_for_shaders(&mut app).map_err(|error| error.to_string())?;
+    hana_shader_testing::wait_for_shaders(&mut app)
+        .map_err(|error| hana_kana::error_chain(&error).to_string())?;
     Ok(app)
 }
 

@@ -9,30 +9,56 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
+use bevy::app::SubApp;
 use bevy::asset::Asset;
 use bevy::asset::RenderAssetUsages;
+use bevy::asset::UntypedAssetId;
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::visibility::ViewVisibility;
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::core_pipeline::core_3d::AlphaMask3d;
+use bevy::core_pipeline::core_3d::Opaque3d;
 use bevy::core_pipeline::core_3d::Transparent3d;
+use bevy::core_pipeline::deferred::AlphaMask3dDeferred;
+use bevy::core_pipeline::deferred::Opaque3dDeferred;
+use bevy::core_pipeline::oit::resolve::OitResolveBindGroup;
 use bevy::core_pipeline::oit::resolve::OitResolvePipelineId;
 use bevy::core_pipeline::oit::resolve::OitResolvePlugin;
+use bevy::core_pipeline::prepass::AlphaMask3dPrepass;
+use bevy::core_pipeline::prepass::Opaque3dPrepass;
+use bevy::ecs::entity::EntityHashMap;
 use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::query::Allow;
+use bevy::ecs::system::ReadOnlySystemParam;
 use bevy::ecs::system::SystemParam;
+use bevy::ecs::system::lifetimeless::SRes;
 use bevy::extract::sync_world::MainEntity;
+use bevy::extract::sync_world::MainEntityHashSet;
 use bevy::image::Image;
 use bevy::light::NotShadowCaster;
 use bevy::material::key::ErasedMaterialKey;
 use bevy::material::key::ErasedMaterialPipelineKey;
 use bevy::material::key::ErasedMeshPipelineKey;
+use bevy::material::labels::DrawFunctionLabel;
+use bevy::material::labels::InternedDrawFunctionLabel;
 use bevy::mesh::Indices;
 use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::DeferredAlphaMaskDrawFunction;
+use bevy::pbr::DeferredOpaqueDrawFunction;
+use bevy::pbr::DrawDepthOnlyPrepass;
+use bevy::pbr::DrawMaterial;
+use bevy::pbr::DrawPrepass;
 use bevy::pbr::ExtendedMaterial;
+use bevy::pbr::LightEntity;
 use bevy::pbr::MATERIAL_BIND_GROUP_INDEX;
+use bevy::pbr::MainPassAlphaMaskDrawFunction;
+use bevy::pbr::MainPassOpaqueDrawFunction;
+use bevy::pbr::MainPassTransmissiveDrawFunction;
+use bevy::pbr::MainPassTransparentDrawFunction;
 use bevy::pbr::MaterialExtension;
 use bevy::pbr::MaterialExtensionKey;
 use bevy::pbr::MaterialExtensionPipeline;
@@ -40,8 +66,17 @@ use bevy::pbr::MaterialPlugin;
 use bevy::pbr::MeshMaterial3d;
 use bevy::pbr::MeshPipelineKey;
 use bevy::pbr::PreparedMaterial;
+use bevy::pbr::PrepassAlphaMaskDrawFunction;
+use bevy::pbr::PrepassOpaqueDepthOnlyDrawFunction;
+use bevy::pbr::PrepassOpaqueDrawFunction;
+use bevy::pbr::Shadow;
+use bevy::pbr::ShadowsDepthOnlyDrawFunction;
+use bevy::pbr::ShadowsDrawFunction;
+use bevy::pbr::SpecializedMaterialPipelineCache;
 use bevy::pbr::StandardMaterial;
+use bevy::pbr::Transmissive3d;
 use bevy::pbr::ViewKeyCache;
+use bevy::pbr::ViewLightEntities;
 use bevy::pbr::alpha_mode_pipeline_key;
 use bevy::picking::Pickable;
 use bevy::prelude::AlphaMode;
@@ -57,6 +92,7 @@ use bevy::prelude::Entity;
 use bevy::prelude::GlobalTransform;
 use bevy::prelude::Handle;
 use bevy::prelude::IntoScheduleConfigs;
+use bevy::prelude::Local;
 use bevy::prelude::Mat4;
 use bevy::prelude::Mesh;
 use bevy::prelude::Mesh3d;
@@ -89,12 +125,23 @@ use bevy::render::GpuResourceAppExt;
 use bevy::render::Render;
 use bevy::render::RenderApp;
 use bevy::render::RenderSystems;
+use bevy::render::batching::NoAutomaticBatching;
 use bevy::render::erased_render_asset::ErasedRenderAssets;
 use bevy::render::mesh::RenderMesh;
 use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_phase::AddRenderCommand;
+use bevy::render::render_phase::DrawFunctionId;
+use bevy::render::render_phase::DrawFunctions;
+use bevy::render::render_phase::PhaseItem;
+use bevy::render::render_phase::RenderCommand;
+use bevy::render::render_phase::RenderCommandResult;
+use bevy::render::render_phase::TrackedRenderPass;
+#[cfg(test)]
 use bevy::render::render_phase::ViewSortedRenderPhases;
 use bevy::render::render_resource::AsBindGroup;
+#[cfg(test)]
 use bevy::render::render_resource::CachedPipelineState;
+#[cfg(test)]
 use bevy::render::render_resource::CachedRenderPipelineId;
 use bevy::render::render_resource::PipelineCache;
 use bevy::render::render_resource::PrimitiveTopology;
@@ -105,6 +152,7 @@ use bevy::render::renderer::RenderGraph;
 use bevy::render::renderer::RenderGraphSystems;
 use bevy::render::storage::ShaderBuffer;
 use bevy::render::view::ExtractedView;
+use bevy::render::view::RenderVisibleEntities;
 use bevy::shader::Shader;
 use bevy::shader::ShaderRef;
 use bevy::transform::TransformSystems;
@@ -119,7 +167,10 @@ use super::BatchRenderLayers;
 use super::CommandIndex;
 use super::Dirty;
 use super::ElementIndex;
+use super::PathExtendedMaterial;
 use super::TooltipDepthPriority;
+use super::TooltipPostResolve;
+use super::analytic_paths::PostOitResolveText3d;
 use super::ancestor_visibility::BatchVisibilityChanges;
 use super::batch_key;
 use super::batch_key::PipelineCompatibility;
@@ -1877,7 +1928,7 @@ impl Plugin for FillBatchPlugin {
     fn finish(&self, app: &mut App) {
         // DisplayCompensationPlugin inserts the textures during build.
         if app.get_sub_app(RenderApp).is_some()
-            && let Some(warmup) = prepare_tooltip_shadow_assets(app.world_mut())
+            && let Some(warmup) = prepare_tooltip_warmup_assets(app.world_mut())
         {
             if app.is_plugin_added::<OitResolvePlugin>() {
                 let handle = app
@@ -1887,45 +1938,48 @@ impl Plugin for FillBatchPlugin {
                 app.sub_app_mut(RenderApp)
                     .insert_resource(TooltipOitResolveShader(handle));
             }
-            app.sub_app_mut(RenderApp)
+            let render = app.sub_app_mut(RenderApp);
+            render.init_resource::<HeldTooltipBatches>();
+            let draws = TooltipDraws::register(render);
+            render
+                .insert_resource(draws)
+                .init_resource::<TooltipMaterials>()
                 .insert_resource(warmup)
-                .init_resource::<TooltipShadowRanks>()
-                .init_resource::<VisibleTooltipShadowBatches>()
-                .init_resource::<QueuedTooltipShadowPipelines>()
-                .init_gpu_resource::<WarmedTooltipShadows>()
+                .init_resource::<TooltipPipelineRanks>()
+                .init_resource::<VisibleTooltipBatches>()
+                .init_gpu_resource::<WarmedTooltipPipelines>()
                 .add_systems(
                     ExtractSchedule,
                     (
-                        extract_tooltip_shadow_ranks,
-                        extract_visible_tooltip_shadow_batches,
+                        extract_tooltip_pipeline_ranks,
+                        extract_visible_tooltip_batches,
                     ),
                 )
                 .add_systems(
                     Render,
                     (
-                        warm_tooltip_shadow_pipelines.in_set(RenderSystems::CreateViews),
-                        collect_visible_tooltip_shadow_pipelines
-                            .after(RenderSystems::Queue)
-                            .before(RenderSystems::PhaseSort),
+                        route_tooltip_materials.in_set(RenderSystems::PrepareMeshes),
+                        warm_tooltip_pipelines.in_set(RenderSystems::CreateViews),
                     ),
                 )
                 .add_systems(
                     RenderGraph,
-                    finish_visible_tooltip_shadow_pipelines.in_set(RenderGraphSystems::Begin),
+                    hold_unready_tooltips.in_set(RenderGraphSystems::Begin),
                 );
         }
     }
 }
 
 #[derive(Resource)]
-struct TooltipShadowWarmupAssets {
-    mesh:     Handle<Mesh>,
-    material: Handle<SdfExtendedMaterial>,
-    base:     StandardMaterial,
+struct TooltipWarmupAssets {
+    mesh:   Handle<Mesh>,
+    shadow: Handle<SdfExtendedMaterial>,
+    bodies: [Handle<SdfExtendedMaterial>; 3],
+    base:   StandardMaterial,
 }
 
 // The mesh and material supply Bevy with the layout and specialization key.
-fn prepare_tooltip_shadow_assets(world: &mut World) -> Option<TooltipShadowWarmupAssets> {
+fn prepare_tooltip_warmup_assets(world: &mut World) -> Option<TooltipWarmupAssets> {
     let display_table = world
         .get_resource::<DisplayCompensationTextures>()?
         .world
@@ -1940,34 +1994,51 @@ fn prepare_tooltip_shadow_assets(world: &mut World) -> Option<TooltipShadowWarmu
         unlit: true,
         ..material::default_panel_material()
     };
-    let mut material = sdf_batch_material(SdfBatchMaterialInput {
-        key: SdfBatchKey {
-            display_target:         PanelDisplayTarget::World,
-            z_index:                DrawZIndex::default(),
-            z_index_rank:           DrawZIndexRank::default(),
-            batch_family:           DrawBatchFamily::SdfSurface,
-            layers:                 BatchRenderLayers(RenderLayers::default()),
-            shadow:                 VisualShadow::None,
-            contiguous_drawn_run:   ContiguousDrawnRun::default(),
-            pipeline_compatibility: PipelineCompatibility::from(&base),
-            resource_compatibility: ResourceCompatibility::from(&base),
-            transparent_sort:       SdfTransparentSort::OverHost(DrawZIndexRank::default()),
-            batch_sharing:          SdfBatchSharing::AnyPanel,
-        },
-        records: records.clone(),
-        mesh_records,
-        display_table,
-    });
-    // Material preparation needs a storage binding for `material_table`.
-    material.extension.material_table = records;
-    let base = material.base.clone();
-    Some(TooltipShadowWarmupAssets {
+    let mut materials = world.resource_mut::<Assets<SdfExtendedMaterial>>();
+    let mut prepare = |sort, alpha, shadow| {
+        let mut compatibility = PipelineCompatibility::from(&base);
+        compatibility.alpha = alpha;
+        let mut material = sdf_batch_material(SdfBatchMaterialInput {
+            key:           SdfBatchKey {
+                display_target: PanelDisplayTarget::World,
+                z_index: DrawZIndex::default(),
+                z_index_rank: DrawZIndexRank::default(),
+                batch_family: DrawBatchFamily::SdfSurface,
+                layers: BatchRenderLayers(RenderLayers::default()),
+                shadow,
+                contiguous_drawn_run: ContiguousDrawnRun::default(),
+                pipeline_compatibility: compatibility,
+                resource_compatibility: ResourceCompatibility::from(&base),
+                transparent_sort: sort,
+                batch_sharing: SdfBatchSharing::AnyPanel,
+            },
+            records:       records.clone(),
+            mesh_records:  mesh_records.clone(),
+            display_table: display_table.clone(),
+        });
+        // Material preparation needs a storage binding for `material_table`.
+        material.extension.material_table = records.clone();
+        materials.add(material)
+    };
+    let shadow = prepare(
+        SdfTransparentSort::OverHost(DrawZIndexRank::default()),
+        BatchAlphaMode::Blend,
+        VisualShadow::None,
+    );
+    // Opaque world fills can use a mask for shadow casting. Blended surfaces
+    // cover screen fills and the separate border of a world tooltip.
+    let bodies = [
+        (BatchAlphaMode::Opaque, VisualShadow::None),
+        (BatchAlphaMode::Opaque, VisualShadow::Cast),
+        (BatchAlphaMode::Blend, VisualShadow::None),
+    ]
+    .map(|(alpha, shadow)| prepare(SdfTransparentSort::PanelRank, alpha, shadow));
+    Some(TooltipWarmupAssets {
         mesh: world
             .resource_mut::<Assets<Mesh>>()
             .add(inert_sdf_batch_mesh(1)),
-        material: world
-            .resource_mut::<Assets<SdfExtendedMaterial>>()
-            .add(material),
+        shadow,
+        bodies,
         base,
     })
 }
@@ -1980,12 +2051,12 @@ impl TooltipOitResolveShader {
 }
 
 #[derive(Resource)]
-struct TooltipShadowRanks {
+struct TooltipPipelineRanks {
     hosts:      HashSet<DrawZIndexRank>,
     body_limit: usize,
 }
 
-impl Default for TooltipShadowRanks {
+impl Default for TooltipPipelineRanks {
     fn default() -> Self {
         Self {
             hosts:      HashSet::from([DrawZIndexRank::default()]),
@@ -1995,34 +2066,42 @@ impl Default for TooltipShadowRanks {
 }
 
 #[derive(Default, Resource)]
-struct WarmedTooltipShadows {
-    views:     HashMap<MeshPipelineKey, TooltipShadowViewWarmup>,
+struct WarmedTooltipPipelines {
+    views:     HashMap<MeshPipelineKey, TooltipViewWarmup>,
     last_view: Option<MeshPipelineKey>,
 }
 
-impl WarmedTooltipShadows {
+impl WarmedTooltipPipelines {
     // Large rank limits can take several frames to warm.
     const REQUESTS_PER_FRAME: usize = 16;
 }
 
-#[derive(Default)]
-struct TooltipShadowViewWarmup {
-    completed_ranks: Option<(usize, usize)>,
-    next_body_rank:  HashMap<DrawZIndexRank, usize>,
-    retries:         VecDeque<(DrawZIndexRank, usize)>,
+/// A body material or a shadow rank that needs pipeline warmup.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum TooltipWarmupBand {
+    Body(usize),
+    Shadow(DrawZIndexRank),
 }
 
-impl TooltipShadowViewWarmup {
-    fn is_complete(&self, ranks: &TooltipShadowRanks) -> bool {
+#[derive(Default)]
+struct TooltipViewWarmup {
+    completed_ranks: Option<(usize, usize)>,
+    next_rank:       HashMap<TooltipWarmupBand, usize>,
+    retries:         VecDeque<(TooltipWarmupBand, usize)>,
+}
+
+impl TooltipViewWarmup {
+    fn is_complete(&self, ranks: &TooltipPipelineRanks) -> bool {
         self.retries.is_empty()
             && self.completed_ranks == Some((ranks.hosts.len(), ranks.body_limit))
     }
 
     fn take_requests(
         &mut self,
-        ranks: &TooltipShadowRanks,
+        ranks: &TooltipPipelineRanks,
+        body_material_count: usize,
         limit: usize,
-    ) -> Vec<(DrawZIndexRank, usize)> {
+    ) -> Vec<(TooltipWarmupBand, usize)> {
         // Leave room for new requests when a failed request needs another retry.
         let retry_count = self.retries.len().min(limit.div_ceil(2));
         let mut requests = Vec::with_capacity(limit);
@@ -2031,12 +2110,15 @@ impl TooltipShadowViewWarmup {
         if self.completed_ranks == Some(rank_limits) {
             return requests;
         }
-        for &host_rank in &ranks.hosts {
-            let next = self.next_body_rank.entry(host_rank).or_default();
+        let bands = (0..body_material_count)
+            .map(TooltipWarmupBand::Body)
+            .chain(ranks.hosts.iter().copied().map(TooltipWarmupBand::Shadow));
+        for band in bands {
+            let next = self.next_rank.entry(band).or_default();
             // Layout can omit authored z-index levels that do not draw.
             let remaining = limit - requests.len();
             let end = (*next + remaining).min(ranks.body_limit + 1);
-            requests.extend((*next..end).map(|body_rank| (host_rank, body_rank)));
+            requests.extend((*next..end).map(|rank| (band, rank)));
             *next = end;
             if requests.len() == limit {
                 return requests;
@@ -2047,12 +2129,12 @@ impl TooltipShadowViewWarmup {
     }
 }
 
-fn extract_tooltip_shadow_ranks(
+fn extract_tooltip_pipeline_ranks(
     panels: Extract<
         Query<&ComputedDiegeticPanel, (Changed<ComputedDiegeticPanel>, Allow<Disabled>)>,
     >,
     tooltips: Extract<Query<&Tooltip, (Changed<Tooltip>, Allow<Disabled>)>>,
-    mut ranks: ResMut<TooltipShadowRanks>,
+    mut ranks: ResMut<TooltipPipelineRanks>,
 ) {
     ranks.hosts.extend(
         panels
@@ -2067,10 +2149,10 @@ fn extract_tooltip_shadow_ranks(
 }
 
 // `base_specialize` needs `&mut World` to write Bevy's shared material pipeline cache.
-fn warm_tooltip_shadow_pipelines(world: &mut World) {
+fn warm_tooltip_pipelines(world: &mut World) {
     let view_keys = world.resource::<ViewKeyCache>();
-    let ranks = world.resource::<TooltipShadowRanks>();
-    let warmed = world.resource::<WarmedTooltipShadows>();
+    let ranks = world.resource::<TooltipPipelineRanks>();
+    let warmed = world.resource::<WarmedTooltipPipelines>();
     if view_keys.values().all(|key| {
         warmed
             .views
@@ -2080,67 +2162,84 @@ fn warm_tooltip_shadow_pipelines(world: &mut World) {
         return;
     }
 
-    let assets = world.resource::<TooltipShadowWarmupAssets>();
+    let assets = world.resource::<TooltipWarmupAssets>();
     let meshes = world.resource::<RenderAssets<RenderMesh>>();
     let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
-    let (Some(mesh), Some(material)) = (
+    let (Some(mesh), Some(shadow)) = (
         meshes.get(assets.mesh.id()),
-        materials.get(assets.material.id()),
+        materials.get(assets.shadow.id()),
     ) else {
         return;
     };
-    let properties = material.properties.clone();
-    let Some(specialize) = properties.base_specialize else {
+    let Some(bodies) = assets
+        .bodies
+        .iter()
+        .map(|handle| {
+            materials
+                .get(handle.id())
+                .map(|material| material.properties.clone())
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
         return;
     };
+    let shadow = shadow.properties.clone();
     let layout = mesh.layout.clone();
+    let mesh_bits = MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
     let base = assets.base.clone();
-    let base_key = properties
-        .mesh_pipeline_key_bits
-        .downcast::<MeshPipelineKey>()
-        | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
     let mut view_keys = view_keys.values().copied().collect::<Vec<_>>();
     view_keys.sort_unstable_by_key(MeshPipelineKey::bits);
     view_keys.dedup();
-    world.resource_scope(|world, mut warmed: Mut<WarmedTooltipShadows>| {
-        let mut remaining = WarmedTooltipShadows::REQUESTS_PER_FRAME;
+    world.resource_scope(|world, mut warmed: Mut<WarmedTooltipPipelines>| {
+        let mut remaining = WarmedTooltipPipelines::REQUESTS_PER_FRAME;
         // Give the next view the first turn when this frame uses all attempts.
         let first = warmed.last_view.map_or(0, |last| {
             view_keys.partition_point(|key| key.bits() <= last.bits())
         });
         for &view_key in view_keys[first..].iter().chain(&view_keys[..first]) {
             let view = warmed.views.entry(view_key).or_default();
-            let ranks = world.resource::<TooltipShadowRanks>();
+            let ranks = world.resource::<TooltipPipelineRanks>();
             if view.is_complete(ranks) {
                 continue;
             }
-            let requests = view.take_requests(ranks, remaining);
+            let requests = view.take_requests(ranks, bodies.len(), remaining);
             remaining -= requests.len();
-            let mesh_key = view_key
-                | base_key
-                | alpha_mode_pipeline_key(
-                    properties.alpha_mode,
-                    &Msaa::from_samples(view_key.msaa_samples()),
-                );
             let mut base = base.clone();
-            for (host_rank, body_rank) in requests {
+            for (band, rank_index) in requests {
+                let rank = DrawZIndexRank::from(rank_index);
+                let (properties, bias) = match band {
+                    TooltipWarmupBand::Body(index) => (&bodies[index], rank.screen_depth_bias()),
+                    TooltipWarmupBand::Shadow(host) => {
+                        (&shadow, host.screen_tooltip_shadow_depth_bias())
+                    },
+                };
                 // `StandardMaterialKey` stores the integer part of the sort bias.
                 // `after_earlier_runs` keeps the bias in the same rank.
-                base.depth_bias = host_rank.screen_tooltip_shadow_depth_bias().get();
+                base.depth_bias = bias.get();
                 let mut material_key = properties
                     .material_key
                     .to_key::<<SdfExtendedMaterial as AsBindGroup>::Data>();
                 material_key.base = (&base).into();
-                material_key.extension.hardware_depth_bias =
-                    DrawZIndexRank::from(body_rank).hardware_depth_bias();
+                material_key.extension.hardware_depth_bias = rank.hardware_depth_bias();
+                let mesh_key = view_key
+                    | mesh_bits
+                    | properties
+                        .mesh_pipeline_key_bits
+                        .downcast::<MeshPipelineKey>()
+                    | alpha_mode_pipeline_key(
+                        properties.alpha_mode,
+                        &Msaa::from_samples(view_key.msaa_samples()),
+                    );
                 let key = ErasedMaterialPipelineKey {
                     type_id:      TypeId::of::<SdfExtendedMaterial>(),
                     mesh_key:     ErasedMeshPipelineKey::new(mesh_key),
                     material_key: ErasedMaterialKey::new(material_key),
                 };
-                if let Err(error) = specialize(world, key, &layout, &properties) {
-                    view.retries.push_back((host_rank, body_rank));
-                    bevy::log::debug!(%error, "tooltip shadow pipeline warmup will retry");
+                if let Some(specialize) = properties.base_specialize
+                    && let Err(error) = specialize(world, key, &layout, properties)
+                {
+                    view.retries.push_back((band, rank_index));
+                    bevy::log::debug!(%error, "tooltip pipeline warmup will retry");
                 }
             }
             if remaining == 0 {
@@ -2151,76 +2250,287 @@ fn warm_tooltip_shadow_pipelines(world: &mut World) {
     });
 }
 
-#[derive(Component)]
-struct TooltipShadowBatch;
-
-#[derive(Default, Resource)]
-struct VisibleTooltipShadowBatches(Vec<MainEntity>);
-
-#[derive(Default, Resource)]
-struct QueuedTooltipShadowPipelines(HashSet<CachedRenderPipelineId>);
-
-fn extract_visible_tooltip_shadow_batches(
-    batches: Extract<Query<(Entity, &ViewVisibility), With<TooltipShadowBatch>>>,
-    mut visible: ResMut<VisibleTooltipShadowBatches>,
-) {
-    visible.0.clear();
-    visible.0.extend(
-        batches
-            .iter()
-            .filter(|(_, visibility)| visibility.get())
-            .map(|(entity, _)| MainEntity::from(entity)),
-    );
+/// The part of a tooltip that a batch draws.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum TooltipBatchPart {
+    Body,
+    Shadow,
+    Text,
 }
 
-fn collect_visible_tooltip_shadow_pipelines(
-    batches: Res<VisibleTooltipShadowBatches>,
-    views: Query<(&ExtractedView, Option<&OitResolvePipelineId>)>,
-    phases: Res<ViewSortedRenderPhases<Transparent3d>>,
-    resolve_shader: Option<Res<TooltipOitResolveShader>>,
-    asset_server: Res<AssetServer>,
-    mut queued: ResMut<QueuedTooltipShadowPipelines>,
+/// Connects a render batch to its tooltip so its parts can draw together.
+#[derive(Component)]
+pub(super) struct TooltipBatch {
+    pub(super) panel: Entity,
+    pub(super) part:  TooltipBatchPart,
+}
+
+/// Extracted body, shadow, and text batches grouped by tooltip.
+#[derive(Default, Resource)]
+struct VisibleTooltipBatches(EntityHashMap<Vec<(MainEntity, TooltipBatchPart)>>);
+
+/// Batches to skip in each camera view and its light views.
+#[derive(Default, Resource)]
+struct HeldTooltipBatches(EntityHashMap<MainEntityHashSet>);
+
+fn extract_visible_tooltip_batches(
+    batches: Extract<
+        Query<(
+            Entity,
+            &ViewVisibility,
+            &TooltipBatch,
+            Option<&MeshMaterial3d<SdfExtendedMaterial>>,
+            Option<&MeshMaterial3d<PathExtendedMaterial>>,
+        )>,
+    >,
+    mut materials: ResMut<TooltipMaterials>,
+    mut visible: ResMut<VisibleTooltipBatches>,
 ) {
-    queued.0.clear();
+    visible.0.retain(|_, batches| {
+        let populated = !batches.is_empty();
+        batches.clear();
+        populated
+    });
+    materials.0.clear();
+    for (entity, visibility, tooltip, sdf, text) in &batches {
+        // Hidden batches can enter light views before a camera sees them.
+        if let Some(id) = sdf
+            .map(|m| m.0.id().untyped())
+            .or_else(|| text.map(|m| m.0.id().untyped()))
+        {
+            materials.0.push(id);
+        }
+        if visibility.get() {
+            visible
+                .0
+                .entry(tooltip.panel)
+                .or_default()
+                .push((entity.into(), tooltip.part));
+        }
+    }
+}
+
+/// Reports whether a view can draw the tooltip and resolve its shadow.
+#[derive(SystemParam)]
+struct TooltipPipelineReadiness<'w> {
+    cache:          Res<'w, PipelineCache>,
+    asset_server:   Res<'w, AssetServer>,
+    resolve_shader: Option<Res<'w, TooltipOitResolveShader>>,
+    resolve_group:  Option<Res<'w, OitResolveBindGroup>>,
+}
+
+impl TooltipPipelineReadiness<'_> {
+    fn resolve_is_ready(&self, resolve: OitResolvePipelineId) -> bool {
+        self.resolve_group.is_some()
+            && self
+                .resolve_shader
+                .as_ref()
+                .is_none_or(|shader| self.asset_server.is_loaded(shader.0.id()))
+            && self.cache.get_render_pipeline(resolve.0).is_some()
+    }
+}
+
+fn hold_unready_tooltips(
+    batches: Res<VisibleTooltipBatches>,
+    views: Query<(
+        Entity,
+        &ExtractedView,
+        &RenderVisibleEntities,
+        Option<&OitResolvePipelineId>,
+        Option<&ViewLightEntities>,
+    )>,
+    light_views: Query<(Entity, &LightEntity)>,
+    material_pipelines: Res<SpecializedMaterialPipelineCache>,
+    readiness: TooltipPipelineReadiness,
+    mut held: ResMut<HeldTooltipBatches>,
+    mut visible_batches: Local<Vec<(MainEntity, TooltipBatchPart)>>,
+    mut shared_shadow_holds: Local<MainEntityHashSet>,
+) {
+    // HeldTooltipBatches drops its sets here. Each held view allocates a new set each frame.
+    held.0.clear();
     if batches.0.is_empty() {
         return;
     }
-    let resolve_shader_loaded = resolve_shader
-        .as_ref()
-        .is_none_or(|shader| asset_server.is_loaded(shader.0.id()));
-    // PipelineCache keeps the request pending until it compiles with all imports.
-    for (view, resolve) in &views {
-        let Some(phase) = phases.get(&view.retained_view_entity) else {
+    shared_shadow_holds.clear();
+    for (view_entity, view, visible, resolve, lights) in &views {
+        let Some(meshes) = visible.get::<Mesh3d>() else {
             continue;
         };
-        let mut shadows = batches
-            .0
-            .iter()
-            .filter_map(|&batch| phase.items.get(&(Entity::PLACEHOLDER, batch)))
-            .map(|item| item.pipeline)
-            .peekable();
-        if shadows.peek().is_none() {
-            continue;
+        let pipelines = material_pipelines.get(&view.retained_view_entity);
+        for batches in batches.0.values() {
+            visible_batches.clear();
+            visible_batches.extend(batches.iter().copied().filter(|(entity, _)| {
+                meshes.entities_gpu_culling.contains_key(entity)
+                    || meshes
+                        .entities_cpu_culling
+                        .binary_search_by_key(entity, |(_, visible)| *visible)
+                        .is_ok()
+            }));
+            if visible_batches.is_empty() {
+                continue;
+            }
+            let has_body = visible_batches
+                .iter()
+                .any(|(_, part)| *part == TooltipBatchPart::Body);
+            let ready = has_body
+                && visible_batches.iter().all(|(entity, part)| {
+                    pipelines
+                        .and_then(|pipelines| pipelines.get(entity))
+                        .is_some_and(|&pipeline| {
+                            readiness.cache.get_render_pipeline(pipeline).is_some()
+                        })
+                        && (*part != TooltipBatchPart::Shadow
+                            || resolve
+                                .copied()
+                                .is_none_or(|resolve| readiness.resolve_is_ready(resolve)))
+                });
+            if !ready {
+                held.0
+                    .entry(view_entity)
+                    .or_default()
+                    .extend(visible_batches.iter().map(|&(entity, _)| entity));
+                let casters = || batches.iter().map(|&(entity, _)| entity);
+                if let Some(lights) = lights {
+                    for &light in &lights.lights {
+                        held.0.entry(light).or_default().extend(casters());
+                    }
+                }
+                shared_shadow_holds.extend(casters());
+            }
         }
-        let resolve = resolve.filter(|_| resolve_shader_loaded);
-        queued
-            .0
-            .extend(resolve.map(|resolve| resolve.0).into_iter().chain(shadows));
+    }
+    if !shared_shadow_holds.is_empty() {
+        // Point and spot lights share shadow maps across cameras.
+        for (light, kind) in &light_views {
+            if !matches!(kind, LightEntity::Directional { .. }) {
+                held.0
+                    .entry(light)
+                    .or_default()
+                    .extend(shared_shadow_holds.iter().copied());
+            }
+        }
     }
 }
 
-fn finish_visible_tooltip_shadow_pipelines(
-    queued: Res<QueuedTooltipShadowPipelines>,
-    mut cache: ResMut<PipelineCache>,
-) {
-    for &pipeline in &queued.0 {
-        if matches!(
-            cache.get_render_pipeline_state(pipeline),
-            CachedPipelineState::Creating(_)
-        ) {
-            cache.block_on_render_pipeline(pipeline);
+/// Only tooltip materials use this command before the standard Bevy draw commands.
+struct CheckTooltipHold;
+
+impl<P: PhaseItem> RenderCommand<P> for CheckTooltipHold {
+    type Param = SRes<HeldTooltipBatches>;
+    type ViewQuery = Entity;
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &P,
+        view: Entity,
+        _: Option<()>,
+        held: Res<'w, HeldTooltipBatches>,
+        _: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        if held
+            .0
+            .get(&view)
+            .is_some_and(|entities| entities.contains(&item.main_entity()))
+        {
+            RenderCommandResult::Skip
+        } else {
+            RenderCommandResult::Success
         }
     }
+}
+
+/// Each tooltip batch owns a separate SDF or text material.
+#[derive(Resource, Default)]
+struct TooltipMaterials(Vec<UntypedAssetId>);
+
+/// Maps Bevy material labels to the corresponding tooltip commands.
+#[derive(Resource)]
+struct TooltipDraws(HashMap<InternedDrawFunctionLabel, DrawFunctionId>);
+
+impl TooltipDraws {
+    fn register(render: &mut SubApp) -> Self {
+        let mut draws = Self(HashMap::new());
+        draws.add::<Opaque3d, DrawMaterial>(render, MainPassOpaqueDrawFunction);
+        draws.add::<AlphaMask3d, DrawMaterial>(render, MainPassAlphaMaskDrawFunction);
+        draws.add::<Transmissive3d, DrawMaterial>(render, MainPassTransmissiveDrawFunction);
+        draws.add::<Transparent3d, DrawMaterial>(render, MainPassTransparentDrawFunction);
+        draws.add::<Opaque3dPrepass, DrawPrepass>(render, PrepassOpaqueDrawFunction);
+        draws.add::<Opaque3dPrepass, DrawDepthOnlyPrepass>(
+            render,
+            PrepassOpaqueDepthOnlyDrawFunction,
+        );
+        draws.add::<AlphaMask3dPrepass, DrawPrepass>(render, PrepassAlphaMaskDrawFunction);
+        draws.add::<Opaque3dDeferred, DrawPrepass>(render, DeferredOpaqueDrawFunction);
+        draws.add::<AlphaMask3dDeferred, DrawPrepass>(render, DeferredAlphaMaskDrawFunction);
+        draws.add::<Shadow, DrawPrepass>(render, ShadowsDrawFunction);
+        draws.add::<Shadow, DrawDepthOnlyPrepass>(render, ShadowsDepthOnlyDrawFunction);
+        if render
+            .world()
+            .contains_resource::<DrawFunctions<PostOitResolveText3d>>()
+            && let Some(&transparent) = draws.0.get(&MainPassTransparentDrawFunction.intern())
+        {
+            let post = register_tooltip_draw::<PostOitResolveText3d, DrawMaterial>(render);
+            render.insert_resource(TooltipPostResolve { transparent, post });
+        }
+        draws
+    }
+
+    fn add<P, C>(&mut self, render: &mut SubApp, label: impl DrawFunctionLabel)
+    where
+        P: PhaseItem,
+        C: RenderCommand<P> + Send + Sync + 'static,
+        C::Param: ReadOnlySystemParam,
+    {
+        if render.world().contains_resource::<DrawFunctions<P>>() {
+            self.0
+                .insert(label.intern(), register_tooltip_draw::<P, C>(render));
+        }
+    }
+}
+
+fn register_tooltip_draw<P, C>(render: &mut SubApp) -> DrawFunctionId
+where
+    P: PhaseItem,
+    C: RenderCommand<P> + Send + Sync + 'static,
+    C::Param: ReadOnlySystemParam,
+{
+    render.add_render_command::<P, (CheckTooltipHold, C)>();
+    render
+        .world()
+        .resource::<DrawFunctions<P>>()
+        .read()
+        .id::<(CheckTooltipHold, C)>()
+}
+
+fn route_tooltip_materials(
+    batches: Res<TooltipMaterials>,
+    draws: Res<TooltipDraws>,
+    mut materials: ResMut<ErasedRenderAssets<PreparedMaterial>>,
+) -> bevy::ecs::error::Result {
+    for &id in &batches.0 {
+        let Some(material) = materials.get_mut(id) else {
+            continue;
+        };
+        if material
+            .properties
+            .get_draw_function(MainPassTransparentDrawFunction)
+            == draws
+                .0
+                .get(&MainPassTransparentDrawFunction.intern())
+                .copied()
+        {
+            continue;
+        }
+        // Bevy creates a new Arc for each preparation. Specialization later copies the Arc.
+        let properties = Arc::get_mut(&mut material.properties)
+            .ok_or_else(|| format!("Bevy shared tooltip material {id:?} before specialization"))?;
+        for (label, draw) in &mut properties.draw_functions {
+            if let Some(&replacement) = draws.0.get(label) {
+                *draw = replacement;
+            }
+        }
+    }
+    Ok(())
 }
 
 type SdfBatchPanels<'w, 's> = Query<
@@ -3058,8 +3368,18 @@ fn spawn_sdf_batch_entity(
     if key.shadow == VisualShadow::None {
         entity.insert(NotShadowCaster);
     }
-    if key.fragment_paint() == SdfFragmentPaint::TooltipShadow {
-        entity.insert(TooltipShadowBatch);
+    if let SdfBatchSharing::TooltipOnly(panel) = key.batch_sharing {
+        // A held batch must never be the representative of a different tooltip.
+        entity.insert((
+            TooltipBatch {
+                panel,
+                part: match key.fragment_paint() {
+                    SdfFragmentPaint::Surface => TooltipBatchPart::Body,
+                    SdfFragmentPaint::TooltipShadow => TooltipBatchPart::Shadow,
+                },
+            },
+            NoAutomaticBatching,
+        ));
     }
     batch.allocation = SdfBatchAllocation::Allocated {
         entity:    entity.id(),
@@ -3219,7 +3539,6 @@ mod tests {
     use std::ops::Range;
     use std::path::Path;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use bevy::asset::Asset;
@@ -3288,7 +3607,6 @@ mod tests {
     use crate::panel::DiegeticPanelCommands;
     use crate::panel::HeadlessLayoutPlugin;
     use crate::panel::LifetimeTotal;
-    use crate::render::PathExtendedMaterial;
     use crate::render::TooltipDepthPriority;
     use crate::render::constants::RELATIVE_DEPTH_STEP;
     use crate::render::display_compensation::DisplayCompensationPlugin;
@@ -3332,14 +3650,17 @@ mod tests {
         main_world.spawn((tooltip, Disabled));
         let mut render_world = World::new();
         render_world.insert_resource(main_world);
-        render_world.init_resource::<TooltipShadowRanks>();
+        render_world.init_resource::<TooltipPipelineRanks>();
 
         assert!(
             render_world
-                .run_system_once(extract_tooltip_shadow_ranks)
+                .run_system_once(extract_tooltip_pipeline_ranks)
                 .is_ok()
         );
-        assert_eq!(render_world.resource::<TooltipShadowRanks>().body_limit, 1);
+        assert_eq!(
+            render_world.resource::<TooltipPipelineRanks>().body_limit,
+            1
+        );
     }
 
     #[derive(Resource, Default)]
@@ -3366,7 +3687,9 @@ mod tests {
         let mut probe = world.resource_mut::<ShadowSpecializationProbe>();
         let fail = match probe.failure {
             ShadowSpecializationFailure::Never => false,
-            ShadowSpecializationFailure::FirstAttempt => probe.attempted.is_empty(),
+            ShadowSpecializationFailure::FirstAttempt => {
+                is_shadow_warmup_key(&key) && !probe.attempted.iter().any(is_shadow_warmup_key)
+            },
             ShadowSpecializationFailure::Views(views) => {
                 key.mesh_key.downcast::<MeshPipelineKey>().intersects(views)
             },
@@ -3381,6 +3704,16 @@ mod tests {
         Ok(CachedRenderPipelineId::new(0))
     }
 
+    fn is_shadow_warmup_key(key: &ErasedMaterialPipelineKey) -> bool {
+        matches!(
+            key.material_key
+                .to_key::<<SdfExtendedMaterial as AsBindGroup>::Data>()
+                .extension
+                .fragment_paint,
+            SdfFragmentPaint::TooltipShadow
+        )
+    }
+
     fn shadow_warmup_world(view_keys: &[MeshPipelineKey], body_limit: usize) -> World {
         use bevy::render::view::RetainedViewEntity;
 
@@ -3392,7 +3725,7 @@ mod tests {
             identity: Handle::default(),
             world:    Handle::default(),
         });
-        let assets = prepare_tooltip_shadow_assets(&mut world).expect("warmup assets");
+        let assets = prepare_tooltip_warmup_assets(&mut world).expect("warmup assets");
         let mesh = world
             .resource::<Assets<Mesh>>()
             .get(&assets.mesh)
@@ -3408,23 +3741,24 @@ mod tests {
                 layout:       mesh.get_mesh_vertex_buffer_layout(&mut default()),
             },
         );
-        let material = world
-            .resource::<Assets<SdfExtendedMaterial>>()
-            .get(&assets.material)
-            .expect("warmup material");
         let mut materials = ErasedRenderAssets::default();
-        materials.insert(
-            assets.material.id(),
-            PreparedMaterial {
-                binding:    default(),
-                properties: Arc::new(MaterialProperties {
-                    material_key: ErasedMaterialKey::new(material.bind_group_data()),
-                    mesh_pipeline_key_bits: ErasedMeshPipelineKey::new(MeshPipelineKey::empty()),
-                    base_specialize: Some(specialize_test_shadow),
-                    ..default()
-                }),
-            },
-        );
+        let authored = world.resource::<Assets<SdfExtendedMaterial>>();
+        for handle in assets.bodies.iter().chain(std::iter::once(&assets.shadow)) {
+            let material = authored.get(handle).expect("warmup material");
+            materials.insert(
+                handle.id(),
+                PreparedMaterial {
+                    binding: default(),
+                    properties: Arc::new(MaterialProperties {
+                        alpha_mode: material.base.alpha_mode,
+                        material_key: ErasedMaterialKey::new(material.bind_group_data()),
+                        mesh_pipeline_key_bits: ErasedMeshPipelineKey::new(MeshPipelineKey::empty()),
+                        base_specialize: Some(specialize_test_shadow),
+                        ..default()
+                    }),
+                },
+            );
+        }
         let mut views = ViewKeyCache::default();
         for &key in view_keys {
             let camera = world.spawn_empty().id();
@@ -3434,11 +3768,11 @@ mod tests {
         world.insert_resource(meshes);
         world.insert_resource(materials);
         world.insert_resource(views);
-        world.insert_resource(TooltipShadowRanks {
+        world.insert_resource(TooltipPipelineRanks {
             body_limit,
             ..default()
         });
-        world.init_resource::<WarmedTooltipShadows>();
+        world.init_resource::<WarmedTooltipPipelines>();
         world.init_resource::<ShadowSpecializationProbe>();
         world
     }
@@ -3449,17 +3783,34 @@ mod tests {
         world.resource_mut::<ShadowSpecializationProbe>().failure =
             ShadowSpecializationFailure::FirstAttempt;
 
-        warm_tooltip_shadow_pipelines(&mut world);
+        warm_tooltip_pipelines(&mut world);
         let probe = world.resource::<ShadowSpecializationProbe>();
-        assert_eq!(probe.attempted.len(), 1);
-        assert_eq!(probe.succeeded, Vec::<ErasedMaterialPipelineKey>::new());
-        let failed = probe.attempted[0].clone();
+        let mut attempts = probe
+            .attempted
+            .iter()
+            .filter(|key| is_shadow_warmup_key(key));
+        let failed = attempts
+            .next()
+            .expect("expected one shadow warmup attempt")
+            .clone();
+        assert!(attempts.next().is_none());
+        assert!(!probe.succeeded.iter().any(is_shadow_warmup_key));
 
-        warm_tooltip_shadow_pipelines(&mut world);
-        warm_tooltip_shadow_pipelines(&mut world);
+        warm_tooltip_pipelines(&mut world);
+        warm_tooltip_pipelines(&mut world);
         let probe = world.resource::<ShadowSpecializationProbe>();
-        assert_eq!(probe.attempted, [failed.clone(), failed.clone()]);
-        assert_eq!(probe.succeeded, [failed]);
+        let attempts = probe
+            .attempted
+            .iter()
+            .filter(|key| is_shadow_warmup_key(key))
+            .collect::<Vec<_>>();
+        let successes = probe
+            .succeeded
+            .iter()
+            .filter(|key| is_shadow_warmup_key(key))
+            .collect::<Vec<_>>();
+        assert_eq!(attempts, [&failed, &failed]);
+        assert_eq!(successes, [&failed]);
     }
 
     #[test]
@@ -3471,7 +3822,7 @@ mod tests {
         ];
         keys.sort_unstable_by_key(MeshPipelineKey::bits);
         let [first, second, healthy] = keys;
-        let limit = WarmedTooltipShadows::REQUESTS_PER_FRAME;
+        let limit = WarmedTooltipPipelines::REQUESTS_PER_FRAME;
         let mut world = shadow_warmup_world(&keys, limit);
         world.resource_mut::<ShadowSpecializationProbe>().failure =
             ShadowSpecializationFailure::Views(first | second);
@@ -3481,7 +3832,7 @@ mod tests {
                 .resource::<ShadowSpecializationProbe>()
                 .attempted
                 .len();
-            warm_tooltip_shadow_pipelines(&mut world);
+            warm_tooltip_pipelines(&mut world);
             let probe = world.resource::<ShadowSpecializationProbe>();
             let attempts = &probe.attempted[before..];
             assert_eq!(attempts.len(), limit);
@@ -3510,9 +3861,11 @@ mod tests {
         use std::sync::mpsc::Receiver;
         use std::sync::mpsc::RecvTimeoutError;
         use std::sync::mpsc::Sender;
+        use std::sync::mpsc::TryRecvError;
         use std::task::Poll;
         use std::task::Waker;
         use std::thread;
+        use std::time::Instant;
 
         use bevy::asset::AssetLoader;
         use bevy::asset::AssetPath;
@@ -3543,8 +3896,8 @@ mod tests {
         use bevy::render::renderer::RenderDevice;
         use bevy::render::view::RetainedViewEntity;
         use bevy::render::view::Tonemapping;
+        use bevy::render::view::screenshot::CapturedScreenshots;
         use bevy::render::view::screenshot::Screenshot;
-        use bevy::render::view::screenshot::ScreenshotCaptured;
         use bevy::shader::ShaderLoader;
         use bevy::shader::ShaderLoaderError;
         use bevy::shader::ShaderSettings;
@@ -3561,6 +3914,7 @@ mod tests {
         use crate::RequestWidgetFocus;
         use crate::StableTransparency;
         use crate::Unit;
+        use crate::text::GlyphCache;
 
         enum ResolveLoadGate {
             Closed(Option<Waker>),
@@ -3707,9 +4061,10 @@ mod tests {
         impl<'a> Fixture<'a> {
             const TARGET_WIDTH: u32 = 256;
             const TARGET_HEIGHT: u32 = 128;
-            const SHADOW_UPDATE_LIMIT: usize = 30;
 
-            fn new(app: &'a mut App) -> Result<Self, String> {
+            fn new(app: &'a mut App) -> Result<Self, String> { Self::with_tooltip_text(app, None) }
+
+            fn with_tooltip_text(app: &'a mut App, words: Option<&str>) -> Result<Self, String> {
                 let window = app
                     .world_mut()
                     .spawn((
@@ -3734,27 +4089,28 @@ mod tests {
                 ));
                 let (camera, target) = Self::spawn_capture_camera(world, transform, 0);
 
-                let host = spawn_shadow_host(app)?;
-                for _ in 0..4 {
+                let host = spawn_shadow_host(app, words)?;
+                let (widget, controller) = loop {
                     app.update();
-                }
-                let widget = app
-                    .world_mut()
-                    .run_system_once(move |widgets: PanelWidgetReader| {
-                        widgets.entity(host, &PanelElementId::named("tooltip-target"))
-                    })
-                    .map_err(|error| error.to_string())?
-                    .ok_or("tooltip target widget")?;
-                let controller = app
-                    .world()
-                    .get::<Tooltips>(widget)
-                    .and_then(|tooltips| tooltips.iter().next())
-                    .ok_or("tooltip controller")?;
+                    if let Some(widget) = app
+                        .world_mut()
+                        .run_system_cached_with(
+                            |In(host): In<Entity>, widgets: PanelWidgetReader| {
+                                widgets.entity(host, &PanelElementId::named("tooltip-target"))
+                            },
+                            host,
+                        )
+                        .map_err(|error| error.to_string())?
+                        && let Some(controller) = app
+                            .world()
+                            .get::<Tooltips>(widget)
+                            .and_then(|tooltips| tooltips.iter().next())
+                    {
+                        break (widget, controller);
+                    }
+                };
                 app.world_mut().entity_mut(controller).insert(Disabled);
                 hana_shader_testing::wait_for_shaders(app).map_err(|error| error.to_string())?;
-                for _ in 0..4 {
-                    app.update();
-                }
                 Ok(Self {
                     app,
                     target,
@@ -3763,6 +4119,24 @@ mod tests {
                     widget,
                     controller,
                 })
+            }
+
+            fn wait_for_tooltip_warmup(&mut self) {
+                let view = RetainedViewEntity::new(self.camera.into(), None, 0);
+                loop {
+                    let render = self.app.sub_app(RenderApp).world();
+                    let ranks = render.resource::<TooltipPipelineRanks>();
+                    if let Some(key) = render.resource::<ViewKeyCache>().get(&view)
+                        && render
+                            .resource::<WarmedTooltipPipelines>()
+                            .views
+                            .get(key)
+                            .is_some_and(|warmup| warmup.is_complete(ranks))
+                    {
+                        return;
+                    }
+                    self.app.update();
+                }
             }
 
             fn focus(&mut self) {
@@ -3867,23 +4241,61 @@ mod tests {
                 Err(format!("the resolve pipeline must stay queued: {state:?}"))
             }
 
-            fn shadow_batch(&self) -> Option<Entity> {
+            fn painted_batches(&self, paint: SdfFragmentPaint) -> impl Iterator<Item = Entity> {
                 self.app
                     .world()
                     .resource::<SdfBatchStore>()
                     .batches()
-                    .find_map(|(key, batch)| {
-                        if matches!(key.fragment_paint(), SdfFragmentPaint::TooltipShadow)
+                    .filter(move |(key, batch)| {
+                        key.fragment_paint() == paint
                             && batch.records().iter().any(|record| {
                                 record.record_key.panel == self.controller
                                     && record.paint_mask.bits() != 0
                             })
-                        {
-                            batch.entity()
-                        } else {
-                            None
-                        }
                     })
+                    .filter_map(|(_, batch)| batch.entity())
+            }
+
+            fn shadow_batch(&self) -> Option<Entity> {
+                self.painted_batches(SdfFragmentPaint::TooltipShadow).next()
+            }
+
+            fn delay_body_draw(&mut self) -> Result<(), String> {
+                let world = self.app.world();
+                let batches = self
+                    .painted_batches(SdfFragmentPaint::Surface)
+                    .map(|entity| {
+                        (
+                            entity,
+                            world
+                                .get::<RenderLayers>(entity)
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if batches.is_empty() {
+                    return Err("the tooltip body has no SDF batches to delay".into());
+                }
+                for &(entity, _) in &batches {
+                    self.app
+                        .world_mut()
+                        .entity_mut(entity)
+                        .insert(RenderLayers::none());
+                }
+                // Keep the body hidden during the first capture attempts.
+                let mut withheld_updates = 0..3;
+                let mut batches = Some(batches);
+                self.app.add_systems(First, move |mut commands: Commands| {
+                    if withheld_updates.next().is_none()
+                        && let Some(batches) = batches.take()
+                    {
+                        for (entity, layers) in batches {
+                            commands.entity(entity).insert(layers);
+                        }
+                    }
+                });
+                Ok(())
             }
 
             fn shadow_pipeline(&self) -> Option<CachedRenderPipelineId> {
@@ -3901,17 +4313,43 @@ mod tests {
             fn update_until_shadow_is_queued(
                 &mut self,
                 mut update: impl FnMut(&mut App),
-            ) -> Result<CachedRenderPipelineId, String> {
-                for _ in 0..Self::SHADOW_UPDATE_LIMIT {
+            ) -> CachedRenderPipelineId {
+                loop {
                     update(self.app);
                     if let Some(pipeline) = self.shadow_pipeline() {
-                        return Ok(pipeline);
+                        return pipeline;
                     }
                 }
-                Err(format!(
-                    "the capture camera did not queue a painted tooltip shadow (tooltip visibility {:?})",
-                    self.app.world().get::<Visibility>(self.controller)
-                ))
+            }
+
+            fn body_pipelines_ready(&self) -> bool {
+                let mut bodies = self.painted_batches(SdfFragmentPaint::Surface).peekable();
+                bodies.peek().is_some() && self.pipelines_ready(bodies)
+            }
+
+            fn pipelines_ready(&self, batches: impl IntoIterator<Item = Entity>) -> bool {
+                let render = self.app.sub_app(RenderApp).world();
+                let view = RetainedViewEntity::new(self.camera.into(), None, 0);
+                let pipelines = render.resource::<SpecializedMaterialPipelineCache>();
+                let Some(pipelines) = pipelines.get(&view) else {
+                    return false;
+                };
+                let cache = render.resource::<PipelineCache>();
+                batches.into_iter().all(|batch| {
+                    pipelines
+                        .get(&MainEntity::from(batch))
+                        .is_some_and(|&pipeline| cache.get_render_pipeline(pipeline).is_some())
+                })
+            }
+
+            fn shadow_pipeline_ready(&self) -> bool {
+                let cache = self
+                    .app
+                    .sub_app(RenderApp)
+                    .world()
+                    .resource::<PipelineCache>();
+                self.shadow_pipeline()
+                    .is_some_and(|pipeline| cache.get_render_pipeline(pipeline).is_some())
             }
 
             fn frame_shadow_camera(&mut self) -> Result<(), String> {
@@ -3943,40 +4381,76 @@ mod tests {
                 Ok(())
             }
 
+            fn wait_for_body_pixels(
+                &mut self,
+                mut update: impl FnMut(&mut App),
+            ) -> Result<(), String> {
+                // The body is opaque. It can draw before the OIT resolve shader loads.
+                loop {
+                    let mut shadow_queued = false;
+                    let pixels = self.pixels(&mut update, |fixture| {
+                        shadow_queued = fixture.shadow_pipeline().is_some();
+                        Ok(())
+                    })?;
+                    if shadow_queued && green_pixels(pixels.as_chunks().0) > 0 {
+                        return Ok(());
+                    }
+                }
+            }
+
             fn pixels(
                 &mut self,
+                mut update: impl FnMut(&mut App),
                 check_frame: impl FnOnce(&mut Self) -> Result<(), String>,
             ) -> Result<Vec<u8>, String> {
-                let (send, recv) = mpsc::channel();
-                self.app
+                let request = self
+                    .app
                     .world_mut()
                     .spawn(Screenshot::image(self.target.clone()))
-                    .observe(move |mut event: On<ScreenshotCaptured>| {
-                        let _ = send.send(event.image.data.take());
-                    });
-                self.app.update();
+                    .id();
+                update(self.app);
                 check_frame(self)?;
-                // Bevy captures the request once. Later updates deliver its pixels.
-                for _ in 0..Self::SHADOW_UPDATE_LIMIT {
-                    self.app
-                        .world()
+                // Receive the requested frame without drawing another frame.
+                loop {
+                    let world = self.app.world();
+                    world
                         .resource::<RenderDevice>()
                         .wgpu_device()
                         .poll(PollType::wait_indefinitely())
                         .map_err(|error| error.to_string())?;
-                    self.app.update();
-                    if let Ok(pixels) = recv.try_recv() {
-                        return pixels.ok_or_else(|| "tooltip screenshot has no pixels".into());
+                    let capture = world
+                        .resource::<CapturedScreenshots>()
+                        .lock()
+                        .map_err(|error| error.to_string())?
+                        .try_recv();
+                    match capture {
+                        Ok((entity, image)) => {
+                            assert_eq!(entity, request, "tooltip capture entity");
+                            self.app.world_mut().despawn(request);
+                            return image
+                                .data
+                                .ok_or_else(|| "tooltip screenshot has no pixels".into());
+                        },
+                        Err(TryRecvError::Empty) => thread::yield_now(),
+                        Err(error) => return Err(format!("tooltip screenshot channel: {error}")),
                     }
                 }
-                Err("tooltip screenshot did not arrive".into())
             }
         }
 
-        fn spawn_shadow_host(app: &mut App) -> Result<Entity, String> {
+        fn green_pixels(pixels: &[[u8; 4]]) -> usize {
+            pixels.iter().filter(|pixel| pixel[1] > pixel[0]).count()
+        }
+
+        fn spawn_shadow_host(app: &mut App, words: Option<&str>) -> Result<Entity, String> {
+            let (width, height) = if words.is_some() {
+                (0.14, 0.055)
+            } else {
+                (0.03, 0.008)
+            };
             let mut tooltip = Tooltip::new(
                 El::column()
-                    .size(0.03, 0.008)
+                    .size(width, height)
                     .background(Color::srgb(0.2, 0.8, 0.4)),
             )
             .with_label_size(Mm(18.0))
@@ -3989,6 +4463,12 @@ mod tests {
                     .z_index(-1),
                 |_| {},
             );
+            if let Some(words) = words {
+                tooltip.text((
+                    words,
+                    TextStyle::new(Mm(14.0)).with_color(Color::srgb(1.0, 0.05, 0.05)),
+                ));
+            }
             let mut layout = LayoutBuilder::with_root(
                 El::column()
                     .size(0.10, 0.06)
@@ -4013,19 +4493,258 @@ mod tests {
             Ok(app.world_mut().spawn((panel, Transform::IDENTITY)).id())
         }
 
+        #[derive(Default, Resource)]
+        struct CheckedMaterials(HashSet<UntypedAssetId>);
+
+        fn check_tooltip_ownership(
+            batches: Res<TooltipMaterials>,
+            draws: Res<TooltipDraws>,
+            mut materials: ResMut<ErasedRenderAssets<PreparedMaterial>>,
+            mut checked: ResMut<CheckedMaterials>,
+        ) {
+            let gated = draws.0[&MainPassTransparentDrawFunction.intern()];
+            for &id in &batches.0 {
+                let Some(material) = materials.get_mut(id) else {
+                    continue;
+                };
+                // Specialization can share the Arc after route_tooltip_materials sets the draw ID.
+                if material
+                    .properties
+                    .get_draw_function(MainPassTransparentDrawFunction)
+                    != Some(gated)
+                {
+                    assert!(
+                        Arc::get_mut(&mut material.properties).is_some(),
+                        "Bevy shared tooltip material {id:?} before specialization"
+                    );
+                    checked.0.insert(id);
+                }
+            }
+        }
+
+        #[test]
+        fn tooltip_materials_have_unique_ownership_before_routing() -> Result<(), String> {
+            let (mut app, ()) = render_app(PipelineCompilation::Asynchronous, |_| {});
+            app.sub_app_mut(RenderApp)
+                .init_resource::<CheckedMaterials>()
+                .add_systems(
+                    Render,
+                    check_tooltip_ownership
+                        .in_set(RenderSystems::PrepareMeshes)
+                        .before(route_tooltip_materials),
+                );
+            let mut fixture = Fixture::with_tooltip_text(&mut app, Some("Test"))?;
+            fixture.focus();
+            fixture.update_until_shadow_is_queued(App::update);
+            let shadow = fixture.shadow_batch().expect("queued shadow");
+            let id = fixture
+                .app
+                .world()
+                .get::<MeshMaterial3d<SdfExtendedMaterial>>(shadow)
+                .expect("shadow material")
+                .0
+                .id()
+                .untyped();
+            let render = fixture.app.sub_app(RenderApp).world();
+            assert!(render.resource::<CheckedMaterials>().0.contains(&id));
+            Ok(())
+        }
+
+        #[test]
+        fn only_tooltip_materials_use_hold_commands() -> Result<(), String> {
+            let (mut app, ()) = render_app(PipelineCompilation::Asynchronous, |_| {});
+            let mut fixture = Fixture::with_tooltip_text(&mut app, Some("Test"))?;
+            fixture.focus();
+            fixture.update_until_shadow_is_queued(App::update);
+            let text = wait_for_text_batches(&mut fixture)?;
+            let start = Instant::now();
+            while !fixture.body_pipelines_ready() || !fixture.pipelines_ready(text.iter().copied())
+            {
+                if start.elapsed() > Duration::from_secs(30) {
+                    return Err("the tooltip materials did not reach the camera".into());
+                }
+                fixture.app.update();
+            }
+            let shadow = fixture.shadow_batch().expect("queued shadow");
+            let world = fixture.app.world();
+            let ordinary = world
+                .resource::<SdfBatchStore>()
+                .batches()
+                .filter_map(|(_, batch)| batch.entity())
+                .find(|&entity| world.get::<TooltipBatch>(entity).is_none())
+                .expect("ordinary host batch");
+            let sdf_id = |entity| {
+                world
+                    .get::<MeshMaterial3d<SdfExtendedMaterial>>(entity)
+                    .expect("SDF batch material")
+                    .0
+                    .id()
+                    .untyped()
+            };
+            let host = sdf_id(ordinary);
+            let shadow_id = world
+                .get::<MeshMaterial3d<SdfExtendedMaterial>>(shadow)
+                .expect("shadow material")
+                .0
+                .id();
+            let mut tooltips = vec![shadow_id.untyped()];
+            tooltips.extend(
+                fixture
+                    .painted_batches(SdfFragmentPaint::Surface)
+                    .map(sdf_id),
+            );
+            tooltips.extend(text.iter().map(|&entity| {
+                world
+                    .get::<MeshMaterial3d<PathExtendedMaterial>>(entity)
+                    .expect("text batch material")
+                    .0
+                    .id()
+                    .untyped()
+            }));
+            let render = fixture.app.sub_app(RenderApp).world();
+            let materials = render.resource::<ErasedRenderAssets<PreparedMaterial>>();
+            let ordinary = &materials.get(host).expect("prepared host").properties;
+            for id in tooltips {
+                let tooltip = &materials.get(id).expect("prepared tooltip").properties;
+                check_tooltip_draws(render, ordinary, tooltip);
+            }
+            // Keep the old Arc alive to distinguish a fresh preparation from a retained asset.
+            let previous = materials
+                .get(shadow_id)
+                .expect("prepared shadow")
+                .properties
+                .clone();
+            {
+                let mut assets = fixture
+                    .app
+                    .world_mut()
+                    .resource_mut::<Assets<SdfExtendedMaterial>>();
+                let replacement = assets.get(shadow_id).expect("shadow asset").clone();
+                assets
+                    .insert(shadow_id, replacement)
+                    .expect("replace shadow");
+            }
+            fixture.app.update();
+            let render = fixture.app.sub_app(RenderApp).world();
+            let materials = render.resource::<ErasedRenderAssets<PreparedMaterial>>();
+            let current = &materials.get(shadow_id).expect("new shadow").properties;
+            assert!(!Arc::ptr_eq(&previous, current));
+            check_tooltip_draws(
+                render,
+                &materials.get(host).expect("host").properties,
+                current,
+            );
+            Ok(())
+        }
+
+        fn check_tooltip_draws(
+            render: &World,
+            ordinary: &MaterialProperties,
+            tooltip: &MaterialProperties,
+        ) {
+            let labels = [
+                (
+                    MainPassOpaqueDrawFunction.intern(),
+                    draw_pair::<Opaque3d, DrawMaterial>(render),
+                ),
+                (
+                    MainPassAlphaMaskDrawFunction.intern(),
+                    draw_pair::<AlphaMask3d, DrawMaterial>(render),
+                ),
+                (
+                    MainPassTransmissiveDrawFunction.intern(),
+                    draw_pair::<Transmissive3d, DrawMaterial>(render),
+                ),
+                (
+                    MainPassTransparentDrawFunction.intern(),
+                    draw_pair::<Transparent3d, DrawMaterial>(render),
+                ),
+                (
+                    PrepassOpaqueDrawFunction.intern(),
+                    draw_pair::<Opaque3dPrepass, DrawPrepass>(render),
+                ),
+                (
+                    PrepassOpaqueDepthOnlyDrawFunction.intern(),
+                    draw_pair::<Opaque3dPrepass, DrawDepthOnlyPrepass>(render),
+                ),
+                (
+                    PrepassAlphaMaskDrawFunction.intern(),
+                    draw_pair::<AlphaMask3dPrepass, DrawPrepass>(render),
+                ),
+                (
+                    DeferredOpaqueDrawFunction.intern(),
+                    draw_pair::<Opaque3dDeferred, DrawPrepass>(render),
+                ),
+                (
+                    DeferredAlphaMaskDrawFunction.intern(),
+                    draw_pair::<AlphaMask3dDeferred, DrawPrepass>(render),
+                ),
+                (
+                    ShadowsDrawFunction.intern(),
+                    draw_pair::<Shadow, DrawPrepass>(render),
+                ),
+                (
+                    ShadowsDepthOnlyDrawFunction.intern(),
+                    draw_pair::<Shadow, DrawDepthOnlyPrepass>(render),
+                ),
+            ];
+            assert_eq!(ordinary.draw_functions.len(), labels.len());
+            assert_eq!(tooltip.draw_functions.len(), labels.len());
+            for (label, (standard, gated)) in labels {
+                assert_eq!(
+                    ordinary.get_draw_function(label),
+                    Some(standard),
+                    "{label:?}"
+                );
+                assert_eq!(tooltip.get_draw_function(label), Some(gated), "{label:?}");
+            }
+            let route = render.resource::<TooltipPostResolve>();
+            let (standard, gated) = draw_pair::<PostOitResolveText3d, DrawMaterial>(render);
+            let select = |material: &MaterialProperties| {
+                let source = material
+                    .get_draw_function(MainPassTransparentDrawFunction)
+                    .expect("transparent draw");
+                route.select(source, standard)
+            };
+            assert_eq!(select(ordinary), standard);
+            assert_eq!(select(tooltip), gated);
+        }
+
+        fn draw_pair<P: PhaseItem, C: 'static>(render: &World) -> (DrawFunctionId, DrawFunctionId) {
+            let draws = render.resource::<DrawFunctions<P>>().read();
+            let ordinary = draws.id::<C>();
+            let tooltip = draws.id::<(CheckTooltipHold, C)>();
+            drop(draws);
+            assert_ne!(ordinary, tooltip);
+            (ordinary, tooltip)
+        }
+
         #[test]
         fn reenabled_tooltip_uses_the_warmed_pipeline_on_its_first_draw() -> Result<(), String> {
             let (mut app, ()) = render_app(PipelineCompilation::Asynchronous, |_| {});
             let mut fixture = Fixture::new(&mut app)?;
-            let count = fixture
-                .app
-                .sub_app(RenderApp)
-                .world()
-                .resource::<PipelineCache>()
-                .pipelines()
-                .count();
+            fixture.wait_for_tooltip_warmup();
+            let count = loop {
+                let render = fixture.app.sub_app(RenderApp).world();
+                let cache = render.resource::<PipelineCache>();
+                // Wait for the queued SDF pipelines while the tooltip is disabled.
+                let pending = cache.pipelines().find(|pipeline| {
+                    matches!(
+                        &pipeline.descriptor,
+                        PipelineDescriptor::RenderPipelineDescriptor(descriptor)
+                            if descriptor.vertex.shader == SDF_PANEL_SHADER_HANDLE
+                    ) && !matches!(pipeline.state, CachedPipelineState::Ok(_))
+                });
+                match pending.map(|pipeline| &pipeline.state) {
+                    None => break cache.pipelines().count(),
+                    Some(CachedPipelineState::Err(error)) => {
+                        return Err(format!("tooltip pipeline warmup failed: {error:?}"));
+                    },
+                    _ => fixture.app.update(),
+                }
+            };
             fixture.focus();
-            let pipeline = fixture.update_until_shadow_is_queued(App::update)?;
+            let pipeline = fixture.update_until_shadow_is_queued(App::update);
             let render = fixture.app.sub_app(RenderApp).world();
             let cache = render.resource::<PipelineCache>();
             assert!(
@@ -4033,6 +4752,240 @@ mod tests {
                 "the disabled tooltip's shadow was cold"
             );
             assert!(cache.get_render_pipeline(pipeline).is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn cold_camera_holds_the_tooltip_until_body_and_shadow_draw_together() -> Result<(), String>
+        {
+            check_cold_camera_tooltip(None)
+        }
+
+        #[test]
+        fn cold_camera_holds_tooltip_text_until_the_body_draws() -> Result<(), String> {
+            check_cold_camera_tooltip(Some("INK"))
+        }
+
+        fn check_cold_camera_tooltip(words: Option<&str>) -> Result<(), String> {
+            let (mut app, ()) = render_app(PipelineCompilation::Asynchronous, |_| {});
+            let mut fixture = Fixture::with_tooltip_text(&mut app, words)?;
+            fixture.focus();
+            let shadow = fixture.update_until_shadow_is_queued(App::update);
+            let text = if words.is_some() {
+                wait_for_text_batches(&mut fixture)?
+            } else {
+                Vec::new()
+            };
+            let bodies = fixture
+                .painted_batches(SdfFragmentPaint::Surface)
+                .collect::<Vec<_>>();
+            let clear = prepare_cold_camera(&mut fixture, &bodies, &text)?;
+            defer_body_pipeline(&mut fixture, shadow, &bodies)?;
+            fixture
+                .app
+                .world_mut()
+                .entity_mut(fixture.camera)
+                .insert(RenderLayers::from_layers(&[1, 2]));
+            let cold = fixture.pixels(App::update, |fixture| {
+                assert!(
+                    !fixture.body_pipelines_ready(),
+                    "the body pipeline must wait"
+                );
+                assert!(
+                    fixture.shadow_pipeline_ready(),
+                    "the shadow pipeline must be ready"
+                );
+                assert!(
+                    fixture.pipelines_ready(text.iter().copied()),
+                    "the text pipeline must be ready on the cold frame"
+                );
+                Ok(())
+            })?;
+            assert_eq!(red_pixels(&cold), 0, "tooltip text drew before the body");
+            assert_eq!(
+                pixels_different(&cold, &clear),
+                0,
+                "a cold body pipeline must hold the whole tooltip"
+            );
+            capture_released_tooltip(&mut fixture, bodies, &text, &clear)
+        }
+
+        fn wait_for_text_batches(fixture: &mut Fixture<'_>) -> Result<Vec<Entity>, String> {
+            let started = Instant::now();
+            loop {
+                let cache = fixture.app.world().resource::<GlyphCache>();
+                let text = cache
+                    .batch_store()
+                    .batches()
+                    .filter(|(key, _)| key.tooltip_owner == Some(fixture.controller))
+                    .filter_map(|(_, batch)| batch.entity)
+                    .collect::<Vec<_>>();
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+                if started.elapsed() > Duration::from_secs(30) {
+                    return Err("the tooltip did not produce a visible text batch".into());
+                }
+                fixture.app.update();
+            }
+        }
+
+        fn prepare_cold_camera(
+            fixture: &mut Fixture<'_>,
+            bodies: &[Entity],
+            text: &[Entity],
+        ) -> Result<Vec<u8>, String> {
+            fixture.frame_shadow_camera()?;
+            let shadow_batch = fixture.shadow_batch().ok_or("tooltip shadow batch")?;
+            let world = fixture.app.world_mut();
+            for batch in bodies.iter().copied().chain(std::iter::once(shadow_batch)) {
+                world.entity_mut(batch).insert(RenderLayers::layer(1));
+            }
+            for &batch in text {
+                world.entity_mut(batch).insert(RenderLayers::layer(2));
+            }
+            let transform = *world
+                .get::<Transform>(fixture.camera)
+                .ok_or("framed camera transform")?;
+            let projection = world
+                .get::<Projection>(fixture.camera)
+                .ok_or("framed camera projection")?
+                .clone();
+            let (camera, target) = Fixture::spawn_capture_camera(world, transform, 1);
+            world
+                .entity_mut(camera)
+                .insert((projection, Msaa::Sample4, RenderLayers::none()));
+            fixture.camera = camera;
+            fixture.target = target;
+            fixture.wait_for_tooltip_warmup();
+            while fixture
+                .app
+                .sub_app(RenderApp)
+                .world()
+                .resource::<PipelineCache>()
+                .pipelines()
+                .any(|pipeline| matches!(pipeline.state, CachedPipelineState::Creating(_)))
+            {
+                fixture.app.update();
+            }
+            let clear = fixture.pixels(App::update, |_| Ok(()))?;
+            if !text.is_empty() {
+                fixture
+                    .app
+                    .world_mut()
+                    .entity_mut(camera)
+                    .insert(RenderLayers::layer(2));
+                let started = Instant::now();
+                while !fixture.pipelines_ready(text.iter().copied()) {
+                    if started.elapsed() > Duration::from_secs(30) {
+                        return Err(
+                            "the cold camera did not prepare the tooltip text pipelines".into()
+                        );
+                    }
+                    fixture.app.update();
+                }
+            }
+            Ok(clear)
+        }
+
+        fn capture_released_tooltip(
+            fixture: &mut Fixture<'_>,
+            bodies: Vec<Entity>,
+            text: &[Entity],
+            clear: &[u8],
+        ) -> Result<(), String> {
+            // Queue the body again with its warmed pipeline.
+            for body in bodies {
+                fixture
+                    .app
+                    .world_mut()
+                    .get_mut::<MeshMaterial3d<SdfExtendedMaterial>>(body)
+                    .ok_or("tooltip body material")?
+                    .set_changed();
+            }
+            loop {
+                let mut ready = false;
+                let pixels = fixture.pixels(App::update, |fixture| {
+                    ready = fixture.body_pipelines_ready()
+                        && fixture.shadow_pipeline_ready()
+                        && fixture.pipelines_ready(text.iter().copied());
+                    Ok(())
+                })?;
+                if ready {
+                    if !text.is_empty() {
+                        assert!(
+                            red_pixels(&pixels) > 0,
+                            "the first ready frame must draw the text"
+                        );
+                    }
+                    assert_frame_draws_body_and_shadow(fixture, &pixels, &[])?;
+                    return Ok(());
+                }
+                assert_eq!(
+                    pixels_different(&pixels, clear),
+                    0,
+                    "the tooltip drew before both pipelines were ready"
+                );
+            }
+        }
+
+        fn red_pixels(pixels: &[u8]) -> usize {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > pixel[1].saturating_add(20))
+                .count()
+        }
+
+        fn pixels_different(left: &[u8], right: &[u8]) -> usize {
+            assert_eq!(left.len(), right.len());
+            left.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(right.as_chunks::<4>().0)
+                .filter(|(left, right)| left != right)
+                .count()
+        }
+
+        fn defer_body_pipeline(
+            fixture: &mut Fixture<'_>,
+            template: CachedRenderPipelineId,
+            bodies: &[Entity],
+        ) -> Result<(), String> {
+            let view = RetainedViewEntity::new(fixture.camera.into(), None, 0);
+            let missing_shader = fixture
+                .app
+                .world()
+                .resource::<Assets<Shader>>()
+                .reserve_handle();
+            let render = fixture.app.sub_app_mut(RenderApp);
+            let cache = render.world().resource::<PipelineCache>();
+            let mut descriptor = cache.get_render_pipeline_descriptor(template).clone();
+            descriptor
+                .fragment
+                .as_mut()
+                .ok_or("body pipeline fragment")?
+                .shader = missing_shader;
+            let pending = cache.queue_render_pipeline(descriptor);
+            let bodies = bodies
+                .iter()
+                .copied()
+                .map(MainEntity::from)
+                .collect::<Vec<_>>();
+            render.add_systems(
+                Render,
+                (move |mut cache: ResMut<SpecializedMaterialPipelineCache>| {
+                    if let Some(pipelines) = cache.get_mut(&view) {
+                        for body in &bodies {
+                            pipelines.insert(*body, pending);
+                        }
+                    }
+                })
+                .run_if(run_once)
+                .after(RenderSystems::Specialize)
+                .before(RenderSystems::QueueMeshes),
+            );
             Ok(())
         }
 
@@ -4083,7 +5036,7 @@ mod tests {
                 .world()
                 .resource::<EmbeddedAssetRegistry>()
                 .insert_asset(path.path().to_owned(), path.path(), shader.value().to_vec());
-            fixture.focus_with_oit();
+            fixture.focus();
             thread::scope(|scope| {
                 let (done, updates) = mpsc::channel::<()>();
                 let gate = release.gate.clone();
@@ -4104,9 +5057,15 @@ mod tests {
                         ResolveLoadGate::Closed(_)
                     ));
                 };
-                fixture.update_until_shadow_is_queued(check_update)?;
+                fixture.update_until_shadow_is_queued(check_update);
                 fixture.frame_shadow_camera()?;
-                check_update(fixture.app);
+                fixture.delay_body_draw()?;
+                fixture.wait_for_body_pixels(check_update)?;
+                fixture
+                    .app
+                    .world_mut()
+                    .entity_mut(fixture.camera)
+                    .insert(StableTransparency);
                 check_update(fixture.app);
                 fixture.pending_resolve_pipeline()?;
                 drop(done);
@@ -4140,7 +5099,7 @@ mod tests {
             let mut check_update = |app: &mut App| {
                 single_camera_frames.push(trace.update(app, &dispatch));
             };
-            fixture.update_until_shadow_is_queued(&mut check_update)?;
+            fixture.update_until_shadow_is_queued(&mut check_update);
             fixture.frame_shadow_camera()?;
             check_update(fixture.app);
             check_update(fixture.app);
@@ -4327,40 +5286,51 @@ mod tests {
 
         fn assert_first_ready_frame_draws_shadow(fixture: &mut Fixture<'_>) -> Result<(), String> {
             let mut pending_output = Vec::new();
-            let first = fixture.pixels(|fixture| {
-                let resolve = fixture.resolve_pipeline(fixture.camera)?;
-                let shadow = fixture
-                    .shadow_pipeline()
-                    .ok_or("first ready frame shadow draw")?;
-                let render = fixture.app.sub_app(RenderApp).world();
-                assert!(
-                    render.contains_resource::<OitResolveBindGroup>(),
-                    "first ready frame has no OIT resolve bindings"
-                );
-                let cache = render.resource::<PipelineCache>();
-                for pipeline in [resolve, shadow] {
-                    assert!(
-                        cache.get_render_pipeline(pipeline).is_some(),
-                        "first ready frame pipeline state: {:?}",
-                        cache.get_render_pipeline_state(pipeline)
-                    );
-                }
-                let descriptor = cache.get_render_pipeline_descriptor(resolve);
-                let fragment = descriptor.fragment.as_ref().ok_or("resolve fragment shader")?;
-                let shaders = fixture.app.world().resource::<Assets<Shader>>();
-                let shader = shaders.get(&fragment.shader).ok_or("loaded resolve shader")?;
-                assert!(matches!(&shader.source, Source::Wesl(source) if source.contains("oit_in_front(")));
-                for pipeline in cache.pipelines() {
-                    if let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor
-                        && let Some(label) = &descriptor.label
-                        && matches!(label.as_ref(), "tonemapping pipeline" | "blit pipeline")
-                        && !matches!(pipeline.state, CachedPipelineState::Ok(_))
-                    {
-                        pending_output.push(format!("{label}: {:?}", pipeline.state));
+            loop {
+                let mut ready = false;
+                let first = fixture.pixels(App::update, |fixture| {
+                    let resolve = fixture.resolve_pipeline(fixture.camera)?;
+                    let render = fixture.app.sub_app(RenderApp).world();
+                    let cache = render.resource::<PipelineCache>();
+                    ready = fixture.body_pipelines_ready()
+                        && fixture.shadow_pipeline_ready()
+                        && render.contains_resource::<OitResolveBindGroup>()
+                        && cache.get_render_pipeline(resolve).is_some();
+                    if !ready {
+                        return Ok(());
                     }
+                    let descriptor = cache.get_render_pipeline_descriptor(resolve);
+                    let fragment = descriptor.fragment.as_ref().ok_or("resolve fragment shader")?;
+                    let shaders = fixture.app.world().resource::<Assets<Shader>>();
+                    let shader = shaders.get(&fragment.shader).ok_or("loaded resolve shader")?;
+                    assert!(matches!(&shader.source, Source::Wesl(source) if source.contains("oit_in_front(")));
+                    for pipeline in cache.pipelines() {
+                        if let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor
+                            && let Some(label) = &descriptor.label
+                            && matches!(label.as_ref(), "tonemapping pipeline" | "blit pipeline")
+                            && !matches!(pipeline.state, CachedPipelineState::Ok(_))
+                        {
+                            pending_output.push(format!("{label}: {:?}", pipeline.state));
+                        }
+                    }
+                    Ok(())
+                })?;
+                if ready {
+                    return assert_frame_draws_body_and_shadow(fixture, &first, &pending_output);
                 }
-                Ok(())
-            })?;
+                assert_eq!(
+                    green_pixels(first.as_chunks().0),
+                    0,
+                    "the tooltip body drew before both pipelines and resolve were ready"
+                );
+            }
+        }
+
+        fn assert_frame_draws_body_and_shadow(
+            fixture: &mut Fixture<'_>,
+            first: &[u8],
+            pending_output: &[String],
+        ) -> Result<(), String> {
             let batch = fixture
                 .shadow_batch()
                 .ok_or("painted tooltip shadow batch")?;
@@ -4369,7 +5339,7 @@ mod tests {
                 .world_mut()
                 .entity_mut(batch)
                 .insert((Visibility::Hidden, RenderLayers::none()));
-            let without_shadow = fixture.pixels(|fixture| {
+            let without_shadow = fixture.pixels(App::update, |fixture| {
                 assert!(
                     fixture.shadow_pipeline().is_none(),
                     "reference frame queued the shadow"
@@ -4383,7 +5353,7 @@ mod tests {
             };
             let (without_shadow, _) = without_shadow.as_chunks::<4>();
             let center = first.len() / 2 + (Fixture::TARGET_WIDTH / 2).to_usize();
-            let body_pixels = first.iter().filter(|pixel| pixel[1] > pixel[0]).count();
+            let body_pixels = green_pixels(first);
             let darkened = first
                 .iter()
                 .zip(without_shadow)

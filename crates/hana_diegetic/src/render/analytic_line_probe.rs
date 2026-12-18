@@ -176,7 +176,12 @@ fn build_analytic_lines(
             &mut materials,
             &mut storage_buffers,
         )
-        .inspect_err(|error| bevy::log::error!("cannot build analytic line {entity:?}: {error}"));
+        .inspect_err(|error| {
+            bevy::log::error!(
+                "cannot build analytic line {entity:?}: {}",
+                hana_kana::error_chain(error)
+            );
+        });
         let Ok(AnalyticLineBuild::Built(built)) = built else {
             registry.unregister_path(entity);
             commands
@@ -230,7 +235,7 @@ enum AnalyticLineBuild {
 
 #[derive(Debug, thiserror::Error)]
 enum AnalyticLineBuildError {
-    #[error("analytic line band count exceeds u32: {0}")]
+    #[error("analytic line band count exceeds u32")]
     BandCountOverflow(#[from] TryFromIntError),
 }
 
@@ -411,6 +416,21 @@ mod tests {
     use crate::render::PackedPath;
 
     const EPS: f32 = 1.0e-5;
+
+    #[test]
+    fn band_count_overflow_preserves_the_conversion_reason() -> Result<(), &'static str> {
+        let Err(source) = u32::try_from(u64::from(u32::MAX) + 1) else {
+            return Err("the band count must exceed u32");
+        };
+        let reason = source.to_string();
+        let error = AnalyticLineBuildError::from(source);
+        assert_eq!(error.to_string(), "analytic line band count exceeds u32");
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            format!("analytic line band count exceeds u32: {reason}")
+        );
+        Ok(())
+    }
 
     fn winding_for_t(curve: &CurveRecord, point: Vec2, t: f32) -> i32 {
         let dy = 2.0 * curve.curve_end.y.mul_add(t, curve.start_delta.w);

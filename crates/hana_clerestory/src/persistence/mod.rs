@@ -40,6 +40,7 @@ pub use established_window_placement::WindowDisplayError;
 pub use established_window_placement::WindowPlacementConfiguration;
 pub(crate) use format::PersistedWindowIdentityMigrationOutcome;
 pub(crate) use format::PersistedWindowStateDecodeOutcome;
+use hana_kana::error_chain;
 use hana_rigging::prelude::BindingPolicy;
 #[cfg(test)]
 use hana_rigging::prelude::Bindings;
@@ -272,7 +273,8 @@ impl PersistedWindowPlacements {
                 PersistedWindowIdentityMigrationOutcome::AwaitingLiveEvidence => true,
                 PersistedWindowIdentityMigrationOutcome::Rejected(error) => {
                     warn!(
-                        "[resolve_pending_legacy_targets] Rejected retained role {role}: {error}"
+                        "[resolve_pending_legacy_targets] Rejected retained role {role}: {}",
+                        error_chain(&error)
                     );
                     pending_write = PendingWrite::Owed;
                     false

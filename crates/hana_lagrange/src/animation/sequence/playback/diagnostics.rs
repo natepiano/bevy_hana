@@ -14,7 +14,7 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum CameraEvaluationError {
     /// The selected external curve cannot ease its scope.
-    #[error("the external camera easing curve was rejected: {0}")]
+    #[error("the external camera easing curve was rejected")]
     ExternalCurveRejected(#[source] SequenceEasingError),
     /// An easing path produced a NaN or infinite output.
     #[error("the camera easing curve produced a non-finite output")]
@@ -45,9 +45,9 @@ impl From<SequenceOwner> for CameraEvaluationSource {
 pub(super) enum CameraEvaluationDiagnosticError {
     #[error("the camera sequence driver has no evaluation")]
     MissingDriverEvaluation,
-    #[error("the camera sequence driver scope is unresolved: {0}")]
+    #[error("the camera sequence driver scope is unresolved")]
     UnresolvedDriverScope(#[source] SequenceScopeError),
-    #[error("the camera pose evaluation failed: {0}")]
+    #[error("the camera pose evaluation failed")]
     Evaluation(#[from] CameraEvaluationError),
 }
 
@@ -283,6 +283,22 @@ mod tests {
                 ),
             }
         );
+        let CameraEvaluationDiagnosticState::Reported { error, .. } =
+            held.evaluation_diagnostic_state
+        else {
+            return Err("the stale driver scope must report an error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "the camera sequence driver scope is unresolved"
+        );
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            format!(
+                "the camera sequence driver scope is unresolved: scope revision {stale_revision:?} \
+                 was replaced by description revision {description_revision:?}"
+            )
+        );
         assert_eq!(
             app.world().resource::<CameraBoundaryEventOrder>().0,
             [("begin", Duration::from_secs(1))]
@@ -321,17 +337,38 @@ mod tests {
         ));
         let playback = prepared_orbit(&sequence);
         let sample = moving_sample(&playback, 0.5)?;
+        let rejected = evaluate_camera_pose(
+            sample,
+            |_| {
+                SequenceEasingSample::CurveRejected(SequenceEasingError::MappingNotBoundedMonotonic)
+            },
+            |_, _| EasingSample::NonFinite,
+        );
         assert_eq!(
-            evaluate_camera_pose(
-                sample,
-                |_| SequenceEasingSample::CurveRejected(
-                    SequenceEasingError::MappingNotBoundedMonotonic,
-                ),
-                |_, _| EasingSample::NonFinite,
-            ),
+            rejected,
             Err(CameraEvaluationError::ExternalCurveRejected(
                 SequenceEasingError::MappingNotBoundedMonotonic,
             ))
+        );
+        let Err(error) = rejected else {
+            return Err("the external curve must be rejected");
+        };
+        assert_eq!(
+            error.to_string(),
+            "the external camera easing curve was rejected"
+        );
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            "the external camera easing curve was rejected: a curve remapping a scope's progress \
+             must be bounded and monotonic, but it overshoots or reverses"
+        );
+        let diagnostic = CameraEvaluationDiagnosticError::from(error);
+        assert_eq!(diagnostic.to_string(), "the camera pose evaluation failed");
+        assert_eq!(
+            hana_kana::error_chain(&diagnostic).to_string(),
+            "the camera pose evaluation failed: the external camera easing curve was rejected: \
+             a curve remapping a scope's progress must be bounded and monotonic, but it overshoots \
+             or reverses"
         );
         assert_eq!(
             evaluate_camera_pose(

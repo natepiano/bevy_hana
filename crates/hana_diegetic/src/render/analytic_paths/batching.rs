@@ -68,6 +68,8 @@ pub(crate) struct PathBatchKey {
     pub z_index_rank:           DrawZIndexRank,
     /// Renderer family that owns this analytic path batch.
     pub batch_family:           DrawBatchFamily,
+    /// A tooltip whose text must draw with its body and shadow.
+    pub tooltip_owner:          Option<Entity>,
     /// Shadow participation for this analytic path draw.
     pub shadow:                 VisualShadow,
     /// Render layers copied from the owning panel or text run scope.
@@ -777,6 +779,7 @@ mod tests {
             z_index:                0.into(),
             z_index_rank:           DrawZIndexRank::default(),
             batch_family:           DrawBatchFamily::Text,
+            tooltip_owner:          None,
             shadow:                 VisualShadow::Cast,
             layers:                 BatchRenderLayers(RenderLayers::layer(0)),
             pipeline_compatibility: PipelineCompatibility::from(&material),

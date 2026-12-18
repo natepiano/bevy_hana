@@ -5,6 +5,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use bevy::log::error;
+use hana_kana::error_chain;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
@@ -67,7 +68,7 @@ impl ConfigurationNotification {
         thread.thread().unpark();
         if thread.join().is_err() {
             let error = MonitorIdentificationError::from(ConfigurationNotificationError::Removal);
-            error!("[MonitorConfiguration] {error}");
+            error!("[MonitorConfiguration] {}", error_chain(&error));
         }
     }
 }

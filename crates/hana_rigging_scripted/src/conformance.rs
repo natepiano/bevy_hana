@@ -594,10 +594,10 @@ pub enum ConformanceRefusalError {
     #[error("the supplied scan is not a completed whole set")]
     ScanIsNotACompletedSet,
     /// The kernel refused a binding the walk authored.
-    #[error("the kernel refused a conformance binding: {0}")]
+    #[error("the kernel refused a conformance binding")]
     BindingRefused(#[from] BindingError),
     /// The scripted reporter did not complete a run the walk asked for.
-    #[error("the scripted reporter did not complete a requested run: {0}")]
+    #[error("the scripted reporter did not complete a requested run")]
     ReporterStalled(#[from] ScriptedAdvanceError),
     /// The walk replayed every scan it scripted and the device can no longer change state.
     ///
@@ -709,7 +709,7 @@ pub enum ConformanceRefusalError {
 #[derive(Debug, Error)]
 pub enum ConformanceError {
     /// The walk stopped with a refusal.
-    #[error("conformance stopped at {stop}: {refusal}")]
+    #[error("conformance stopped at {stop}")]
     Stopped {
         /// The steps the walk reached before it stopped.
         reached: ConformanceReport,
@@ -1787,5 +1787,61 @@ fn bindable_key(device: &ScriptedDevice) -> Option<DeviceKey> {
     match (&device.reported_as, device.presence) {
         (ReportedAs::Keyed(key), Presence::Present) => Some(key.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hana_kana::error_chain;
+    use hana_rigging::BindingError;
+
+    use super::ConformanceError;
+    use super::ConformanceRefusalError;
+    use super::ConformanceReport;
+    use super::ConformanceStep;
+    use super::ConformanceStop;
+    use crate::ScriptedAdvanceError;
+    use crate::tests;
+
+    #[test]
+    fn conformance_stop_renders_the_step_and_each_refusal_cause_once() {
+        let cases = [
+            (
+                ConformanceRefusalError::BindingRefused(
+                    BindingError::PendingTransitionCapacityReached,
+                ),
+                "the kernel refused a conformance binding",
+                "the kernel refused a conformance binding: \
+                 pending binding transition capacity has been reached",
+            ),
+            (
+                ConformanceRefusalError::ReporterStalled(ScriptedAdvanceError::NoStatus {
+                    reporter: tests::register_test_reporter(),
+                }),
+                "the scripted reporter did not complete a requested run",
+                "the scripted reporter did not complete a requested run: \
+                 the scripted reporter has no retained discovery status: \
+                 reporter has no health component",
+            ),
+        ];
+
+        for (refusal, display, chain) in cases {
+            assert_eq!(refusal.to_string(), display);
+            assert_eq!(error_chain(&refusal).to_string(), chain);
+
+            let error = ConformanceError::Stopped {
+                reached: ConformanceReport::default(),
+                stop:    ConformanceStop::At(ConformanceStep::BindingAuthored),
+                refusal: Box::new(refusal),
+            };
+            assert_eq!(
+                error.to_string(),
+                "conformance stopped at the binding being accepted"
+            );
+            assert_eq!(
+                error_chain(&error).to_string(),
+                format!("conformance stopped at the binding being accepted: {chain}")
+            );
+        }
     }
 }

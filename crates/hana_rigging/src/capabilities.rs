@@ -76,7 +76,7 @@ pub(crate) struct CapabilityProjectionDeclaration<'a> {
 
 /// A projection error with the reporter that supplied the declaration.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("reporter {reporter:?} supplied a capability that could not be projected: {failure}")]
+#[error("reporter {reporter:?} supplied a capability that could not be projected")]
 pub(crate) struct ReporterCapabilityProjectionError {
     reporter: ReporterId,
     #[source]
@@ -582,7 +582,10 @@ mod tests {
 
     use super::Capabilities;
     use super::CapabilityAttachError;
+    use super::ReporterCapabilityProjectionError;
     use super::attach_declarations;
+    use crate::CapabilityProjectionError;
+    use crate::ReporterId;
 
     #[derive(Component, Debug, PartialEq, Reflect)]
     #[reflect(Component, PartialEq)]
@@ -653,5 +656,25 @@ mod tests {
             attach_declarations(&mut entity, &type_registry, capabilities.declarations()),
             Err(CapabilityAttachError::NotAComponent { .. })
         ));
+    }
+
+    #[test]
+    fn reporter_projection_error_renders_the_registration_cause_once() {
+        let error = ReporterCapabilityProjectionError::new(
+            ReporterId(7),
+            CapabilityProjectionError::ReflectComponentNotRegistered {
+                type_path: String::from("ChannelCount"),
+            },
+        );
+
+        assert_eq!(
+            error.to_string(),
+            "reporter ReporterId(7) supplied a capability that could not be projected"
+        );
+        let cause = std::error::Error::source(&error);
+        assert_eq!(
+            cause.map(ToString::to_string).as_deref(),
+            Some("ChannelCount has no ReflectComponent registration")
+        );
     }
 }

@@ -380,7 +380,7 @@ enum PanelEndpointError {
 
 #[derive(Debug, thiserror::Error)]
 enum PanelAttachmentError {
-    #[error("{0}")]
+    #[error(transparent)]
     Endpoint(#[from] PanelEndpointError),
     #[error("source panel has no live attachment")]
     NoSourceAttachment(#[source] QueryEntityError),
@@ -453,6 +453,7 @@ fn set_screen_widget_relation(
 
 fn warn_rejected_attachment(operation: PanelAttachmentOperation, reason: &PanelAttachmentError) {
     let source = operation.source().entity;
+    let reason = hana_kana::error_chain(reason);
     if let Some(target) = operation.target() {
         warn!(
             target: DIAGNOSTIC_LOG_TARGET, "panel attachment operation `{}` rejected for source {source:?} and target {:?}: \
@@ -1040,6 +1041,7 @@ mod tests {
     use std::sync::Arc;
 
     use bevy::ecs::error;
+    use bevy::ecs::query::QueryEntityError;
     use bevy::ecs::reflect::ReflectComponent;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::ecs::world::CommandQueue;
@@ -1080,6 +1082,9 @@ mod tests {
     use super::PanelAnchorOffset;
     use super::PanelAttachment;
     use super::PanelAttachmentAuthored;
+    use super::PanelAttachmentError;
+    use super::PanelEndpointError;
+    use super::PanelEndpointRole;
     use crate::El;
     use crate::HeadlessLayoutPlugin;
     use crate::LayoutBuilder;
@@ -1120,6 +1125,42 @@ mod tests {
     const WIDGET_WIDTH: f32 = 20.0;
     const WORLD_WIDGET_PANEL_HEIGHT: f32 = 100.0;
     const WORLD_WIDGET_PANEL_WIDTH: f32 = 200.0;
+
+    #[test]
+    fn rejected_panel_endpoint_preserves_its_reason() -> Result<(), &'static str> {
+        let error =
+            PanelAttachmentError::from(PanelEndpointError::SpaceChanged(PanelEndpointRole::Source));
+        assert!(matches!(
+            error,
+            PanelAttachmentError::Endpoint(PanelEndpointError::SpaceChanged(
+                PanelEndpointRole::Source
+            ))
+        ));
+        assert_eq!(error.to_string(), "source panel coordinate space changed");
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            "source panel coordinate space changed"
+        );
+
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let Err(source @ QueryEntityError::QueryDoesNotMatch(..)) =
+            world.query::<&DiegeticPanel>().get(&world, entity)
+        else {
+            return Err("the source entity has no panel");
+        };
+        let reason = source.to_string();
+        let error = PanelAttachmentError::from(PanelEndpointError::Missing {
+            role: PanelEndpointRole::Source,
+            source,
+        });
+        assert_eq!(error.to_string(), "source panel is missing");
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            format!("source panel is missing: {reason}")
+        );
+        Ok(())
+    }
 
     fn test_attachment(
         target: Entity,

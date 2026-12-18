@@ -56,7 +56,7 @@ use crate::animation::queue::CameraMove;
 /// Why preparing retained playback for a camera failed.
 #[derive(Debug, Error)]
 pub(super) enum CameraPlaybackPreparationError {
-    #[error("the prepared camera boundary ledger was rejected: {0}")]
+    #[error("the prepared camera boundary ledger was rejected")]
     InvalidBoundaryLedger(#[from] SequencePlaybackError),
     #[error("the prepared camera playback changed its boundary ledger")]
     BoundaryLedgerMismatch,
@@ -278,6 +278,22 @@ mod tests {
     use crate::operation::Focus;
     use crate::operation::OrbitAngles;
     use crate::operation::Radius;
+
+    #[test]
+    fn rejected_boundary_ledger_preserves_the_boundary_reason() {
+        let error =
+            CameraPlaybackPreparationError::from(SequencePlaybackError::NonFiniteBoundary {
+                ordinal: 0,
+            });
+        assert_eq!(
+            error.to_string(),
+            "the prepared camera boundary ledger was rejected"
+        );
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            "the prepared camera boundary ledger was rejected: sequence boundary 0 must be finite"
+        );
+    }
 
     #[test]
     fn prepared_playback_keeps_captured_endpoints_after_the_live_camera_changes() -> TestResult {

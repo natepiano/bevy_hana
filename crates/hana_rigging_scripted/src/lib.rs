@@ -126,10 +126,10 @@ pub(crate) type CapabilityBuilder = Arc<dyn Fn() -> Capabilities + Send + Sync>;
 #[derive(Debug, Error)]
 pub enum ScriptedKeyError {
     /// The scheme name was rejected by [`hana_rigging::SchemeName`].
-    #[error("scripted scheme name rejected: {0}")]
+    #[error("scripted scheme name rejected")]
     Scheme(#[from] SchemeNameError),
     /// The reported value was rejected by [`hana_rigging::ReportedId`].
-    #[error("scripted reported id rejected: {0}")]
+    #[error("scripted reported id rejected")]
     ReportedId(#[from] ReportedIdError),
 }
 
@@ -137,7 +137,7 @@ pub enum ScriptedKeyError {
 #[derive(Debug, Error)]
 pub enum ScriptedAdvanceError {
     /// The kernel refused the discovery request, usually because the reporter is not registered.
-    #[error("the kernel refused a discovery request for the scripted reporter: {0}")]
+    #[error("the kernel refused a discovery request for the scripted reporter")]
     RequestRefused(#[source] DiscoveryControlError),
     /// The reporter has no retained status.
     #[error(
@@ -929,15 +929,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
+    use bevy::app::App;
     use bevy::ecs::reflect::ReflectComponent;
     use bevy::prelude::Component;
     use bevy::prelude::Reflect;
+    use hana_kana::error_chain;
     use hana_rigging::Capabilities;
+    use hana_rigging::DeviceKind;
+    use hana_rigging::DiscoveryCadence;
+    use hana_rigging::DiscoveryControlError;
     use hana_rigging::Presence;
     use hana_rigging::ReportedAs;
+    use hana_rigging::ReporterCoverage;
+    use hana_rigging::ReporterId;
+    use hana_rigging::ReporterRegistration;
+    use hana_rigging::RiggingAppExt;
 
+    use super::ScriptedAdvanceError;
     use super::ScriptedDevice;
+    use super::ScriptedReporter;
+    use super::reported_key;
 
     #[derive(Component, PartialEq, Reflect)]
     #[reflect(Component)]
@@ -959,5 +972,69 @@ mod tests {
         assert_eq!(first.reported_as, ReportedAs::MatchEvidenceOnly);
         assert_eq!(second.reported_as, ReportedAs::MatchEvidenceOnly);
         assert_eq!(rebuilds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn invalid_scripted_key_renders_the_rejected_part_and_cause() {
+        let cases = [
+            (
+                "",
+                "serial-123",
+                "scripted scheme name rejected",
+                "scripted scheme name rejected: scheme names must not be empty",
+            ),
+            (
+                "serial",
+                "",
+                "scripted reported id rejected",
+                "scripted reported id rejected: reported identifiers must not be empty",
+            ),
+        ];
+
+        for (scheme, value, display, chain) in cases {
+            let error = reported_key(DeviceKind::Camera, scheme, value).err();
+            assert_eq!(
+                error.as_ref().map(ToString::to_string).as_deref(),
+                Some(display)
+            );
+            assert_eq!(
+                error
+                    .map(|error| error_chain(&error).to_string())
+                    .as_deref(),
+                Some(chain)
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_scripted_discovery_request_renders_the_kernel_cause_once() {
+        let reporter = register_test_reporter();
+        let error =
+            ScriptedAdvanceError::RequestRefused(DiscoveryControlError::ReporterNotRegistered {
+                reporter,
+            });
+
+        assert_eq!(
+            error.to_string(),
+            "the kernel refused a discovery request for the scripted reporter"
+        );
+        assert_eq!(
+            error_chain(&error).to_string(),
+            format!(
+                "the kernel refused a discovery request for the scripted reporter: \
+                 device reporter `{reporter:?}` is not registered"
+            )
+        );
+    }
+
+    pub(super) fn register_test_reporter() -> ReporterId {
+        App::new().add_device_reporter(
+            ScriptedReporter::new([]),
+            ReporterRegistration::required(
+                DiscoveryCadence::OnDemand,
+                ReporterCoverage::MatchingEvidenceOnly,
+                Duration::from_secs(1),
+            ),
+        )
     }
 }
