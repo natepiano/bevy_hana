@@ -10,10 +10,10 @@ use super::lock;
 use crate::ManualRunClock;
 use crate::RunOffset;
 
-/// Run-local clock passed to interval-summary producers.
+/// The recorder and reader share one run clock.
 #[derive(Clone, Resource)]
-pub struct ObservationClock {
-    pub(crate) origin: Instant,
+pub(crate) struct ObservationClock {
+    pub(super) origin: Instant,
     pub(super) source: ClockSource,
 }
 
@@ -32,13 +32,23 @@ impl ObservationClock {
         }
     }
 
-    /// Returns the current offset from this run's origin.
-    #[must_use]
-    pub fn now(&self) -> RunOffset {
-        RunOffset::new(match &self.source {
-            ClockSource::Monotonic => self.origin.elapsed(),
+    pub(crate) fn now(&self) -> RunOffset { self.read().offset }
+
+    pub(super) fn read(&self) -> ClockReading {
+        let instant = match &self.source {
+            ClockSource::Monotonic => Instant::now(),
             #[cfg(feature = "test-support")]
-            ClockSource::Manual(clock) => *lock(&clock.elapsed),
-        })
+            ClockSource::Manual(clock) => *lock(&clock.current),
+        };
+        ClockReading {
+            instant,
+            offset: RunOffset::new(instant.duration_since(self.origin)),
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClockReading {
+    pub(super) instant: Instant,
+    pub(super) offset:  RunOffset,
 }

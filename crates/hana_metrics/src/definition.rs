@@ -12,7 +12,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::ObservationInterval;
 use crate::SampleWindow;
 use crate::WindowReduction;
 
@@ -24,7 +23,7 @@ mod sealed {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gauge;
 
-/// Exact nonnegative increments or externally maintained cumulative totals.
+/// Exact nonnegative increments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Counter;
 
@@ -105,7 +104,7 @@ impl From<CounterUnit> for MetricUnit {
     }
 }
 
-/// Declared production schedule; interval summaries still carry actual endpoints.
+/// The declared production schedule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MeasurementCadence {
     /// One production opportunity per update.
@@ -132,17 +131,6 @@ pub enum GaugeSemantics {
     Level,
     /// Individual observations may be summed across retained samples.
     AdditiveSample,
-    /// Each value summarizes its own actual source interval.
-    IntervalSummary(IntervalSummaryKind),
-}
-
-/// Meaning of an interval-summary gauge value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IntervalSummaryKind {
-    /// Mean over a source interval; distributions describe interval means.
-    Mean,
-    /// Rate over a source interval, retaining the declared rate unit.
-    Rate,
 }
 
 /// Gauge meaning exposed by descriptors of every metric kind.
@@ -163,15 +151,11 @@ pub enum MetricKindName {
     Counter,
     /// Completed work duration in seconds.
     TimingSpan,
-    /// Explicitly adopted native diagnostic.
-    Native,
 }
 
 /// History capability available from the underlying source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MetricCapability {
-    /// Only the latest value and declared smoothing are available.
-    LatestOnly,
     /// Exact bounded retained-sample windows are available.
     Retained,
 }
@@ -289,100 +273,23 @@ impl SmoothingPolicy {
     pub const fn is_enabled(&self) -> bool { !matches!(self.method, SmoothingMethod::Disabled) }
 }
 
-/// Finite interval-summary value paired with actual source endpoints.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IntervalGaugeSample {
-    value:    f64,
-    interval: ObservationInterval,
-}
-
-impl IntervalGaugeSample {
-    /// Validates an interval-summary value.
-    ///
-    /// # Errors
-    /// Rejects non-finite values.
-    pub const fn new(value: f64, interval: ObservationInterval) -> Result<Self, MetricSampleError> {
-        if !value.is_finite() {
-            return Err(MetricSampleError::NonFinite);
-        }
-        Ok(Self { value, interval })
-    }
-
-    /// Returns the finite summary value.
-    #[must_use]
-    pub const fn value(self) -> f64 { self.value }
-
-    /// Returns the actual source interval, not nominal cadence.
-    #[must_use]
-    pub const fn interval(self) -> ObservationInterval { self.interval }
-}
-
-/// Source-owned reset identity for an externally maintained counter.
-///
-/// Advance the generation on reset or source replacement. It must not wrap
-/// within a run.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ExternalCounterEpoch(u64);
-
-impl ExternalCounterEpoch {
-    /// Creates an epoch from the source's reset generation.
-    #[must_use]
-    pub const fn new(source_generation: u64) -> Self { Self(source_generation) }
-
-    /// Returns the source-owned reset generation.
-    #[must_use]
-    pub const fn generation(self) -> u64 { self.0 }
-}
-
-/// An exact external total, including its source's reset identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CumulativeCounterSample {
-    /// Source-owned reset identity.
-    pub epoch: ExternalCounterEpoch,
-    /// Exact cumulative source total; a nonzero first snapshot is retained.
-    pub total: u64,
-}
-
-/// Recording contract for an exact counter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CounterRecording {
-    /// Each call adds an observed increment.
-    Increment,
-    /// Each call supplies an externally maintained total.
-    Cumulative,
-}
-
-/// Recording contract, with a mode only for exact counters.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MetricRecording {
-    Gauge,
-    Counter(CounterRecording),
-    TimingSpan,
-}
-
 /// Typed declaration validated before registration mutates the application.
 #[derive(Clone, Debug)]
 pub struct MetricDefinition<K: MetricKind> {
     descriptor: MetricDescriptor,
-    recording:  MetricRecording,
     marker:     PhantomData<K>,
 }
 
 impl<K: MetricKind> MetricDefinition<K> {
-    const fn from_descriptor(descriptor: MetricDescriptor, recording: MetricRecording) -> Self {
+    const fn from_descriptor(descriptor: MetricDescriptor) -> Self {
         Self {
             descriptor,
-            recording,
             marker: PhantomData,
         }
     }
 
     pub(crate) fn describe(&self) -> Result<MetricDescriptor, MetricRegistrationError> {
         validate_metric_path(self.descriptor.path())?;
-        self.describe_metadata()
-    }
-
-    fn describe_metadata(&self) -> Result<MetricDescriptor, MetricRegistrationError> {
         let descriptor = &self.descriptor;
         if descriptor.label.trim().is_empty() {
             return Err(MetricRegistrationError::InvalidLabel);
@@ -391,16 +298,8 @@ impl<K: MetricKind> MetricDefinition<K> {
         {
             return Err(MetricRegistrationError::InvalidCadence);
         }
-        if descriptor.gauge_semantics
-            == GaugeMeaning::Gauge(GaugeSemantics::IntervalSummary(IntervalSummaryKind::Rate))
-            && !descriptor.unit.is_rate()
-        {
-            return Err(MetricRegistrationError::IncompatibleUnitSemantics);
-        }
         Ok(descriptor.clone())
     }
-
-    pub(crate) const fn recording(&self) -> MetricRecording { self.recording }
 }
 
 impl MetricDefinition<Gauge> {
@@ -414,21 +313,18 @@ impl MetricDefinition<Gauge> {
         freshness: Freshness,
         semantics: GaugeSemantics,
     ) -> Self {
-        Self::from_descriptor(
-            MetricDescriptor {
-                path,
-                label,
-                unit,
-                kind: MetricKindName::Gauge,
-                cadence,
-                freshness,
-                capability: MetricCapability::Retained,
-                gauge_semantics: GaugeMeaning::Gauge(semantics),
-                smoothing: SmoothingPolicy::disabled(),
-                supported_statistics: gauge_statistics(semantics),
-            },
-            MetricRecording::Gauge,
-        )
+        Self::from_descriptor(MetricDescriptor {
+            path,
+            label,
+            unit,
+            kind: MetricKindName::Gauge,
+            cadence,
+            freshness,
+            capability: MetricCapability::Retained,
+            gauge_semantics: GaugeMeaning::Gauge(semantics),
+            smoothing: SmoothingPolicy::disabled(),
+            supported_statistics: gauge_statistics(semantics),
+        })
     }
 
     /// Declares the derived filter to update from accepted observations.
@@ -443,62 +339,22 @@ impl MetricDefinition<Counter> {
     /// Declares observed increments, initially dormant.
     #[must_use]
     pub fn new(path: DiagnosticPath, label: &'static str, unit: CounterUnit) -> Self {
-        Self::with_recording(
+        Self::from_descriptor(MetricDescriptor {
             path,
             label,
-            unit,
-            MeasurementCadence::OnEvent,
-            Freshness::CompletedEvent,
-            CounterRecording::Increment,
-        )
-    }
-
-    /// Declares source-owned totals, including a nonzero first snapshot.
-    #[must_use]
-    pub fn cumulative(
-        path: DiagnosticPath,
-        label: &'static str,
-        unit: CounterUnit,
-        cadence: MeasurementCadence,
-        freshness: Freshness,
-    ) -> Self {
-        Self::with_recording(
-            path,
-            label,
-            unit,
-            cadence,
-            freshness,
-            CounterRecording::Cumulative,
-        )
-    }
-
-    fn with_recording(
-        path: DiagnosticPath,
-        label: &'static str,
-        unit: CounterUnit,
-        cadence: MeasurementCadence,
-        freshness: Freshness,
-        recording: CounterRecording,
-    ) -> Self {
-        Self::from_descriptor(
-            MetricDescriptor {
-                path,
-                label,
-                unit: unit.into(),
-                kind: MetricKindName::Counter,
-                cadence,
-                freshness,
-                capability: MetricCapability::Retained,
-                gauge_semantics: GaugeMeaning::NotAGauge,
-                smoothing: SmoothingPolicy::disabled(),
-                supported_statistics: vec![
-                    StatisticKind::Latest,
-                    StatisticKind::Delta,
-                    StatisticKind::Rate,
-                ],
-            },
-            MetricRecording::Counter(recording),
-        )
+            unit: unit.into(),
+            kind: MetricKindName::Counter,
+            cadence: MeasurementCadence::OnEvent,
+            freshness: Freshness::CompletedEvent,
+            capability: MetricCapability::Retained,
+            gauge_semantics: GaugeMeaning::NotAGauge,
+            smoothing: SmoothingPolicy::disabled(),
+            supported_statistics: vec![
+                StatisticKind::Latest,
+                StatisticKind::Delta,
+                StatisticKind::Rate,
+            ],
+        })
     }
 }
 
@@ -507,21 +363,18 @@ impl MetricDefinition<TimingSpan> {
     #[must_use]
     pub fn new(path: DiagnosticPath, label: &'static str, freshness: Freshness) -> Self {
         let statistics = gauge_statistics(GaugeSemantics::AdditiveSample);
-        Self::from_descriptor(
-            MetricDescriptor {
-                path,
-                label,
-                unit: MetricUnit::Seconds,
-                kind: MetricKindName::TimingSpan,
-                cadence: MeasurementCadence::OnEvent,
-                freshness,
-                capability: MetricCapability::Retained,
-                gauge_semantics: GaugeMeaning::NotAGauge,
-                smoothing: SmoothingPolicy::disabled(),
-                supported_statistics: statistics,
-            },
-            MetricRecording::TimingSpan,
-        )
+        Self::from_descriptor(MetricDescriptor {
+            path,
+            label,
+            unit: MetricUnit::Seconds,
+            kind: MetricKindName::TimingSpan,
+            cadence: MeasurementCadence::OnEvent,
+            freshness,
+            capability: MetricCapability::Retained,
+            gauge_semantics: GaugeMeaning::NotAGauge,
+            smoothing: SmoothingPolicy::disabled(),
+            supported_statistics: statistics,
+        })
     }
 
     /// Declares the derived filter to update from accepted observations.
@@ -546,45 +399,6 @@ fn gauge_statistics(semantics: GaugeSemantics) -> Vec<StatisticKind> {
     statistics
 }
 
-/// Metadata explicitly adopting an existing native diagnostic without replacing it.
-#[derive(Clone, Debug)]
-pub struct NativeDiagnosticDescription {
-    definition: MetricDefinition<Gauge>,
-}
-
-impl NativeDiagnosticDescription {
-    /// Declares the native scalar's unit and sample meaning.
-    #[must_use]
-    pub fn new(
-        path: DiagnosticPath,
-        label: &'static str,
-        unit: MetricUnit,
-        semantics: GaugeSemantics,
-    ) -> Self {
-        Self {
-            definition: MetricDefinition::<Gauge>::new(
-                path,
-                label,
-                unit,
-                MeasurementCadence::EveryUpdate,
-                Freshness::CompletedEvent,
-                semantics,
-            ),
-        }
-    }
-
-    pub(crate) fn describe(&self) -> Result<MetricDescriptor, MetricRegistrationError> {
-        validate_native_path(self.definition.descriptor.path().as_str())?;
-        let mut descriptor = self.definition.describe_metadata()?;
-        descriptor.kind = MetricKindName::Native;
-        descriptor.capability = MetricCapability::LatestOnly;
-        descriptor
-            .supported_statistics
-            .retain(|statistic| matches!(statistic, StatisticKind::Latest));
-        Ok(descriptor)
-    }
-}
-
 /// Immutable metadata validated during metric registration.
 #[derive(Clone, Debug)]
 pub struct MetricDescriptor {
@@ -601,21 +415,6 @@ pub struct MetricDescriptor {
 }
 
 impl MetricDescriptor {
-    pub(crate) fn discovered(path: DiagnosticPath) -> Self {
-        Self {
-            path,
-            label: "Native diagnostic",
-            unit: MetricUnit::Unspecified,
-            kind: MetricKindName::Native,
-            cadence: MeasurementCadence::EveryUpdate,
-            freshness: Freshness::CompletedEvent,
-            capability: MetricCapability::LatestOnly,
-            gauge_semantics: GaugeMeaning::Gauge(GaugeSemantics::Level),
-            smoothing: SmoothingPolicy::disabled(),
-            supported_statistics: vec![StatisticKind::Latest],
-        }
-    }
-
     fn set_smoothing(&mut self, policy: SmoothingPolicy) {
         self.smoothing = policy;
         self.supported_statistics
@@ -668,8 +467,7 @@ impl MetricDescriptor {
     /// Validates a statistic and returns its resulting unit.
     ///
     /// # Errors
-    /// Rejects disabled smoothing, a window on a latest-only source, or a
-    /// statistic not supported by this declaration.
+    /// Rejects disabled smoothing or an unsupported statistic.
     pub fn result_unit(
         &self,
         statistic: &MetricStatistic,
@@ -677,11 +475,6 @@ impl MetricDescriptor {
         let kind = statistic.kind();
         if kind == StatisticKind::Smoothed && !self.smoothing.is_enabled() {
             return Err(MetricCapabilityError::SmoothingDisabled);
-        }
-        if matches!(statistic, MetricStatistic::Window { .. })
-            && self.capability == MetricCapability::LatestOnly
-        {
-            return Err(MetricCapabilityError::LatestOnlySource);
         }
         if !self.supported_statistics.contains(&kind) {
             return Err(MetricCapabilityError::StatisticNotSupported);
@@ -701,7 +494,7 @@ impl MetricDescriptor {
 #[derive(Clone, Debug, PartialEq, Reflect)]
 #[reflect(opaque, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricSelection {
-    /// Stable series path; saved native paths carry their grammar provenance.
+    /// Stable metric path.
     pub path:      DiagnosticPath,
     /// Requested statistic and any exact retained window.
     pub statistic: MetricStatistic,
@@ -772,14 +565,6 @@ fn validate_path_string(path: &str) -> Result<(), MetricRegistrationError> {
     Ok(())
 }
 
-pub(crate) fn validate_native_path(path: &str) -> Result<(), MetricRegistrationError> {
-    if path.split('/').any(str::is_empty) {
-        Err(MetricRegistrationError::InvalidPath)
-    } else {
-        Ok(())
-    }
-}
-
 mod selection_path {
     use serde::Deserialize;
     use serde::Deserializer;
@@ -791,29 +576,20 @@ mod selection_path {
 
     use super::MetricSelection;
     use super::MetricStatistic;
-    use super::validate_native_path;
     use super::validate_path_string;
 
-    // Wire provenance selects a validating grammar; it never acquires demand.
     #[derive(Deserialize)]
     struct SavedSelection {
         path:      String,
         statistic: MetricStatistic,
-        #[serde(default)]
-        native:    bool,
     }
 
     impl Serialize for MetricSelection {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            validate_native_path(self.path.as_str()).map_err(S::Error::custom)?;
-            let native = validate_path_string(self.path.as_str()).is_err();
-            let mut saved =
-                serializer.serialize_struct("MetricSelection", if native { 3 } else { 2 })?;
+            validate_path_string(self.path.as_str()).map_err(S::Error::custom)?;
+            let mut saved = serializer.serialize_struct("MetricSelection", 2)?;
             saved.serialize_field("path", self.path.as_str())?;
             saved.serialize_field("statistic", &self.statistic)?;
-            if native {
-                saved.serialize_field("native", &true)?;
-            }
             saved.end()
         }
     }
@@ -821,12 +597,7 @@ mod selection_path {
     impl<'de> Deserialize<'de> for MetricSelection {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             let saved = SavedSelection::deserialize(deserializer)?;
-            if saved.native {
-                validate_native_path(&saved.path)
-            } else {
-                validate_path_string(&saved.path)
-            }
-            .map_err(D::Error::custom)?;
+            validate_path_string(&saved.path).map_err(D::Error::custom)?;
             Ok(Self {
                 path:      bevy_diagnostic::DiagnosticPath::new(saved.path),
                 statistic: saved.statistic,
@@ -844,9 +615,6 @@ pub enum MetricCapabilityError {
     /// No smoothing policy was enabled.
     #[error("smoothing is disabled")]
     SmoothingDisabled,
-    /// The source cannot supply retained-sample windows.
-    #[error("source supplies latest readings only")]
-    LatestOnlySource,
     /// The requested window exceeds retained evidence.
     #[error("requested window exceeds retained evidence")]
     RetentionExceeded,
@@ -867,18 +635,12 @@ pub enum MetricRegistrationError {
     /// The declared nominal interval is zero.
     #[error("measurement interval must be nonzero")]
     InvalidCadence,
-    /// The unit does not match the declared kind or sample meaning.
-    #[error("unit is incompatible with metric semantics")]
-    IncompatibleUnitSemantics,
     /// The smoothing declaration is invalid or incompatible.
     #[error("invalid smoothing declaration")]
     InvalidSmoothing,
     /// The presentation label is empty or contains only whitespace.
     #[error("metric label must not be empty")]
     InvalidLabel,
-    /// Native adoption requires an existing diagnostic.
-    #[error("native diagnostic is not installed")]
-    NativeDiagnosticMissing,
 }
 
 /// Why a smoothing policy cannot be constructed.
@@ -901,12 +663,6 @@ pub enum SmoothingPolicyError {
 /// Why an observation cannot contribute complete evidence.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum MetricSampleError {
-    /// The scalar value is NaN or infinite.
-    #[error("metric value must be finite")]
-    NonFinite,
-    /// The actual source interval is missing.
-    #[error("missing source interval")]
-    MissingInterval,
     /// The operation does not match the registered sample meaning.
     #[error("recording method does not match the declaration")]
     WrongRecordingMethod,
@@ -936,12 +692,4 @@ pub enum PercentileError {
     /// The fraction is outside the inclusive range `[0, 1]`.
     #[error("percentile fraction must be in [0, 1]")]
     OutOfRange,
-}
-
-/// Why source endpoints do not form a valid interval.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum ObservationIntervalError {
-    /// The end precedes the start.
-    #[error("source interval ends before it starts")]
-    ReversedEndpoints,
 }

@@ -8,29 +8,23 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::ClockOrderCause;
-use super::MeasurementError;
 use super::ObservationClock;
-use super::ObservationExtent;
-use crate::ClockOrderError;
+use super::observation_clock::ClockReading;
 use crate::Counter;
-use crate::CumulativeCounterSample;
 use crate::FrameContext;
 use crate::Gauge;
-use crate::IntervalGaugeSample;
 use crate::MetricKind;
-use crate::MetricSampleError;
 use crate::ObservationContext;
-use crate::ObservationEpoch;
 use crate::ObservationInterval;
 use crate::OperationContext;
+use crate::RunOffset;
 use crate::TimingSpan;
 
 /// Cloneable, thread-safe producer whose dormant path performs one gate load.
 pub struct MetricRecorder<K: MetricKind> {
-    pub(super) shared: Arc<RecorderState>,
-    context:           ObservationContext,
-    marker:            PhantomData<K>,
+    shared:  Arc<RecorderState>,
+    context: ObservationContext,
+    marker:  PhantomData<K>,
 }
 
 impl<K: MetricKind> Clone for MetricRecorder<K> {
@@ -65,184 +59,139 @@ impl<K: MetricKind> MetricRecorder<K> {
         }
     }
 
-    fn push(&self, epoch: ObservationEpoch, extent: ObservationExtent, value: PendingValue) {
-        let mut pending = lock(&self.shared.pending);
-        pending.samples.push(PendingObservation {
-            epoch,
-            extent,
-            value,
-            context: self.context,
-        });
+    fn buffer(&self) -> Option<Arc<Mutex<PendingRecords>>> {
+        if !self.shared.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.shared.active).clone()
     }
 
-    fn epoch(&self) -> ObservationEpoch { lock(&self.shared.pending).epoch }
-
-    fn invalid(&self, epoch: ObservationEpoch, failure: MeasurementError) {
-        self.push(
-            epoch,
-            ObservationExtent::Instant(self.shared.clock.now()),
-            PendingValue::Rejected(failure),
-        );
+    fn append(
+        &self,
+        buffer: &Mutex<PendingRecords>,
+        stamp: impl FnOnce(RunOffset) -> PendingValue,
+    ) {
+        let mut pending = lock_for_append(buffer);
+        if pending.closed {
+            return;
+        }
+        // The drain takes this lock too. Equal timestamps keep append order.
+        let endpoint = self.shared.clock.read();
+        pending.samples.push(PendingObservation {
+            endpoint,
+            value: stamp(endpoint.offset),
+            context: self.context,
+        });
     }
 }
 
 impl MetricRecorder<Gauge> {
-    /// Records a finite instantaneous level only while collection is enabled.
+    /// Records a level only while collection is active.
     pub fn record_with(&self, value: impl FnOnce() -> f64) {
-        if !self.shared.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let epoch = self.epoch();
-        let value = value();
-        self.push(
-            epoch,
-            ObservationExtent::Instant(self.shared.clock.now()),
-            PendingValue::Gauge(value),
-        );
-    }
-
-    /// Records a summary with its actual source endpoints while enabled.
-    pub fn record_interval_with(
-        &self,
-        value: impl FnOnce(&ObservationClock) -> Result<IntervalGaugeSample, MetricSampleError>,
-    ) {
-        if !self.shared.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let epoch = self.epoch();
-        match value(&self.shared.clock) {
-            Ok(sample) => self.push(
-                epoch,
-                ObservationExtent::Interval(sample.interval()),
-                PendingValue::Gauge(sample.value()),
-            ),
-            Err(error) => self.invalid(epoch, MeasurementError::InvalidSample(error)),
+        if let Some(buffer) = self.buffer() {
+            let level = value();
+            self.append(&buffer, |_| PendingValue::Gauge(level));
         }
     }
 }
 
 impl MetricRecorder<Counter> {
-    /// Appends an exact increment while collection is enabled.
+    /// Records an exact increment only while collection is active.
     pub fn increment_with(&self, delta: impl FnOnce() -> u64) {
-        if !self.shared.enabled.load(Ordering::Acquire) {
-            return;
+        if let Some(buffer) = self.buffer() {
+            let increment = delta();
+            self.append(&buffer, |_| PendingValue::Increment(increment));
         }
-        let epoch = self.epoch();
-        let delta = delta();
-        self.push(
-            epoch,
-            ObservationExtent::Instant(self.shared.clock.now()),
-            PendingValue::Increment(delta),
-        );
-    }
-
-    /// Appends a source-owned cumulative total while collection is enabled.
-    pub fn record_total_with(&self, total: impl FnOnce() -> CumulativeCounterSample) {
-        if !self.shared.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let epoch = self.epoch();
-        let total = total();
-        self.push(
-            epoch,
-            ObservationExtent::Instant(self.shared.clock.now()),
-            PendingValue::Total(total),
-        );
     }
 }
 
 impl MetricRecorder<TimingSpan> {
-    /// Executes work once, measuring endpoints only while collection is enabled.
+    /// Runs the work once. The measured duration includes the wait for the append lock.
     pub fn measure<R>(&self, work: impl FnOnce() -> R) -> R {
-        if !self.shared.enabled.load(Ordering::Acquire) {
+        let Some(buffer) = self.buffer() else {
             return work();
-        }
-        let epoch = self.epoch();
-        let started = self.shared.clock.now();
+        };
         let mut guard = SpanCompletion {
             recorder: self,
-            epoch,
-            state: SpanCompletionState::Measuring,
+            buffer,
+            started: self.shared.clock.now(),
+            completed: false,
         };
         let result = work();
-        let ended = self.shared.clock.now();
-        guard.state = SpanCompletionState::Completed;
-        match ObservationInterval::new(started, ended) {
-            Ok(interval) => self.push(
-                epoch,
-                ObservationExtent::Interval(interval),
-                PendingValue::Duration(interval.duration()),
-            ),
-            Err(error) => self.invalid(
-                epoch,
-                MeasurementError::ClockDomain(ClockOrderError(ClockOrderCause::ReversedSpan(
-                    error,
-                ))),
-            ),
-        }
+        guard.completed = true;
+        self.append(&guard.buffer, |end| {
+            PendingValue::Span(ObservationInterval::measured(guard.started, end))
+        });
         result
     }
 
-    /// Records an elapsed duration with completion-only temporal attribution.
+    /// Records a duration with only a completion time.
     pub fn record_duration_with(&self, elapsed: impl FnOnce() -> Duration) {
-        if !self.shared.enabled.load(Ordering::Acquire) {
-            return;
+        if let Some(buffer) = self.buffer() {
+            let duration = elapsed();
+            self.append(&buffer, |_| PendingValue::Duration(duration));
         }
-        let epoch = self.epoch();
-        let elapsed = elapsed();
-        self.push(
-            epoch,
-            ObservationExtent::CompletionOnly(self.shared.clock.now()),
-            PendingValue::Duration(elapsed),
-        );
     }
 }
 
 struct SpanCompletion<'a> {
-    recorder: &'a MetricRecorder<TimingSpan>,
-    epoch:    ObservationEpoch,
-    state:    SpanCompletionState,
-}
-
-enum SpanCompletionState {
-    Measuring,
-    Completed,
+    recorder:  &'a MetricRecorder<TimingSpan>,
+    buffer:    Arc<Mutex<PendingRecords>>,
+    started:   RunOffset,
+    completed: bool,
 }
 
 impl Drop for SpanCompletion<'_> {
     fn drop(&mut self) {
-        if matches!(self.state, SpanCompletionState::Measuring) {
-            self.recorder.invalid(self.epoch, MeasurementError::Aborted);
+        if !self.completed {
+            self.recorder
+                .append(&self.buffer, |_| PendingValue::Aborted);
         }
     }
 }
 
 pub(crate) struct RecorderState {
     pub(super) enabled: AtomicBool,
-    pub(super) pending: Mutex<PendingRecords>,
+    pub(super) active:  Mutex<Option<Arc<Mutex<PendingRecords>>>>,
     pub(super) clock:   ObservationClock,
 }
 
+#[derive(Default)]
 pub(crate) struct PendingRecords {
-    pub(super) epoch:   ObservationEpoch,
+    pub(super) closed:  bool,
     pub(super) samples: Vec<PendingObservation>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PendingObservation {
-    pub(super) epoch:   ObservationEpoch,
-    pub(super) extent:  ObservationExtent,
-    pub(super) value:   PendingValue,
-    pub(super) context: ObservationContext,
+    pub(super) endpoint: ClockReading,
+    pub(super) value:    PendingValue,
+    pub(super) context:  ObservationContext,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum PendingValue {
     Gauge(f64),
     Increment(u64),
-    Total(CumulativeCounterSample),
+    Span(ObservationInterval),
     Duration(Duration),
-    Rejected(MeasurementError),
+    Aborted,
+}
+
+#[cfg(test)]
+type AppendHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static BEFORE_APPEND: std::cell::Cell<Option<AppendHook>> = const { std::cell::Cell::new(None) };
+}
+
+fn lock_for_append(buffer: &Mutex<PendingRecords>) -> MutexGuard<'_, PendingRecords> {
+    #[cfg(test)]
+    if let Some(pause) = BEFORE_APPEND.take() {
+        pause();
+    }
+    lock(buffer)
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

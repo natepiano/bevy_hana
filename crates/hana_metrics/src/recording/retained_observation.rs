@@ -7,7 +7,6 @@ use crate::MetricSampleError;
 use crate::ObservationContext;
 use crate::ObservationEpoch;
 use crate::ObservationInterval;
-use crate::ObservationIntervalError;
 use crate::RunOffset;
 
 /// Temporal evidence accompanying one retained observation.
@@ -15,7 +14,7 @@ use crate::RunOffset;
 pub enum ObservationExtent {
     /// Instantaneous gauge or exact counter snapshot.
     Instant(RunOffset),
-    /// Actual endpoints of an interval summary or measured span.
+    /// Actual endpoints of a measured span.
     Interval(ObservationInterval),
     /// Completed duration whose start endpoint was not observed.
     CompletionOnly(RunOffset),
@@ -62,9 +61,6 @@ pub enum MeasurementError {
     /// A source total fell without changing its reset identity.
     #[error("source total fell within the same epoch")]
     FallingTotalInEpoch,
-    /// An endpoint, sequence or source epoch is out of order.
-    #[error("observation time or epoch is out of order")]
-    ClockDomain(#[source] ClockOrderError),
     /// Work unwound before completing its timing record.
     #[error("work ended before the timing record was complete")]
     Aborted,
@@ -74,29 +70,6 @@ pub enum MeasurementError {
     /// A numeric reduction had no samples or exceeded the representable finite range.
     #[error("window has no samples or its result is outside the finite numeric range")]
     NumericRange,
-}
-
-/// The cause of an observation time or epoch error.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error(transparent)]
-pub struct ClockOrderError(pub(crate) ClockOrderCause);
-
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(crate) enum ClockOrderCause {
-    #[error("timing span ends before it starts")]
-    ReversedSpan(#[source] ObservationIntervalError),
-    #[error("counter sample is from an older source generation")]
-    StaleCounterGeneration,
-    #[error("measurement time is before the clock origin")]
-    BeforeClockOrigin,
-    #[error("sample is from an older recording epoch")]
-    StaleRecordingEpoch,
-    #[error("endpoint is later than now")]
-    EndpointAfterNow,
-    #[error("endpoint is earlier than the previous endpoint")]
-    EndpointBeforePrevious,
-    #[error("observation offset is outside the clock range")]
-    OffsetOutOfRange,
 }
 
 /// Completeness of accepted evidence within the current observation epoch.

@@ -5,7 +5,7 @@ use bevy_ecs::system::SystemParam;
 use super::MetricLookup;
 use crate::MetricDescriptor;
 use crate::recording::MetricRegistry;
-/// Read-only access to descriptors, including dormant and native sources.
+/// Read-only access to descriptors, including dormant sources.
 #[derive(SystemParam)]
 pub struct MetricCatalogue<'w> {
     registry: Res<'w, MetricRegistry>,

@@ -19,12 +19,12 @@ use super::RetentionCapacity;
 use super::SourceKey;
 use super::SubscriptionStatus;
 use crate::RunOffset;
-use crate::definition;
 use crate::recording;
 use crate::recording::CounterState;
+use crate::recording::DrainMode;
 use crate::recording::MetricRegistry;
-use crate::recording::MetricSource;
 use crate::recording::ObservationClock;
+use crate::recording::RegisteredMetric;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct SubscriptionId(u64);
@@ -84,44 +84,28 @@ pub(crate) fn reconcile(
         ledger.shared.changed.store(false, Ordering::Release);
         std::mem::take(&mut *queue)
     };
-    let now = clock.now();
-    let (mut touched, joining) = apply_changes(&mut ledger, &mut registry, &store, changes);
+    let mut touched = apply_changes(&mut ledger, &mut registry, changes);
     touched.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     touched.dedup();
-    reconcile_sources(&mut registry, &mut store, &clock, now, touched);
-    establish_boundaries(&ledger, &registry, now, joining);
+    reconcile_sources(&mut registry, &mut store, &ledger, &clock, touched);
     publish_statuses(&ledger, &registry);
 }
 
 fn apply_changes(
     ledger: &mut DemandLedger,
     registry: &mut MetricRegistry,
-    store: &DiagnosticsStore,
     changes: Vec<DemandChange>,
-) -> (Vec<DiagnosticPath>, Vec<SubscriptionId>) {
+) -> Vec<DiagnosticPath> {
     let mut touched = Vec::new();
-    let mut joining = Vec::new();
     for change in changes {
         match change {
             DemandChange::Acquire { id, subscription } => {
                 for (path, capacity) in &subscription.paths {
-                    if !registry.entries.contains_key(path)
-                        && store.get(path).is_some()
-                        && definition::validate_native_path(path.as_str()).is_ok()
-                    {
-                        registry.entries.insert(
-                            path.clone(),
-                            crate::recording::RegisteredMetric::discovered(
-                                crate::MetricDescriptor::discovered(path.clone()),
-                            ),
-                        );
-                    }
                     if let Some(entry) = registry.entries.get_mut(path) {
                         entry.demands.insert(id, *capacity);
                         touched.push(path.clone());
                     }
                 }
-                joining.push(id);
                 ledger.subscriptions.insert(id, subscription);
             },
             DemandChange::Release(id) => {
@@ -136,14 +120,14 @@ fn apply_changes(
             },
         }
     }
-    (touched, joining)
+    touched
 }
 
 fn reconcile_sources(
     registry: &mut MetricRegistry,
     store: &mut DiagnosticsStore,
+    ledger: &DemandLedger,
     clock: &ObservationClock,
-    now: RunOffset,
     touched: Vec<DiagnosticPath>,
 ) {
     for path in touched {
@@ -159,18 +143,22 @@ fn reconcile_sources(
                 .copied()
                 .max()
                 .unwrap_or_else(RetentionCapacity::latest);
-            if was_active {
-                recording::drain_metric(entry, store, clock);
+            let at = if was_active {
+                let Some(at) = recording::drain_metric(entry, store, DrainMode::Reconcile) else {
+                    continue;
+                };
                 entry.resize_retention(capacity);
+                at
             } else {
-                entry.activate(now, capacity);
-            }
+                let at = clock.now();
+                entry.activate(at, capacity);
+                at
+            };
+            establish_boundaries(ledger, entry, at);
         } else if was_active {
-            entry.release(store, clock);
+            entry.release(store);
         }
-        if matches!(&entry.source, MetricSource::Owned(_))
-            && let Some(diagnostic) = store.get_mut(&path)
-        {
+        if let Some(diagnostic) = store.get_mut(&path) {
             diagnostic.is_enabled = active;
         }
         if active && !was_active {
@@ -181,51 +169,26 @@ fn reconcile_sources(
     }
 }
 
-fn establish_boundaries(
-    ledger: &DemandLedger,
-    registry: &MetricRegistry,
-    now: RunOffset,
-    joining: Vec<SubscriptionId>,
-) {
-    for id in joining {
-        let Some(subscription) = ledger.subscriptions.get(&id) else {
-            continue;
-        };
-        let mut boundaries = recording::lock(&subscription.boundaries);
-        for (path, _) in &subscription.paths {
-            let Some(entry) = registry.entries.get(path) else {
-                continue;
-            };
-            let baseline = match &entry.source {
-                MetricSource::Owned(owned) => match owned.counter {
-                    CounterState::Increments(total) => CounterBaseline::Measured {
-                        total,
-                        at: now,
-                        sequence: owned.sequence,
-                    },
-                    CounterState::External {
-                        total,
-                        at,
-                        sequence,
-                        ..
-                    } => CounterBaseline::Measured {
-                        total,
-                        at,
-                        sequence,
-                    },
-                    _ => CounterBaseline::AwaitingSnapshot,
-                },
-                _ => CounterBaseline::AwaitingSnapshot,
-            };
-            boundaries.insert(
-                path.clone(),
-                super::SubscriptionBoundary {
+fn establish_boundaries(ledger: &DemandLedger, entry: &RegisteredMetric, at: RunOffset) {
+    let path = entry.descriptor.path();
+    let owned = &entry.source;
+    let baseline = match owned.counter {
+        CounterState::Increments(total) => Some(CounterBaseline {
+            total,
+            at,
+            sequence: owned.sequence,
+        }),
+        CounterState::NotCounter | CounterState::Overflowed => None,
+    };
+    for id in entry.demands.keys() {
+        if let Some(subscription) = ledger.subscriptions.get(id) {
+            recording::lock(&subscription.boundaries)
+                .entry(path.clone())
+                .or_insert(super::SubscriptionBoundary {
                     epoch: entry.epoch,
-                    effective_at: now,
+                    effective_at: at,
                     baseline,
-                    activation: Arc::clone(&entry.activation),
-                },
-            );
+                });
         }
     }
 }

@@ -8,12 +8,9 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bevy_diagnostic::DiagnosticPath;
-use hana_metrics::IntervalGaugeSample;
 use hana_metrics::MetricSelection;
 use hana_metrics::MetricStatistic;
-use hana_metrics::ObservationInterval;
 use hana_metrics::Percentile;
-use hana_metrics::RunOffset;
 use hana_metrics::SampleWindow;
 use hana_metrics::SmoothingPolicy;
 use hana_metrics::WindowReduction;
@@ -63,43 +60,6 @@ fn percentile_requires_a_finite_fraction_in_the_closed_unit_interval() {
         assert!(
             Percentile::try_new(fraction).is_ok(),
             "rejected percentile {fraction}"
-        );
-    }
-}
-
-#[test]
-fn observation_intervals_accept_ordered_and_equal_endpoints() {
-    for (start, end) in [(0, 0), (7, 7), (0, 7), (7, 19)] {
-        assert!(
-            ObservationInterval::new(
-                RunOffset::new(Duration::from_nanos(start)),
-                RunOffset::new(Duration::from_nanos(end)),
-            )
-            .is_ok(),
-            "rejected ordered interval {start}..{end}"
-        );
-    }
-    assert!(
-        ObservationInterval::new(
-            RunOffset::new(Duration::from_nanos(19)),
-            RunOffset::new(Duration::from_nanos(7)),
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn interval_gauges_reject_nonfinite_values_but_accept_finite_levels() {
-    for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
-        assert!(
-            IntervalGaugeSample::new(value, source_interval()).is_err(),
-            "accepted nonfinite gauge value {value}"
-        );
-    }
-    for value in [-f64::MAX, -1.0, 0.0, 1.0, f64::MAX] {
-        assert!(
-            IntervalGaugeSample::new(value, source_interval()).is_ok(),
-            "rejected finite gauge value {value}"
         );
     }
 }
@@ -222,14 +182,6 @@ fn percentile_json_deserialization_applies_fraction_bounds() {
             serde_json::from_str::<serde_json::Value>(json).expect("JSON number")
         );
     }
-}
-
-fn source_interval() -> ObservationInterval {
-    ObservationInterval::new(
-        RunOffset::new(Duration::from_millis(500)),
-        RunOffset::new(Duration::from_secs(1)),
-    )
-    .expect("ordered source interval")
 }
 
 fn selection(statistic: MetricStatistic) -> MetricSelection {

@@ -12,23 +12,18 @@ use std::time::Duration;
 
 use bevy_app::App;
 use bevy_app::Update;
-use bevy_diagnostic::Diagnostic;
 use bevy_diagnostic::DiagnosticPath;
-use bevy_diagnostic::Diagnostics;
 use bevy_diagnostic::DiagnosticsStore;
 
 use crate::ActiveMetricSource;
 use crate::Counter;
 use crate::CounterUnit;
-use crate::CumulativeCounterSample;
-use crate::ExternalCounterEpoch;
-use crate::Freshness;
 use crate::Gauge;
-use crate::GaugeSemantics;
 use crate::ManualRunClock;
-use crate::MeasurementCadence;
+use crate::MeasurementError;
 use crate::MetricDefinition;
 use crate::MetricNumber;
+use crate::MetricReading;
 use crate::MetricRecorder;
 use crate::MetricSelection;
 use crate::MetricStatistic;
@@ -38,7 +33,9 @@ use crate::MetricsSettings;
 use crate::RunOffset;
 use crate::SampleWindow;
 use crate::SubscriptionStatus;
+use crate::UnavailableReason;
 use crate::WindowReduction;
+use crate::recording::MetricRegistry;
 use crate::register_metric;
 use crate::subscribe_metrics;
 use crate::test_support;
@@ -193,48 +190,6 @@ fn demand_invalid_statistic_and_unknown_path_do_not_partially_activate_sources()
     }
 }
 
-#[test]
-fn demand_native_adoption_preserves_producer_enablement_after_release() {
-    for native_enabled in [true, false] {
-        let mut app = test_support::metrics_app();
-        let mut native = Diagnostic::new(test_support::path("native/level"));
-        native.is_enabled = native_enabled;
-        app.world_mut()
-            .resource_mut::<DiagnosticsStore>()
-            .add(native);
-        crate::describe_diagnostic(
-            &mut app,
-            crate::NativeDiagnosticDescription::new(
-                test_support::path("native/level"),
-                "Native level",
-                MetricUnit::Count,
-                GaugeSemantics::Level,
-            ),
-        )
-        .expect("adopt an existing native diagnostic");
-        assert_eq!(test_support::enabled(&app, "native/level"), native_enabled);
-
-        let subscription =
-            subscribe_metrics(app.world_mut(), &[test_support::latest("native/level")])
-                .expect("subscribe to an adopted native diagnostic");
-        app.update();
-        assert!(matches!(
-            subscription.status(),
-            SubscriptionStatus::Active { .. }
-        ));
-        assert_eq!(test_support::enabled(&app, "native/level"), native_enabled);
-        drop(subscription);
-        app.add_systems(Update, |mut diagnostics: Diagnostics| {
-            diagnostics.add_measurement(&test_support::path("native/level"), || 41.0);
-        });
-        app.update();
-
-        assert_eq!(test_support::enabled(&app, "native/level"), native_enabled);
-        let expected = if native_enabled { Some(41.0) } else { None };
-        assert_eq!(diagnostic_value(&app, "native/level"), expected);
-    }
-}
-
 /// Registers a level gauge in the fixture app.
 ///
 /// # Panics
@@ -332,102 +287,64 @@ fn assert_retention_limits(mut app: App) -> Result<(), Box<dyn std::error::Error
 #[test]
 fn demand_later_counter_subscription_has_its_own_delta_and_rate_baseline()
 -> Result<(), Box<dyn std::error::Error>> {
-    for cumulative in [false, true] {
-        let mut app = test_support::metrics_app();
-        let definition = if cumulative {
-            MetricDefinition::<Counter>::cumulative(
-                test_support::path("test/events"),
-                "Events",
-                CounterUnit::Count,
-                MeasurementCadence::EveryUpdate,
-                Freshness::CompletedEvent,
-            )
-        } else {
-            MetricDefinition::<Counter>::new(
-                test_support::path("test/events"),
-                "Events",
-                CounterUnit::Count,
-            )
-        };
-        let recorder = register_metric(&mut app, definition)?;
-        let window = SampleWindow::Trailing {
-            duration: Duration::from_secs(3),
-            capacity: test_support::nonzero(8),
-        };
-        let selections = [
-            test_support::latest("test/events"),
-            test_support::reduction("test/events", window, WindowReduction::Delta),
-            test_support::reduction("test/events", window, WindowReduction::Rate),
-        ];
-        let first = subscribe_metrics(app.world_mut(), &selections)?;
-        app.update();
-        if cumulative {
-            recorder.record_total_with(|| CumulativeCounterSample {
-                epoch: ExternalCounterEpoch::new(1),
-                total: 100,
-            });
-            app.update();
-        }
-        for (increment, total) in [(10, 110), (20, 130)] {
-            advance(&mut app, Duration::from_secs(1));
-            if cumulative {
-                recorder.record_total_with(|| CumulativeCounterSample {
-                    epoch: ExternalCounterEpoch::new(1),
-                    total,
-                });
-            } else {
-                recorder.increment_with(|| increment);
-            }
-            app.update();
-        }
-        let first_source = active_source(&first);
-        let second = subscribe_metrics(app.world_mut(), &selections)?;
-        assert!(matches!(
-            second.status(),
-            SubscriptionStatus::PendingActivation
-        ));
-        app.update();
-        assert_eq!(active_source(&second).epoch, first_source.epoch);
+    let mut app = test_support::metrics_app();
+    let definition = MetricDefinition::<Counter>::new(
+        test_support::path("test/events"),
+        "Events",
+        CounterUnit::Count,
+    );
+    let recorder = register_metric(&mut app, definition)?;
+    let window = SampleWindow::Trailing {
+        duration: Duration::from_secs(3),
+        capacity: test_support::nonzero(8),
+    };
+    let selections = [
+        test_support::latest("test/events"),
+        test_support::reduction("test/events", window, WindowReduction::Delta),
+        test_support::reduction("test/events", window, WindowReduction::Rate),
+    ];
+    let first = subscribe_metrics(app.world_mut(), &selections)?;
+    app.update();
+    for increment in [10, 20] {
         advance(&mut app, Duration::from_secs(1));
-        if cumulative {
-            recorder.record_total_with(|| CumulativeCounterSample {
-                epoch: ExternalCounterEpoch::new(1),
-                total: 160,
-            });
-        } else {
-            recorder.increment_with(|| 30);
-        }
+        recorder.increment_with(|| increment);
         app.update();
-        let expected_total = if cumulative { 160 } else { 60 };
-        for subscription in [&first, &second] {
-            assert_eq!(
-                test_support::available(test_support::read(
-                    &mut app,
-                    subscription,
-                    &selections[0]
-                )?)?
-                .value,
-                MetricNumber::Count(expected_total)
-            );
-            assert_eq!(active_source(subscription).epoch, first_source.epoch);
-        }
+    }
+    let first_source = active_source(&first);
+    let second = subscribe_metrics(app.world_mut(), &selections)?;
+    assert!(matches!(
+        second.status(),
+        SubscriptionStatus::PendingActivation
+    ));
+    app.update();
+    assert_eq!(active_source(&second).epoch, first_source.epoch);
+    advance(&mut app, Duration::from_secs(1));
+    recorder.increment_with(|| 30);
+    app.update();
+    for subscription in [&first, &second] {
         assert_eq!(
-            test_support::available(test_support::read(&mut app, &first, &selections[1])?)?.value,
+            test_support::available(test_support::read(&mut app, subscription, &selections[0])?)?
+                .value,
             MetricNumber::Count(60)
         );
-        assert_eq!(
-            test_support::available(test_support::read(&mut app, &second, &selections[1])?)?.value,
-            MetricNumber::Count(30)
-        );
-        let first_rate =
-            test_support::available(test_support::read(&mut app, &first, &selections[2])?)?;
-        let second_rate =
-            test_support::available(test_support::read(&mut app, &second, &selections[2])?)?;
-        assert_eq!(test_support::scalar(&first_rate)?, 20.0);
-        assert_eq!(test_support::scalar(&second_rate)?, 30.0);
-        assert_eq!(first_rate.unit, MetricUnit::CountPerSecond);
-        assert_eq!(second_rate.unit, MetricUnit::CountPerSecond);
+        assert_eq!(active_source(subscription).epoch, first_source.epoch);
     }
+    assert_eq!(
+        test_support::available(test_support::read(&mut app, &first, &selections[1])?)?.value,
+        MetricNumber::Count(60)
+    );
+    assert_eq!(
+        test_support::available(test_support::read(&mut app, &second, &selections[1])?)?.value,
+        MetricNumber::Count(30)
+    );
+    let first_rate =
+        test_support::available(test_support::read(&mut app, &first, &selections[2])?)?;
+    let second_rate =
+        test_support::available(test_support::read(&mut app, &second, &selections[2])?)?;
+    assert_eq!(test_support::scalar(&first_rate)?, 20.0);
+    assert_eq!(test_support::scalar(&second_rate)?, 30.0);
+    assert_eq!(first_rate.unit, MetricUnit::CountPerSecond);
+    assert_eq!(second_rate.unit, MetricUnit::CountPerSecond);
     Ok(())
 }
 
@@ -472,60 +389,6 @@ fn demand_repeated_timestamp_delta_starts_after_its_activation_sequence()
 }
 
 #[test]
-fn demand_cumulative_rate_keeps_the_baseline_snapshots_real_timestamp()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut app = test_support::metrics_app();
-    let recorder = register_metric(
-        &mut app,
-        MetricDefinition::<Counter>::cumulative(
-            test_support::path("test/events"),
-            "Events",
-            CounterUnit::Count,
-            MeasurementCadence::EveryUpdate,
-            Freshness::CompletedEvent,
-        ),
-    )?;
-    let first = subscribe_metrics(app.world_mut(), &[test_support::latest("test/events")])?;
-    app.update();
-    advance(&mut app, Duration::from_secs(1));
-    recorder.record_total_with(|| CumulativeCounterSample {
-        epoch: ExternalCounterEpoch::new(1),
-        total: 100,
-    });
-    app.update();
-    advance(&mut app, Duration::from_secs(9));
-    let selection = test_support::reduction(
-        "test/events",
-        SampleWindow::Trailing {
-            duration: Duration::from_secs(10),
-            capacity: test_support::nonzero(4),
-        },
-        WindowReduction::Rate,
-    );
-    let second = subscribe_metrics(app.world_mut(), std::slice::from_ref(&selection))?;
-    app.update();
-    assert_eq!(active_source(&first).epoch, active_source(&second).epoch);
-    assert_eq!(
-        active_source(&second).effective_at,
-        RunOffset::new(Duration::from_secs(10))
-    );
-    advance(&mut app, Duration::from_secs(1));
-    recorder.record_total_with(|| CumulativeCounterSample {
-        epoch: ExternalCounterEpoch::new(1),
-        total: 160,
-    });
-    app.update();
-    let estimate = test_support::available(test_support::read(&mut app, &second, &selection)?)?;
-    assert_eq!(test_support::scalar(&estimate)?, 6.0);
-    assert_eq!(estimate.unit, MetricUnit::CountPerSecond);
-    assert_eq!(
-        estimate.measured_at,
-        RunOffset::new(Duration::from_secs(11))
-    );
-    Ok(())
-}
-
-#[test]
 fn demand_runtime_settings_bound_samples_and_duration_before_acquiring_demand()
 -> Result<(), Box<dyn std::error::Error>> {
     let sample_limit = test_support::nonzero(3);
@@ -538,4 +401,112 @@ fn demand_runtime_settings_bound_samples_and_duration_before_acquiring_demand()
     assert_eq!(settings.max_retained_samples, sample_limit);
     assert_eq!(settings.max_trailing, time_limit);
     assert_retention_limits(app)
+}
+
+fn counter_fixture() -> (App, MetricRecorder<Counter>) {
+    let mut app = test_support::metrics_app();
+    let recorder = register_metric(
+        &mut app,
+        MetricDefinition::<Counter>::new(
+            test_support::path("test/events"),
+            "Events",
+            CounterUnit::Count,
+        ),
+    )
+    .expect("register the counter");
+    (app, recorder)
+}
+
+fn counter_selections(seconds: u64, capacity: usize) -> [MetricSelection; 2] {
+    let window = SampleWindow::Trailing {
+        duration: Duration::from_secs(seconds),
+        capacity: test_support::nonzero(capacity),
+    };
+    [WindowReduction::Delta, WindowReduction::Rate]
+        .map(|reduction| test_support::reduction("test/events", window, reduction))
+}
+
+#[test]
+fn demand_counter_counts_increments_after_activation_at_the_same_time()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, recorder) = counter_fixture();
+    let selections = counter_selections(3, 8);
+    let _first = subscribe_metrics(app.world_mut(), &selections)?;
+    app.update();
+    advance(&mut app, Duration::from_secs(2));
+    recorder.increment_with(|| 10);
+    let second = subscribe_metrics(app.world_mut(), &selections)?;
+    app.update();
+    recorder.increment_with(|| 20);
+    advance(&mut app, Duration::from_secs(1));
+    recorder.increment_with(|| 30);
+    app.update();
+    let delta = test_support::available(test_support::read(&mut app, &second, &selections[0])?)?;
+    let rate = test_support::available(test_support::read(&mut app, &second, &selections[1])?)?;
+    assert_eq!(delta.value, MetricNumber::Count(50));
+    assert_eq!(rate.value, MetricNumber::Scalar(50.0));
+    Ok(())
+}
+
+#[test]
+fn demand_counter_reports_loss_when_the_window_baseline_was_evicted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, recorder) = counter_fixture();
+    let selections = counter_selections(2, 1);
+    let subscription = subscribe_metrics(app.world_mut(), &selections)?;
+    app.update();
+    for increment in [10, 20, 30] {
+        advance(&mut app, Duration::from_secs(1));
+        recorder.increment_with(|| increment);
+        app.update();
+    }
+    for selection in &selections {
+        assert_eq!(
+            test_support::read(&mut app, &subscription, selection)?,
+            MetricReading::Unavailable(UnavailableReason::Incomplete(
+                MeasurementError::CapacityLoss
+            ))
+        );
+    }
+    // The next window has a retained baseline at two seconds.
+    advance(&mut app, Duration::from_secs(1));
+    let delta =
+        test_support::available(test_support::read(&mut app, &subscription, &selections[0])?)?;
+    assert_eq!(delta.value, MetricNumber::Count(30));
+    Ok(())
+}
+
+#[test]
+fn demand_counter_join_stamps_the_total_at_the_drain_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, recorder) = counter_fixture();
+    let selections = counter_selections(3, 8);
+    let _first = subscribe_metrics(app.world_mut(), &selections)?;
+    app.update();
+    advance(&mut app, Duration::from_secs(1));
+    let second = subscribe_metrics(app.world_mut(), &selections)?;
+    let clock = app.world().resource::<ManualRunClock>().clone();
+    let producer = recorder.clone();
+    let produce = move || {
+        clock.advance(Duration::from_secs(1));
+        producer.increment_with(|| 20);
+    };
+    app.world_mut()
+        .resource_mut::<MetricRegistry>()
+        .entries
+        .get_mut(&selections[0].path)
+        .expect("registered counter")
+        .source
+        .before_drain = Some(Box::new(produce));
+    app.update();
+    assert_eq!(
+        active_source(&second).effective_at.duration(),
+        Duration::from_secs(2)
+    );
+    advance(&mut app, Duration::from_secs(1));
+    recorder.increment_with(|| 30);
+    app.update();
+    let rate = test_support::available(test_support::read(&mut app, &second, &selections[1])?)?;
+    assert_eq!(rate.value, MetricNumber::Scalar(30.0));
+    Ok(())
 }

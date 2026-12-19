@@ -13,7 +13,6 @@ use crate::CounterUnit;
 use crate::Freshness;
 use crate::Gauge;
 use crate::GaugeSemantics;
-use crate::IntervalSummaryKind;
 use crate::ManualRunClock;
 use crate::MeasurementCadence;
 use crate::MetricDefinition;
@@ -29,17 +28,6 @@ use crate::SmoothingPolicy;
 use crate::TimingSpan;
 use crate::WindowReduction;
 use crate::register_metric;
-
-pub(crate) fn interval_definition(metric: &'static str) -> MetricDefinition<Gauge> {
-    MetricDefinition::<Gauge>::new(
-        path(metric),
-        "Interval means",
-        MetricUnit::Count,
-        MeasurementCadence::Interval(Duration::from_millis(500)),
-        Freshness::LiveWithin(Duration::from_secs(1)),
-        GaugeSemantics::IntervalSummary(IntervalSummaryKind::Mean),
-    )
-}
 
 pub(crate) fn metrics_app() -> App { metrics_app_with_settings(MetricsSettings::default()) }
 
@@ -185,16 +173,6 @@ pub(crate) fn descriptor_app() -> Result<App, Box<dyn std::error::Error>> {
             MetricUnit::Count,
             GaugeSemantics::AdditiveSample,
         ),
-        (
-            "test/mean",
-            MetricUnit::Microseconds,
-            GaugeSemantics::IntervalSummary(IntervalSummaryKind::Mean),
-        ),
-        (
-            "test/rate",
-            MetricUnit::Hertz,
-            GaugeSemantics::IntervalSummary(IntervalSummaryKind::Rate),
-        ),
     ] {
         register_metric(
             &mut app,
@@ -219,13 +197,7 @@ pub(crate) fn descriptor_app() -> Result<App, Box<dyn std::error::Error>> {
     )?;
     register_metric(
         &mut app,
-        MetricDefinition::<Counter>::cumulative(
-            path("test/bytes"),
-            "Bytes",
-            CounterUnit::Bytes,
-            MeasurementCadence::EveryUpdate,
-            Freshness::CompletedEvent,
-        ),
+        MetricDefinition::<Counter>::new(path("test/bytes"), "Bytes", CounterUnit::Bytes),
     )?;
     register_metric(
         &mut app,

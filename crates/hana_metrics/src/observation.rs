@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use crate::ObservationIntervalError;
-
 /// Monotonic elapsed time since the current run's origin.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RunOffset(Duration);
@@ -11,7 +9,7 @@ pub struct RunOffset(Duration);
 impl RunOffset {
     /// Creates an offset from elapsed run time.
     #[must_use]
-    pub const fn new(elapsed: Duration) -> Self { Self(elapsed) }
+    pub(crate) const fn new(elapsed: Duration) -> Self { Self(elapsed) }
 
     /// Returns elapsed time since the run origin.
     #[must_use]
@@ -21,25 +19,21 @@ impl RunOffset {
 /// Actual source interval measured within one run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObservationInterval {
-    start: RunOffset,
-    end:   RunOffset,
+    end:      RunOffset,
+    duration: Duration,
 }
 
 impl ObservationInterval {
-    /// Creates a source interval with ordered endpoints; zero duration is valid.
-    ///
-    /// # Errors
-    /// Returns an error when the end precedes the start.
-    pub fn new(start: RunOffset, end: RunOffset) -> Result<Self, ObservationIntervalError> {
-        if end < start {
-            return Err(ObservationIntervalError::ReversedEndpoints);
+    pub(crate) const fn measured(start: RunOffset, end: RunOffset) -> Self {
+        Self {
+            end,
+            duration: end.0.saturating_sub(start.0),
         }
-        Ok(Self { start, end })
     }
 
     /// Returns the source interval's opening endpoint.
     #[must_use]
-    pub const fn start(self) -> RunOffset { self.start }
+    pub const fn start(self) -> RunOffset { RunOffset(self.end.0.saturating_sub(self.duration)) }
 
     /// Returns the source interval's closing endpoint.
     #[must_use]
@@ -47,7 +41,7 @@ impl ObservationInterval {
 
     /// Returns the actual source interval's length.
     #[must_use]
-    pub const fn duration(self) -> Duration { self.end.0.saturating_sub(self.start.0) }
+    pub const fn duration(self) -> Duration { self.duration }
 }
 
 /// Identifier for a main-app update within a run.

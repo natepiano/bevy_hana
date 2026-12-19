@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use bevy_diagnostic::DiagnosticPath;
-use bevy_diagnostic::DiagnosticsStore;
 use bevy_ecs::prelude::World;
 use thiserror::Error;
 
@@ -15,7 +14,6 @@ use super::DemandChanges;
 use super::DemandLedger;
 use super::LATEST_ONLY_CAPACITY;
 use super::RetentionCapacity;
-use super::SourceKey;
 use super::SubscriptionBoundaries;
 use super::SubscriptionId;
 use crate::MeasurementError;
@@ -24,7 +22,6 @@ use crate::MetricSelection;
 use crate::MetricStatistic;
 use crate::SampleWindow;
 use crate::WindowReduction;
-use crate::definition;
 use crate::recording;
 use crate::recording::MetricRegistry;
 
@@ -73,30 +70,8 @@ pub struct MetricSubscription {
 impl MetricSubscription {
     /// Returns activation acknowledgements without changing collection demand.
     #[must_use]
-    pub fn status(&self) -> SubscriptionStatus {
-        let status = recording::lock(&self.status).clone();
-        if matches!(status, SubscriptionStatus::Active { .. }) {
-            let sources = &self.boundaries;
-            let sources = recording::lock(sources)
-                .iter()
-                .map(|(path, boundary)| {
-                    let activation = recording::lock(&boundary.activation);
-                    ActiveMetricSource {
-                        source:       SourceKey(path.as_str().to_owned()),
-                        epoch:        activation.epoch,
-                        effective_at: if activation.epoch == boundary.epoch {
-                            boundary.effective_at
-                        } else {
-                            activation.effective_at
-                        },
-                    }
-                })
-                .collect();
-            SubscriptionStatus::Active { sources }
-        } else {
-            status
-        }
-    }
+    pub fn status(&self) -> SubscriptionStatus { recording::lock(&self.status).clone() }
+
     pub(crate) fn is_active(&self) -> bool {
         matches!(
             *recording::lock(&self.status),
@@ -137,20 +112,12 @@ pub fn subscribe_metrics(
     let settings = world.resource::<crate::MetricsSettings>();
     let mut capacities = HashMap::<DiagnosticPath, RetentionCapacity>::new();
     for selection in selections {
-        let descriptor = if let Some(entry) = registry.entries.get(&selection.path) {
-            entry.descriptor.clone()
-        } else if world
-            .resource::<DiagnosticsStore>()
+        let entry = registry
+            .entries
             .get(&selection.path)
-            .is_some()
-        {
-            definition::validate_native_path(selection.path.as_str())
-                .map_err(|_| MetricSubscriptionError::UnknownPath)?;
-            crate::MetricDescriptor::discovered(selection.path.clone())
-        } else {
-            return Err(MetricSubscriptionError::UnknownPath);
-        };
-        descriptor
+            .ok_or(MetricSubscriptionError::UnknownPath)?;
+        entry
+            .descriptor
             .result_unit(&selection.statistic)
             .map_err(MetricSubscriptionError::Capability)?;
         let capacity = retention_capacity(&selection.statistic, settings)?;

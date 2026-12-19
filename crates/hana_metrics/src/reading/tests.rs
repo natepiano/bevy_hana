@@ -3,19 +3,11 @@
 use std::error::Error;
 use std::time::Duration;
 
-use bevy_diagnostic::Diagnostic;
-use bevy_diagnostic::DiagnosticMeasurement;
-use bevy_diagnostic::DiagnosticsStore;
-
 use crate::BoundaryCoverage;
 use crate::Counter;
 use crate::CounterUnit;
-use crate::CumulativeCounterSample;
-use crate::ExternalCounterEpoch;
 use crate::Freshness;
-use crate::GaugeSemantics;
 use crate::ManualRunClock;
-use crate::MeasurementCadence;
 use crate::MeasurementError;
 use crate::MetricDefinition;
 use crate::MetricLookup;
@@ -25,18 +17,15 @@ use crate::MetricSelection;
 use crate::MetricSeries;
 use crate::MetricStatistic;
 use crate::MetricUnit;
-use crate::NativeDiagnosticDescription;
 use crate::Percentile;
 use crate::RunOffset;
 use crate::SampleWindow;
 use crate::SmoothingPolicy;
 use crate::SpanSample;
 use crate::StatisticKind;
-use crate::SubscriptionStatus;
 use crate::TimingSpan;
 use crate::UnavailableReason;
 use crate::WindowReduction;
-use crate::describe_diagnostic;
 use crate::recording::MetricRegistry;
 use crate::recording::registered_metric::SourceActivity;
 use crate::register_metric;
@@ -293,77 +282,6 @@ fn reading_latest_counter_keeps_integer_precision_above_two_to_the_fifty_third()
 }
 
 #[test]
-fn reading_cumulative_totals_keep_nonzero_baselines_equal_samples_and_source_resets()
--> Result<(), Box<dyn Error>> {
-    let mut app = test_support::metrics_app();
-    let recorder = register_metric(
-        &mut app,
-        MetricDefinition::<Counter>::cumulative(
-            test_support::path("test/bytes"),
-            "Bytes",
-            CounterUnit::Bytes,
-            MeasurementCadence::EveryUpdate,
-            Freshness::CompletedEvent,
-        ),
-    )?;
-    let delta = test_support::reduction(
-        "test/bytes",
-        SampleWindow::LastSamples(test_support::nonzero(2)),
-        WindowReduction::Delta,
-    );
-    let latest = test_support::latest("test/bytes");
-    let subscription = subscribe_metrics(app.world_mut(), &[delta.clone(), latest.clone()])?;
-    app.update();
-    for total in [900, 900] {
-        recorder.record_total_with(|| CumulativeCounterSample {
-            epoch: ExternalCounterEpoch::new(1),
-            total,
-        });
-        app.world()
-            .resource::<ManualRunClock>()
-            .advance(Duration::from_secs(1));
-        app.update();
-    }
-    assert_eq!(
-        test_support::available(test_support::read(&mut app, &subscription, &latest)?)?.value,
-        MetricNumber::Count(900)
-    );
-    let estimate = test_support::available(test_support::read(&mut app, &subscription, &delta)?)?;
-    assert_eq!(estimate.value, MetricNumber::Count(0));
-    assert_eq!(estimate.unit, MetricUnit::Bytes);
-    recorder.record_total_with(|| CumulativeCounterSample {
-        epoch: ExternalCounterEpoch::new(1),
-        total: 899,
-    });
-    app.update();
-    assert!(matches!(
-        test_support::read(&mut app, &subscription, &latest)?,
-        MetricReading::Unavailable(UnavailableReason::Incomplete(
-            MeasurementError::FallingTotalInEpoch
-        ))
-    ));
-    for total in [7, 12] {
-        recorder.record_total_with(|| CumulativeCounterSample {
-            epoch: ExternalCounterEpoch::new(2),
-            total,
-        });
-        app.world()
-            .resource::<ManualRunClock>()
-            .advance(Duration::from_secs(1));
-        app.update();
-    }
-    assert_eq!(
-        test_support::available(test_support::read(&mut app, &subscription, &latest)?)?.value,
-        MetricNumber::Count(12)
-    );
-    assert_eq!(
-        test_support::available(test_support::read(&mut app, &subscription, &delta)?)?.value,
-        MetricNumber::Count(5)
-    );
-    Ok(())
-}
-
-#[test]
 fn reading_fixed_alpha_matches_the_compatibility_span_sequence() -> Result<(), Box<dyn Error>> {
     let mut app = test_support::metrics_app();
     let recorder = register_metric(
@@ -573,107 +491,6 @@ fn reading_catalogue_queries_leave_owned_producers_dormant() -> Result<(), Box<d
 }
 
 #[test]
-fn reading_late_native_discovery_preserves_enablement_and_allows_explicit_adoption()
--> Result<(), Box<dyn Error>> {
-    for enabled in [false, true] {
-        let mut app = test_support::metrics_app();
-        app.finish();
-        app.cleanup();
-        let mut diagnostic = Diagnostic::new(test_support::path("native/late")).with_suffix(" ms");
-        diagnostic.is_enabled = enabled;
-        // Discovery and adoption must preserve the native object and its existing history.
-        diagnostic.add_measurement(DiagnosticMeasurement {
-            time:  std::time::Instant::now(),
-            value: 17.0,
-        });
-        app.world_mut()
-            .resource_mut::<DiagnosticsStore>()
-            .add(diagnostic);
-        let selection = test_support::latest("native/late");
-        let subscription = subscribe_metrics(app.world_mut(), std::slice::from_ref(&selection))?;
-        assert!(matches!(
-            subscription.status(),
-            SubscriptionStatus::PendingActivation
-        ));
-        app.update();
-        assert!(matches!(
-            subscription.status(),
-            SubscriptionStatus::Active { .. }
-        ));
-        assert_eq!(test_support::enabled(&app, "native/late"), enabled);
-        test_support::with_catalogue(&mut app, |catalogue| {
-            let descriptor = match catalogue.lookup(&test_support::path("native/late")) {
-                MetricLookup::Registered(descriptor) => descriptor,
-                MetricLookup::Unregistered => {
-                    return Err("late diagnostic was not discovered".into());
-                },
-            };
-            assert_eq!(
-                descriptor.unit(),
-                MetricUnit::Unspecified,
-                "suffix is not parsed as a unit"
-            );
-            assert_eq!(descriptor.supported_statistics(), &[StatisticKind::Latest]);
-            Ok(())
-        })?;
-        let before =
-            test_support::available(test_support::read(&mut app, &subscription, &selection)?)?;
-        assert_eq!(before.unit, MetricUnit::Unspecified);
-        assert_eq!(test_support::scalar(&before)?, 17.0);
-        describe_diagnostic(
-            &mut app,
-            NativeDiagnosticDescription::new(
-                test_support::path("native/late"),
-                "Adopted latency",
-                MetricUnit::Milliseconds,
-                GaugeSemantics::Level,
-            ),
-        )?;
-        test_support::with_catalogue(&mut app, |catalogue| {
-            let descriptor = match catalogue.lookup(&test_support::path("native/late")) {
-                MetricLookup::Registered(descriptor) => descriptor,
-                MetricLookup::Unregistered => return Err("adopted descriptor disappeared".into()),
-            };
-            assert_eq!(descriptor.label(), "Adopted latency");
-            assert_eq!(descriptor.unit(), MetricUnit::Milliseconds);
-            assert_eq!(descriptor.supported_statistics(), &[StatisticKind::Latest]);
-            assert!(descriptor.result_unit(&MetricStatistic::Smoothed).is_err());
-            Ok(())
-        })?;
-        assert_eq!(test_support::enabled(&app, "native/late"), enabled);
-        assert_eq!(test_support::values(&app, "native/late"), [17.0]);
-    }
-    Ok(())
-}
-
-#[test]
-fn reading_native_diagnostics_present_at_finish_are_catalogued_without_demand()
--> Result<(), Box<dyn Error>> {
-    let mut app = test_support::metrics_app();
-    let mut diagnostic = Diagnostic::new(test_support::path("native/startup"));
-    diagnostic.is_enabled = false;
-    app.world_mut()
-        .resource_mut::<DiagnosticsStore>()
-        .add(diagnostic);
-    app.finish();
-    app.cleanup();
-    test_support::with_catalogue(&mut app, |catalogue| {
-        match catalogue.lookup(&test_support::path("native/startup")) {
-            MetricLookup::Registered(descriptor) => {
-                assert_eq!(descriptor.unit(), MetricUnit::Unspecified);
-                assert_eq!(descriptor.capability(), crate::MetricCapability::LatestOnly);
-            },
-            MetricLookup::Unregistered => {
-                return Err("finish must discover existing native diagnostics".into());
-            },
-        }
-        Ok(())
-    })?;
-    assert!(!test_support::enabled(&app, "native/startup"));
-    Ok(())
-}
-
-#[test]
 fn reading_descriptor_statistics_and_units_follow_each_declaration() -> Result<(), Box<dyn Error>> {
     let mut app = test_support::descriptor_app()?;
     let distribution = [
@@ -686,8 +503,6 @@ fn reading_descriptor_statistics_and_units_follow_each_declaration() -> Result<(
     let cases = [
         ("test/level", MetricUnit::Points, false, false, false),
         ("test/additive", MetricUnit::Count, true, false, false),
-        ("test/mean", MetricUnit::Microseconds, false, false, false),
-        ("test/rate", MetricUnit::Hertz, false, false, false),
         ("test/smoothed", MetricUnit::Count, false, false, true),
         ("test/count", MetricUnit::Count, false, true, false),
         ("test/bytes", MetricUnit::Bytes, false, true, false),
@@ -937,37 +752,5 @@ fn reading_an_epoch_marked_ended_reports_source_ended_for_scalar_and_series()
         matches!(test_support::series(&mut app, &subscription, "test/level", &window)?,
         MetricSeries::Unavailable(UnavailableReason::SourceEnded(ended)) if ended == epoch)
     );
-    Ok(())
-}
-
-#[test]
-fn reading_discovered_native_selection_round_trips_its_single_segment_path()
--> Result<(), Box<dyn Error>> {
-    let mut app = test_support::metrics_app();
-    app.world_mut()
-        .resource_mut::<DiagnosticsStore>()
-        .add(Diagnostic::new(test_support::path("fps")));
-    app.finish();
-    app.cleanup();
-    let selection = test_support::with_catalogue(&mut app, |catalogue| {
-        match catalogue.lookup(&test_support::path("fps")) {
-            MetricLookup::Registered(descriptor) => Ok(MetricSelection {
-                path:      descriptor.path().clone(),
-                statistic: MetricStatistic::Latest,
-            }),
-            MetricLookup::Unregistered => Err("native fps was not discovered".into()),
-        }
-    })?;
-    let saved = serde_json::to_value(&selection)?;
-    assert_eq!(saved["path"], "fps");
-    assert_eq!(saved["native"], true);
-    let restored: MetricSelection = serde_json::from_value(saved)?;
-    assert_eq!(restored, selection);
-    let subscription = subscribe_metrics(app.world_mut(), &[restored])?;
-    app.update();
-    assert!(matches!(
-        subscription.status(),
-        SubscriptionStatus::Active { .. }
-    ));
     Ok(())
 }

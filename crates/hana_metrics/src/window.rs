@@ -134,11 +134,6 @@ pub(crate) fn reduce(
     }
 }
 
-pub(crate) fn contains(window: SampleWindow, at: crate::RunOffset, now: crate::RunOffset) -> bool {
-    match window {
-        SampleWindow::LastSamples(_) => at <= now,
-        SampleWindow::Trailing { duration, .. } => {
-            at.duration() > now.duration().saturating_sub(duration) && at <= now
-        },
-    }
+pub(crate) fn contains(duration: Duration, at: crate::RunOffset, now: crate::RunOffset) -> bool {
+    at.duration() > now.duration().saturating_sub(duration)
 }
