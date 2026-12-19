@@ -268,6 +268,11 @@ impl CameraRequestAdmission<'_, '_> {
             match installation {
                 CameraControllerInstallation::Orbit(installation) => {
                     let Ok((mut orbit, stash)) = self.orbit_cameras.get_mut(camera) else {
+                        rejection::reject_camera_request(
+                            commands,
+                            &request,
+                            AnimationRejectionReason::NoCameraController,
+                        );
                         return false;
                     };
                     stash_orbit_for_retained_playback(
@@ -280,6 +285,11 @@ impl CameraRequestAdmission<'_, '_> {
                 },
                 CameraControllerInstallation::FreeFlight { installation, .. } => {
                     let Ok((mut free, stash)) = self.free_cameras.get_mut(camera) else {
+                        rejection::reject_camera_request(
+                            commands,
+                            &request,
+                            AnimationRejectionReason::NoCameraController,
+                        );
                         return false;
                     };
                     stash_free_for_retained_playback(
