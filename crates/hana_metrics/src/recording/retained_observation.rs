@@ -3,7 +3,6 @@
 use thiserror::Error;
 
 use crate::MetricNumber;
-use crate::MetricSampleError;
 use crate::ObservationContext;
 use crate::ObservationEpoch;
 use crate::ObservationInterval;
@@ -49,9 +48,6 @@ pub struct RetainedObservation {
 /// Why observations cannot establish complete measurement evidence.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum MeasurementError {
-    /// Producer supplied a sample incompatible with its declaration.
-    #[error("invalid measurement sample")]
-    InvalidSample(#[source] MetricSampleError),
     /// A scalar was not finite.
     #[error("metric value must be finite")]
     NonFiniteValue,

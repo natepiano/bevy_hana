@@ -18,6 +18,7 @@ use super::CounterBaseline;
 use super::RetentionCapacity;
 use super::SourceKey;
 use super::SubscriptionStatus;
+use crate::MetricKindName;
 use crate::RunOffset;
 use crate::recording;
 use crate::recording::CounterState;
@@ -172,13 +173,15 @@ fn reconcile_sources(
 fn establish_boundaries(ledger: &DemandLedger, entry: &RegisteredMetric, at: RunOffset) {
     let path = entry.descriptor.path();
     let owned = &entry.source;
-    let baseline = match owned.counter {
-        CounterState::Increments(total) => Some(CounterBaseline {
-            total,
+    let baseline = match (entry.descriptor.kind(), &owned.counter) {
+        (MetricKindName::Counter, CounterState::Increments(total)) => Some(CounterBaseline {
+            total: *total,
             at,
             sequence: owned.sequence,
         }),
-        CounterState::NotCounter | CounterState::Overflowed => None,
+        (_, CounterState::Overflowed) | (MetricKindName::Gauge | MetricKindName::TimingSpan, _) => {
+            None
+        },
     };
     for id in entry.demands.keys() {
         if let Some(subscription) = ledger.subscriptions.get(id) {

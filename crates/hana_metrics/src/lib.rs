@@ -44,7 +44,6 @@ pub use definition::MetricDescriptor;
 pub use definition::MetricKind;
 pub use definition::MetricKindName;
 pub use definition::MetricRegistrationError;
-pub use definition::MetricSampleError;
 pub use definition::MetricSelection;
 pub use definition::MetricStatistic;
 pub use definition::MetricUnit;

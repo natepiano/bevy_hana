@@ -97,7 +97,7 @@ impl RegisteredMetric {
             recorder:                  Arc::clone(&recorder),
             retained:                  VecDeque::new(),
             quality:                   MetricQuality::Complete,
-            counter:                   CounterState::new(descriptor.kind()),
+            counter:                   CounterState::Increments(0),
             smoothing:                 FilterState::Unseeded,
             evicted:                   EvictionHistory::None,
             sequence:                  0,
@@ -127,7 +127,7 @@ impl RegisteredMetric {
         owned.evicted = EvictionHistory::None;
         owned.quality = MetricQuality::Complete;
         owned.smoothing = FilterState::Unseeded;
-        owned.counter.restart_observation();
+        owned.counter = CounterState::Increments(0);
         owned.retention_capacity = capacity;
         owned.retained = VecDeque::with_capacity(capacity.get());
         *lock(&owned.recorder.active) = Some(Arc::new(Mutex::new(PendingRecords::default())));

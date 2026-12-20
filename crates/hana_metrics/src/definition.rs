@@ -660,29 +660,6 @@ pub enum SmoothingPolicyError {
     ZeroResetInterval,
 }
 
-/// Why an observation cannot contribute complete evidence.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum MetricSampleError {
-    /// The operation does not match the registered sample meaning.
-    #[error("recording method does not match the declaration")]
-    WrongRecordingMethod,
-    /// The counter overflowed within its epoch.
-    #[error("counter overflow invalidates the epoch")]
-    CounterOverflow,
-    /// A cumulative total fell within an unchanged source epoch.
-    #[error("counter total fell within the same epoch")]
-    FallingCounterTotal,
-    /// A lost sequence leaves incomplete observation evidence.
-    #[error("observation sequence was lost")]
-    LostSequence,
-    /// A clock discontinuity prevents temporal attribution.
-    #[error("observation clock is discontinuous")]
-    ClockDiscontinuity,
-    /// The observed operation did not complete.
-    #[error("observation was aborted")]
-    AbortedRecord,
-}
-
 /// Why a percentile fraction cannot be constructed.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum PercentileError {
