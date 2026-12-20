@@ -1,33 +1,41 @@
 //! Lazy panel-owned view position and activity-driven indicator fade.
 
-use std::time::Duration;
+use std::collections::HashMap;
 
+use bevy::ecs::world::ComponentEntry;
+use bevy::ecs::world::EntityWorldMut;
 use bevy::prelude::Commands;
 use bevy::prelude::Component;
+use bevy::prelude::DetectChanges;
 use bevy::prelude::DetectChangesMut;
 use bevy::prelude::Entity;
+use bevy::prelude::On;
 use bevy::prelude::Query;
+use bevy::prelude::Ref;
 use bevy::prelude::Res;
 use bevy::prelude::Time;
-use bevy::prelude::Timer;
-use bevy::prelude::TimerMode;
 use bevy::prelude::With;
+use bevy::prelude::Without;
 
-use super::constants::INDICATOR_FADE_SECONDS;
-use super::constants::INDICATOR_HOLD_SECONDS;
-use super::constants::INDICATOR_INSET;
-use super::constants::INDICATOR_MIN_LENGTH;
-use super::constants::INDICATOR_MIN_OVERSCROLL_LENGTH;
-use super::constants::INDICATOR_WIDTH;
+mod fade;
+mod thumb;
+mod thumb_style;
+
+pub(crate) use thumb::ThumbLook;
+pub(crate) use thumb::solve_indicator;
+
+use self::fade::IndicatorFade;
 use super::constants::SCROLL_REST_DISTANCE;
+use super::events::PanelChanged;
 use super::scroll::ComputedScrollRecord;
-use super::scroll::ScrollIndicatorState;
 use super::scroll_motion::ScrollBounds;
 use super::scroll_motion::ScrollInput;
 use super::scroll_motion::ScrollMotion;
-use crate::BoundingBox;
 use crate::ComputedDiegeticPanel;
+use crate::DiegeticPanel;
+use crate::LayoutTree;
 use crate::PanelElementId;
+use crate::SolvedScrollIndicator;
 use crate::layout::ScrollDrive;
 use crate::layout::ScrollRestEdge;
 use crate::layout::ScrollSolveInput;
@@ -50,10 +58,47 @@ struct ScrollViewState {
     indicator:        IndicatorFade,
 }
 
-#[derive(Component, Default)]
-pub(crate) struct PanelScrollViews(Vec<ScrollViewState>);
+/// The identity used to carry an authored thumb across solves.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum AuthoredScrollId {
+    Named(PanelElementId),
+    /// Unnamed views keep their scroll history by position.
+    /// A view that can move among siblings needs a `PanelElementId`.
+    Positional(usize),
+}
 
-/// Enables frame work only while motion or an indicator remains visible.
+impl AuthoredScrollId {
+    pub(crate) fn new(id: Option<&PanelElementId>, element_index: usize) -> Self {
+        id.cloned()
+            .map_or(Self::Positional(element_index), Self::Named)
+    }
+}
+
+/// The last offset that started thumb motion and the current look.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthoredThumbSolve {
+    motion_origin_points: f32,
+    look:                 ThumbLook,
+}
+
+/// Fade state for an author-driven view, including while its content fits.
+#[derive(Clone, Debug, PartialEq)]
+struct AuthoredView {
+    motion_origin_points: f32,
+    indicator:            IndicatorFade,
+}
+
+#[derive(Component, Default)]
+pub(crate) struct PanelScrollViews {
+    views:    Vec<ScrollViewState>,
+    authored: HashMap<AuthoredScrollId, AuthoredView>,
+}
+
+fn authored_offset_moved(previous_points: f32, current_points: f32) -> bool {
+    (current_points - previous_points).abs() > SCROLL_REST_DISTANCE
+}
+
+/// Enables frame work only while motion runs or a thumb is not yet quiet.
 #[derive(Component)]
 pub(crate) struct ScrollViewsInMotion;
 
@@ -89,11 +134,11 @@ impl ScrollViewState {
 impl PanelScrollViews {
     pub(crate) fn input(&mut self, record: &ComputedScrollRecord, input: ScrollInput) {
         let index = self
-            .0
+            .views
             .iter()
             .position(|view| view.id == record.id)
             .unwrap_or_else(|| {
-                self.0.push(ScrollViewState {
+                self.views.push(ScrollViewState {
                     id:               record.id.clone(),
                     position:         if (record.extent.max_offset().y - record.offset.y).abs()
                         <= SCROLL_REST_DISTANCE
@@ -106,9 +151,9 @@ impl PanelScrollViews {
                     motion:           ScrollMotion::default(),
                     indicator:        IndicatorFade::default(),
                 });
-                self.0.len() - 1
+                self.views.len() - 1
             });
-        let view = &mut self.0[index];
+        let view = &mut self.views[index];
         let at = view.bounds(record);
         let (ScrollInput::Notches { distance } | ScrollInput::Pixels { distance, .. }) = input;
         // A bounds clamp can put a pin at the end before this input moves it.
@@ -117,7 +162,7 @@ impl PanelScrollViews {
         }
         let delta = view.motion.input(input, at);
         view.move_by(delta, at);
-        view.indicator.show();
+        view.indicator.show_full();
     }
 
     pub(super) fn solve_input(
@@ -126,7 +171,7 @@ impl PanelScrollViews {
         tree: &crate::LayoutTree,
         input: &mut ScrollSolveInput,
     ) {
-        for view in &self.0 {
+        for view in &self.views {
             input.views.insert(
                 view.id.clone(),
                 ScrollViewSolve {
@@ -141,15 +186,37 @@ impl PanelScrollViews {
                         },
                     },
                     overscroll_points: view.motion.overscroll * scale,
-                    indicator_opacity: view.indicator.opacity(),
                 },
             );
         }
+        for (id, view) in &self.authored {
+            input.authored_thumbs.insert(
+                id.clone(),
+                AuthoredThumbSolve {
+                    motion_origin_points: view.motion_origin_points,
+                    look:                 view.indicator.look(),
+                },
+            );
+        }
+        for view in &self.views {
+            let look = view.indicator.look();
+            if look != ThumbLook::Quiet {
+                input.thumb_looks.insert(view.id.clone(), look);
+            }
+        }
+    }
+
+    /// Whether any author-driven thumb is not yet quiet.
+    fn has_authored_motion(&self) -> bool {
+        self.authored
+            .values()
+            .any(|view| view.indicator.look() != ThumbLook::Quiet)
     }
 
     /// Retain the applied clamp, without turning a clamped pin into a tail follower.
     pub(super) fn reconcile(&mut self, computed: &ComputedDiegeticPanel, tree: &crate::LayoutTree) {
-        self.0.retain_mut(|view| {
+        self.reconcile_authored_thumbs(computed, tree);
+        self.views.retain_mut(|view| {
             let Some(record) = computed
                 .scroll_records()
                 .iter()
@@ -171,7 +238,7 @@ impl PanelScrollViews {
                     ScrollRestEdge::End => ScrollViewPosition::FollowingEnd,
                 };
                 view.motion = ScrollMotion::default();
-                view.indicator.hide();
+                view.indicator.rest();
             } else if let ScrollViewPosition::PinnedFromStart(offset) = &mut view.position
                 && *offset > record.extent.max_offset().y
             {
@@ -183,6 +250,80 @@ impl PanelScrollViews {
             true
         });
     }
+
+    /// Keep the motion origin until the applied offset moves far enough.
+    /// Fitting views store their offset for the first solve that overflows.
+    fn reconcile_authored_thumbs(&mut self, computed: &ComputedDiegeticPanel, tree: &LayoutTree) {
+        let Some(solved) = computed.layout().solved() else {
+            self.authored.clear();
+            return;
+        };
+        let mut previous = std::mem::take(&mut self.authored);
+        self.authored = solved
+            .scrolls
+            .iter()
+            .filter(|scroll| tree.is_authored_vertical_scroll(scroll.element_index))
+            .map(|scroll| {
+                let id = AuthoredScrollId::new(
+                    tree.element_id(scroll.element_index),
+                    scroll.element_index,
+                );
+                let offset_points = scroll.offset_points.y;
+                let mut view = previous.remove(&id).unwrap_or_else(|| AuthoredView {
+                    motion_origin_points: offset_points,
+                    indicator:            IndicatorFade::default(),
+                });
+                if scroll.indicator == SolvedScrollIndicator::Hidden {
+                    view.motion_origin_points = offset_points;
+                    view.indicator.rest();
+                } else if authored_offset_moved(view.motion_origin_points, offset_points) {
+                    view.motion_origin_points = offset_points;
+                    view.indicator.show_full();
+                }
+                (id, view)
+            })
+            .collect();
+    }
+}
+
+pub(crate) fn solved_thumb_look(
+    input: &ScrollSolveInput,
+    drive: ScrollDrive,
+    id: Option<&PanelElementId>,
+    element_index: usize,
+    offset_points: f32,
+) -> ThumbLook {
+    match drive {
+        ScrollDrive::Author => {
+            let id = AuthoredScrollId::new(id, element_index);
+            input
+                .authored_thumbs
+                .get(&id)
+                .map_or(ThumbLook::Quiet, |previous| {
+                    if authored_offset_moved(previous.motion_origin_points, offset_points) {
+                        ThumbLook::Full
+                    } else {
+                        previous.look
+                    }
+                })
+        },
+        ScrollDrive::Library(_) => id
+            .and_then(|id| input.thumb_looks.get(id))
+            .copied()
+            .unwrap_or(ThumbLook::Quiet),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum LayoutUpdate {
+    Unchanged,
+    Changed,
+}
+
+#[derive(PartialEq, Eq)]
+enum ScrollActivity {
+    AtRest,
+    Active,
 }
 
 /// Runs only while a marker exists; idle panels are neither touched nor solved.
@@ -195,14 +336,21 @@ pub(super) fn advance_scroll_views(
     mut commands: Commands,
 ) {
     for (entity, mut views, computed) in &mut panels {
-        let mut changed = false;
-        let mut active = false;
-        for view in &mut views.bypass_change_detection().0 {
-            let previous = (
-                view.position,
-                view.motion.overscroll,
-                view.indicator.opacity(),
-            );
+        let mut update = LayoutUpdate::Unchanged;
+        let mut activity = ScrollActivity::AtRest;
+        let views_unchanged = views.bypass_change_detection();
+        for view in views_unchanged.authored.values_mut() {
+            let previous = view.indicator.look();
+            view.indicator.step(time.delta(), false);
+            if view.indicator.look() != previous {
+                update = LayoutUpdate::Changed;
+            }
+        }
+        if views_unchanged.has_authored_motion() {
+            activity = ScrollActivity::Active;
+        }
+        for view in &mut views_unchanged.views {
+            let previous = (view.position, view.motion.overscroll, view.indicator.look());
             if let Some(record) = computed
                 .scroll_records()
                 .iter()
@@ -214,147 +362,68 @@ pub(super) fn advance_scroll_views(
                 view.indicator.step(time.delta(), !view.motion.is_at_rest());
             } else {
                 view.motion = ScrollMotion::default();
-                view.indicator.hide();
+                view.indicator.rest();
             }
-            changed |= (
-                view.position,
-                view.motion.overscroll,
-                view.indicator.opacity(),
-            ) != previous;
-            active |= !view.motion.is_at_rest() || view.indicator.opacity() > 0.0;
+            if (view.position, view.motion.overscroll, view.indicator.look()) != previous {
+                update = LayoutUpdate::Changed;
+            }
+            if !view.motion.is_at_rest() || view.indicator.look() != ThumbLook::Quiet {
+                activity = ScrollActivity::Active;
+            }
         }
-        if changed {
+        if update == LayoutUpdate::Changed {
             views.set_changed();
         }
-        if !active {
+        if activity == ScrollActivity::AtRest {
             commands.entity(entity).remove::<ScrollViewsInMotion>();
         }
     }
 }
 
-/// The track uses the view's child clip box, inside its border, including padding.
-/// Overflow and the length ratio use the separate padding-excluded viewport.
-/// All dimensions here are solved layout points, independent of panel units.
-pub(crate) fn solve_indicator(
-    clip_box: BoundingBox,
-    viewport_height: f32,
-    content_height: f32,
-    offset: f32,
-    overscroll: f32,
-    opacity: f32,
-) -> ScrollIndicatorState {
-    let max = (content_height - viewport_height).max(0.0);
-    let track = 2.0_f32.mul_add(-INDICATOR_INSET, clip_box.height).max(0.0);
-    if opacity <= 0.0
-        || max <= 0.0
-        || track <= 0.0
-        || clip_box.width < 2.0_f32.mul_add(INDICATOR_INSET, INDICATOR_WIDTH)
-    {
-        return ScrollIndicatorState::Hidden;
-    }
-    let natural_length = (track * viewport_height / content_height)
-        .max(INDICATOR_MIN_LENGTH)
-        .min(track);
-    let length = if overscroll == 0.0 {
-        natural_length
-    } else {
-        (natural_length - overscroll.abs())
-            .max(INDICATOR_MIN_OVERSCROLL_LENGTH)
-            .min(track)
+/// Start the fade for moved thumbs and seed history for new authored views.
+pub(super) fn sync_authored_thumbs(
+    changed: On<PanelChanged>,
+    panels: Query<
+        (
+            &DiegeticPanel,
+            Ref<ComputedDiegeticPanel>,
+            Option<&PanelScrollViews>,
+        ),
+        Without<ScrollViewsInMotion>,
+    >,
+    mut commands: Commands,
+) {
+    let entity = changed.event().entity;
+    let Ok((panel, computed, views)) = panels.get(entity) else {
+        return;
     };
-    let track_top = clip_box.y + INDICATOR_INSET;
-    let top = if overscroll < 0.0 {
-        track_top
-    } else if overscroll > 0.0 {
-        track_top + track - length
-    } else {
-        (offset / max)
-            .clamp(0.0, 1.0)
-            .mul_add(track - length, track_top)
-    };
-    ScrollIndicatorState::Shown {
-        thumb:   BoundingBox {
-            x:      clip_box.x + clip_box.width - INDICATOR_INSET - INDICATOR_WIDTH,
-            y:      top,
-            width:  INDICATOR_WIDTH,
-            height: length,
+    match views {
+        Some(views) if views.has_authored_motion() => {
+            commands.entity(entity).try_insert(ScrollViewsInMotion);
         },
-        opacity: opacity.clamp(0.0, 1.0),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum IndicatorPhase {
-    Hidden,
-    Moving,
-    Holding(Timer),
-    Fading(Timer),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct IndicatorFade {
-    phase: IndicatorPhase,
-}
-
-impl Default for IndicatorFade {
-    fn default() -> Self {
-        Self {
-            phase: IndicatorPhase::Hidden,
-        }
-    }
-}
-
-impl IndicatorFade {
-    const fn show(&mut self) { self.phase = IndicatorPhase::Moving; }
-
-    const fn hide(&mut self) { self.phase = IndicatorPhase::Hidden; }
-
-    fn opacity(&self) -> f32 {
-        match &self.phase {
-            IndicatorPhase::Hidden => 0.0,
-            IndicatorPhase::Moving | IndicatorPhase::Holding(_) => 1.0,
-            IndicatorPhase::Fading(timer) => 1.0 - timer.fraction(),
-        }
-    }
-
-    fn step(&mut self, dt: Duration, moving: bool) {
-        if moving {
-            self.show();
-            return;
-        }
-        if matches!(self.phase, IndicatorPhase::Moving) {
-            self.phase = IndicatorPhase::Holding(Timer::from_seconds(
-                INDICATOR_HOLD_SECONDS,
-                TimerMode::Once,
-            ));
-        }
-        match &mut self.phase {
-            IndicatorPhase::Holding(timer) => {
-                let remaining = timer.remaining();
-                timer.tick(dt);
-                if timer.is_finished() {
-                    let mut fade = Timer::from_seconds(INDICATOR_FADE_SECONDS, TimerMode::Once);
-                    fade.tick(dt.saturating_sub(remaining));
-                    self.phase = if fade.is_finished() {
-                        IndicatorPhase::Hidden
-                    } else {
-                        IndicatorPhase::Fading(fade)
-                    };
-                }
-            },
-            IndicatorPhase::Fading(timer) => {
-                timer.tick(dt);
-                if timer.is_finished() {
-                    self.hide();
-                }
-            },
-            IndicatorPhase::Hidden | IndicatorPhase::Moving => {},
-        }
+        Some(_) => {},
+        None => {
+            let mut views = PanelScrollViews::default();
+            views.reconcile_authored_thumbs(&computed, panel.tree());
+            if !views.authored.is_empty() {
+                let solved_at = computed.last_changed();
+                commands
+                    .entity(entity)
+                    .queue_silenced(move |mut entity: EntityWorldMut<'_>| {
+                        if let ComponentEntry::Vacant(entry) = entity.entry::<PanelScrollViews>() {
+                            // The history comes from this solve and needs no new solve.
+                            entry.insert(views).into_mut().set_last_changed(solved_at);
+                        }
+                    });
+            }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use bevy::ecs::schedule::common_conditions::any_with_component;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::input::touch::TouchPhase;
@@ -362,6 +431,8 @@ mod tests {
     use bevy::prelude::MinimalPlugins;
     use bevy::time::TimeUpdateStrategy;
 
+    use super::thumb_style::INDICATOR_QUIET_CONTRAST;
+    use super::thumb_style::INDICATOR_QUIET_WIDTH;
     use super::*;
     use crate::DiegeticPanel;
     use crate::DiegeticPanelCommands;
@@ -371,6 +442,7 @@ mod tests {
     use crate::LayoutBuilder;
     use crate::Pt;
     use crate::Sizing;
+    use crate::panel::scroll::ScrollIndicatorState;
 
     fn retained_rows_tree(first: usize, origin: f32, edge: ScrollRestEdge) -> crate::LayoutTree {
         let root = El::column().width(Sizing::GROW).height(Sizing::GROW);
@@ -547,7 +619,7 @@ mod tests {
             app.world()
                 .get::<PanelScrollViews>(panel)
                 .ok_or("missing used scroll state")?
-                .0[0]
+                .views[0]
                 .position,
             ScrollViewPosition::FollowingEnd
         );
@@ -685,7 +757,7 @@ mod tests {
             !app.world()
                 .get::<PanelScrollViews>(panel)
                 .ok_or("missing scroll state")?
-                .0[0]
+                .views[0]
                 .motion
                 .is_at_rest()
         );
@@ -706,78 +778,13 @@ mod tests {
             .get::<ComputedDiegeticPanel>(panel)
             .ok_or("missing reinserted panel")?;
         assert_eq!(computed.scroll_records()[0].offset.y, 0.0);
-        assert_eq!(
-            computed.scroll_records()[0].indicator,
-            ScrollIndicatorState::Hidden
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn scroll_indicator_holds_then_fades_on_elapsed_time() {
-        let mut fade = IndicatorFade::default();
-        assert_eq!(fade.opacity(), 0.0);
-        fade.show();
-        fade.step(Duration::from_secs_f32(0.79), false);
-        assert_eq!(fade.opacity(), 1.0);
-        fade.step(Duration::from_secs_f32(0.135), false);
-        assert!((fade.opacity() - 0.5).abs() < 0.001);
-        fade.step(Duration::from_secs_f32(0.125), false);
-        assert_eq!(fade.opacity(), 0.0);
-    }
-
-    #[test]
-    fn scroll_indicator_motion_restarts_the_hold_and_a_long_frame_finishes_it() {
-        let mut fade = IndicatorFade::default();
-        fade.show();
-        fade.step(Duration::from_secs(1), false);
-        assert!(fade.opacity() < 1.0);
-        fade.step(Duration::from_secs(1), true);
-        assert_eq!(fade.opacity(), 1.0);
-        fade.step(Duration::from_secs(2), false);
-        assert_eq!(fade.opacity(), 0.0);
-    }
-
-    #[test]
-    fn scroll_indicator_thumb_tracks_fraction_and_shortens_at_pulled_edges() -> Result<(), String> {
-        let viewport = BoundingBox {
-            x:      10.0,
-            y:      20.0,
-            width:  100.0,
-            height: 100.0,
+        // The discarded state leaves the quiet resting thumb, not the full one.
+        let ScrollIndicatorState::Shown { thumb, opacity } = computed.scroll_records()[0].indicator
+        else {
+            return Err("overflowing content at rest shows the quiet thumb".to_owned());
         };
-        let thumb_at = |offset, overscroll| {
-            let ScrollIndicatorState::Shown { thumb, .. } =
-                solve_indicator(viewport, viewport.height, 400.0, offset, overscroll, 1.0)
-            else {
-                return Err("overflow must show a thumb".to_string());
-            };
-            Ok(thumb)
-        };
-        let start = thumb_at(0.0, 0.0)?;
-        assert_eq!(
-            start,
-            BoundingBox {
-                x:      105.0,
-                y:      22.0,
-                width:  3.0,
-                height: 24.0,
-            }
-        );
-        let middle = thumb_at(150.0, 0.0)?;
-        assert_eq!(middle.y, 58.0);
-        assert_eq!(thumb_at(0.0, -50.0)?.height, 8.0);
-        assert_eq!(thumb_at(0.0, -50.0)?.y, 22.0);
-        let end = thumb_at(300.0, 50.0)?;
-        assert_eq!(end.y + end.height, 118.0);
-        assert_eq!(
-            solve_indicator(viewport, viewport.height, 100.0, 0.0, 0.0, 1.0),
-            ScrollIndicatorState::Hidden
-        );
-        assert_eq!(
-            solve_indicator(viewport, viewport.height, 400.0, 0.0, 0.0, 0.0),
-            ScrollIndicatorState::Hidden
-        );
+        assert_eq!(thumb.width, INDICATOR_QUIET_WIDTH);
+        assert_eq!(opacity, INDICATOR_QUIET_CONTRAST);
         Ok(())
     }
 }

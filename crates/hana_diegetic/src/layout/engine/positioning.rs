@@ -31,7 +31,6 @@ use crate::layout::ScrollRestEdge;
 use crate::layout::TextAlign;
 use crate::layout::TextStyle;
 use crate::layout::child_layout::ChildLayout;
-use crate::layout::element::ChildOverflow;
 use crate::layout::element::Element;
 use crate::layout::element::ElementContent;
 use crate::layout::element::LayoutTree;
@@ -71,6 +70,7 @@ struct PositionStackEntry {
     clip_context:      ClipContext,
     editor_row_scroll: EditorRowScroll,
     label_alignment:   LabelAlignment,
+    backdrop:          ThumbBackdrop,
 }
 
 #[derive(Clone, Copy)]
@@ -84,12 +84,35 @@ struct GeometryStackEntry {
     index:        usize,
     visited:      bool,
     clip_context: ClipContext,
+    backdrop:     ThumbBackdrop,
+}
+
+/// The nearest background on the path from the root to an element's parent.
+/// A scroll thumb takes its ink from the backdrop inside its element. The DFS
+/// carries it down, so no command pass searches for a parent.
+#[derive(Clone, Copy)]
+enum ThumbBackdrop {
+    /// No element on that path has a background.
+    Unfilled,
+    /// The background of the nearest element on that path that has one.
+    Filled(Color),
+}
+
+impl ThumbBackdrop {
+    /// The backdrop inside `element`: its own background, else this backdrop.
+    const fn inside(self, element: &Element) -> Self {
+        match element.background {
+            Some(fill) => Self::Filled(fill),
+            None => self,
+        }
+    }
 }
 
 /// Clip state threaded down the DFS.
 ///
-/// `inherited` is the viewport ∩ every clipping ([`ChildOverflow::clips`]) ancestor, and applies to
-/// owner-bound content. `scissor` is only the explicit clipping ancestors, with
+/// `inherited` is the viewport ∩ every clipping
+/// ([`ChildOverflow::clips`](crate::layout::element::ChildOverflow::clips)) ancestor, and applies
+/// to owner-bound content. `scissor` is only the explicit clipping ancestors, with
 /// no viewport term: line geometry that overflows a panel is not clipped to the panel viewport,
 /// but is still clipped to these regions.
 #[derive(Clone, Copy)]
@@ -226,9 +249,9 @@ impl ChildStackContext<'_> {
     }
 }
 
-/// Emits border and scissor-end commands during the up-traversal (second visit)
-/// of the DFS positioning pass.
-fn emit_up_traversal_commands<const VIEWS: bool>(
+/// Emits divider, scissor-end, scroll-thumb and border commands during the
+/// up-traversal (second visit) of the DFS positioning pass.
+fn emit_up_traversal_commands(
     tree: &LayoutTree,
     computed: &[ComputedLayout],
     commands: &mut Vec<RenderCommand>,
@@ -236,6 +259,7 @@ fn emit_up_traversal_commands<const VIEWS: bool>(
     bounds: BoundingBox,
     index: usize,
     scrolls: &[SolvedScroll],
+    backdrop: ThumbBackdrop,
 ) {
     if let Some(divider) = element.child_layout.divider()
         && divider.width().value > 0.0
@@ -244,9 +268,6 @@ fn emit_up_traversal_commands<const VIEWS: bool>(
     }
 
     if element.overflow.clips() {
-        if VIEWS && matches!(element.scroll_drive, ScrollDrive::Library(_)) {
-            emit_scroll_indicator(tree, commands, scrolls, index, element.z_index);
-        }
         push_command(
             commands,
             bounds,
@@ -254,6 +275,17 @@ fn emit_up_traversal_commands<const VIEWS: bool>(
             index,
             element.z_index,
         );
+        // Call emit_scroll_indicator after ScissorEnd. The view's whole-row
+        // scissor can cut the thumb's round ends.
+        if element.overflow.scrolls_vertically() {
+            emit_scroll_indicator(
+                commands,
+                scrolls,
+                index,
+                element.z_index,
+                backdrop.inside(element),
+            );
+        }
     }
     // The content scissor stops at the border's inner edge. The outline
     // belongs outside that scissor, while still respecting ancestor clips.
@@ -269,11 +301,11 @@ fn emit_up_traversal_commands<const VIEWS: bool>(
 }
 
 fn emit_scroll_indicator(
-    tree: &LayoutTree,
     commands: &mut Vec<RenderCommand>,
     scrolls: &[SolvedScroll],
     index: usize,
     z_index: DrawZIndex,
+    backdrop: ThumbBackdrop,
 ) {
     if let Some(SolvedScroll {
         indicator:
@@ -288,7 +320,7 @@ fn emit_scroll_indicator(
             commands,
             *thumb_points,
             RenderCommandKind::Rectangle {
-                color:  scroll_indicator_color(tree, index, *opacity),
+                color:  scroll_indicator_color(backdrop, *opacity),
                 source: RectangleSource::ScrollIndicator,
             },
             index,
@@ -299,9 +331,9 @@ fn emit_scroll_indicator(
 
 /// Resolve only for a visible thumb, while generating its layout command.
 /// No fill means light ink; the root background is the panel's fill.
-fn scroll_indicator_color(tree: &LayoutTree, mut index: usize, opacity: f32) -> Color {
-    let (ink, alpha) = loop {
-        if let Some(fill) = tree.elements[index].background {
+fn scroll_indicator_color(backdrop: ThumbBackdrop, opacity: f32) -> Color {
+    let (ink, alpha) = match backdrop {
+        ThumbBackdrop::Filled(fill) => {
             let linear = fill.to_linear();
             let luminance = linear
                 .red
@@ -309,18 +341,13 @@ fn scroll_indicator_color(tree: &LayoutTree, mut index: usize, opacity: f32) -> 
             // Linear-light blending needs more black coverage for 3:1 contrast.
             // Keep light ink below the HDR compensation table's white endpoint
             // so its fade darkens immediately instead of staying saturated.
-            break if luminance > 0.5 {
+            if luminance > 0.5 {
                 (0.0, 0.75)
             } else {
                 (0.8, 0.6)
-            };
-        }
-        let Some(parent) =
-            (0..tree.len()).find(|&parent| tree.children_of(parent).contains(&index))
-        else {
-            break (0.8, 0.6);
-        };
-        index = parent;
+            }
+        },
+        ThumbBackdrop::Unfilled => (0.8, 0.6),
     };
     Color::srgba(ink, ink, ink, alpha * opacity)
 }
@@ -752,36 +779,51 @@ impl<'a> ScrollSolver<'a> {
 
     pub(super) fn into_solved(self) -> Vec<SolvedScroll> { self.solved }
 
-    fn view_indicator(
+    /// Every vertical scroll whose content overflows gets a thumb, whatever
+    /// its drive. `scroll_view::solved_thumb_look` picks the thumb's look.
+    fn view_indicator<const VIEWS: bool>(
         &self,
         parent: &Element,
+        element_index: usize,
         child_context: &ChildStackContext<'_>,
         border_box: BoundingBox,
     ) -> (f32, SolvedScrollIndicator) {
+        // A scroll set only by `scroll_x`, such as an editor's caret field,
+        // moves across; the thumb marks vertical scrolling.
+        if !parent.overflow.scrolls_vertically() {
+            return (0.0, SolvedScrollIndicator::Hidden);
+        }
         let view = match parent.scroll_drive {
-            ScrollDrive::Library(_) => parent
+            ScrollDrive::Library(_) if VIEWS => parent
                 .id
                 .as_ref()
                 .and_then(|id| self.previous_offsets.views.get(id)),
-            ScrollDrive::Author => None,
+            ScrollDrive::Library(_) | ScrollDrive::Author => None,
         };
         let overscroll = if child_context.content_size.y > child_context.content_box.size.y {
             view.map_or(0.0, |view| view.overscroll_points)
         } else {
             0.0
         };
-        let indicator = if matches!(parent.scroll_drive, ScrollDrive::Library(_)) {
-            scroll_view::solve_indicator(
-                parent.child_clip_bounds(border_box),
-                child_context.content_box.size.y,
-                child_context.content_size.y,
-                child_context.scroll_offset.y - overscroll,
-                overscroll,
-                view.map_or(0.0, |view| view.indicator_opacity),
-            )
-        } else {
-            ScrollIndicatorState::Hidden
-        };
+        let offset = child_context.scroll_offset.y - overscroll;
+        let look = scroll_view::solved_thumb_look(
+            self.previous_offsets,
+            parent.scroll_drive,
+            parent
+                .id
+                .as_ref()
+                .or_else(|| parent.editable.as_ref().map(|field| &field.field_id)),
+            element_index,
+            offset,
+        );
+        let indicator = scroll_view::solve_indicator(
+            parent.child_clip_bounds(border_box),
+            child_context.content_box.size.y,
+            child_context.content_size.y,
+            offset,
+            overscroll,
+            look,
+        );
         let indicator = match indicator {
             ScrollIndicatorState::Hidden => SolvedScrollIndicator::Hidden,
             ScrollIndicatorState::Shown { thumb, opacity } => SolvedScrollIndicator::Shown {
@@ -805,11 +847,8 @@ impl<'a> ScrollSolver<'a> {
             &parent.scroll_line.measure().scaled(self.font_scale),
         );
         let gap = parent.child_layout.main_gap().map_or(0.0, |gap| gap.value);
-        let (overscroll, indicator) = if VIEWS {
-            self.view_indicator(parent, child_context, border_box)
-        } else {
-            (0.0, SolvedScrollIndicator::Hidden)
-        };
+        let (overscroll, indicator) =
+            self.view_indicator::<VIEWS>(parent, element_index, child_context, border_box);
         self.solved.push(SolvedScroll {
             overscroll_points: overscroll,
             indicator,
@@ -1093,8 +1132,8 @@ fn child_label_alignment(
 ///
 /// Children are pushed in reverse so the first child is processed first during
 /// iteration. Uses a reverse cursor to compute positions without allocation.
-/// A scrolling parent also records its solved scroll state. `clip_context` is
-/// the parent's own clip; its children's clip is derived here.
+/// A scrolling parent also records its solved scroll state. `clip_context` and
+/// `backdrop` are the parent's own; its children's are derived here.
 fn push_children_to_stack<const VIEWS: bool>(
     tree: &LayoutTree,
     computed: &[ComputedLayout],
@@ -1105,15 +1144,14 @@ fn push_children_to_stack<const VIEWS: bool>(
     clip_context: ClipContext,
     editor_row_scroll: EditorRowScroll,
     label_alignment: LabelAlignment,
+    backdrop: ThumbBackdrop,
 ) {
     let children = tree.children_of(index);
-    if children.is_empty()
-        && !(VIEWS && matches!(tree.elements[index].scroll_drive, ScrollDrive::Library(_)))
-    {
+    let parent_el = &tree.elements[index];
+    if children.is_empty() && !parent_el.overflow.scrolls_vertically() {
         return;
     }
 
-    let parent_el = &tree.elements[index];
     let child_context = child_stack_context::<VIEWS>(
         tree,
         parent_el,
@@ -1124,7 +1162,7 @@ fn push_children_to_stack<const VIEWS: bool>(
         scrolls.previous_offsets,
     );
 
-    if matches!(parent_el.overflow, ChildOverflow::Scrolled) {
+    if parent_el.overflow.scrolls() {
         scrolls.record::<VIEWS>(
             parent_el,
             index,
@@ -1142,6 +1180,7 @@ fn push_children_to_stack<const VIEWS: bool>(
     }
     let origin = Vec2::new(bounds.x, bounds.y);
     let first_child = children[0];
+    let child_backdrop = backdrop.inside(parent_el);
     let child_scroll = if parent_el.caret_follow {
         EditorRowScroll::AtReplacementRoot(child_context.scroll_offset.x)
     } else {
@@ -1171,6 +1210,7 @@ fn push_children_to_stack<const VIEWS: bool>(
                 clip_context:      child_context.clip_context,
                 editor_row_scroll: child_scroll,
                 label_alignment:   child_label_alignment(tree, index, label_alignment, child_idx),
+                backdrop:          child_backdrop,
             });
             reverse_cursor -= gap;
         }
@@ -1187,6 +1227,7 @@ fn push_children_to_stack<const VIEWS: bool>(
                 clip_context:      child_context.clip_context,
                 editor_row_scroll: child_scroll,
                 label_alignment:   child_label_alignment(tree, index, label_alignment, child_idx),
+                backdrop:          child_backdrop,
             });
         }
     }
@@ -1228,6 +1269,7 @@ fn position_tree<const VIEWS: bool>(
         clip_context:      ClipContext::root(root_clip),
         editor_row_scroll: EditorRowScroll::Inactive,
         label_alignment:   LabelAlignment::OwnContent,
+        backdrop:          ThumbBackdrop::Unfilled,
     });
 
     while let Some(entry) = stack.pop() {
@@ -1241,7 +1283,7 @@ fn position_tree<const VIEWS: bool>(
         };
 
         if entry.visited {
-            emit_up_traversal_commands::<VIEWS>(
+            emit_up_traversal_commands(
                 tree,
                 computed,
                 &mut commands,
@@ -1249,6 +1291,7 @@ fn position_tree<const VIEWS: bool>(
                 bounds,
                 index,
                 &scrolls.solved,
+                entry.backdrop,
             );
         } else {
             // Store the final bounding box for render-side culling and clipping.
@@ -1284,6 +1327,7 @@ fn position_tree<const VIEWS: bool>(
                     entry.clip_context,
                     entry.editor_row_scroll,
                     entry.label_alignment,
+                    entry.backdrop,
                 );
             }
         }
@@ -1301,7 +1345,7 @@ fn position_tree<const VIEWS: bool>(
     reason = "fixed-work profiling shows outlining this traversal adds instructions to plain command refresh"
 )]
 #[inline(always)]
-pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
+pub(super) fn render_commands_from_geometry(
     tree: &LayoutTree,
     computed: &[ComputedLayout],
     root: usize,
@@ -1317,6 +1361,7 @@ pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
         index:        root,
         visited:      false,
         clip_context: ClipContext::root(root_clip),
+        backdrop:     ThumbBackdrop::Unfilled,
     });
 
     while let Some(entry) = stack.pop() {
@@ -1325,7 +1370,7 @@ pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
         let bounds = computed[index].bounds;
 
         if entry.visited {
-            emit_up_traversal_commands::<VIEWS>(
+            emit_up_traversal_commands(
                 tree,
                 computed,
                 &mut commands,
@@ -1333,6 +1378,7 @@ pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
                 bounds,
                 index,
                 scrolls,
+                entry.backdrop,
             );
             continue;
         }
@@ -1351,6 +1397,7 @@ pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
             );
 
             let child_clip = entry.clip_context.child(element, bounds);
+            let child_backdrop = entry.backdrop.inside(element);
             if needs_up_traversal(element) {
                 stack.push(GeometryStackEntry {
                     visited: true,
@@ -1362,6 +1409,7 @@ pub(super) fn render_commands_from_geometry<const VIEWS: bool>(
                     index:        child_idx,
                     visited:      false,
                     clip_context: child_clip,
+                    backdrop:     child_backdrop,
                 });
             }
         }
@@ -1608,6 +1656,7 @@ mod tests {
     use crate::layout::engine::layout_engine::ScrollSolveInput;
     use crate::layout::engine::layout_engine::ScrollViewSolve;
     use crate::layout::render::RectangleSource;
+    use crate::panel::scroll_view::ThumbLook;
 
     #[test]
     fn scroll_indicator_uses_the_nearest_fill_and_defaults_to_light_ink() -> Result<(), String> {
@@ -1663,9 +1712,11 @@ mod tests {
                 ScrollViewSolve {
                     offset_points:     0.0,
                     overscroll_points: 0.0,
-                    indicator_opacity: 0.5,
                 },
             );
+            previous
+                .thumb_looks
+                .insert(PanelElementId::named("view"), ThumbLook::from(0.5));
             let result = LayoutEngine::new(measure).compute_with_caret_offsets(
                 &builder.build(),
                 100.0,
@@ -1687,9 +1738,43 @@ mod tests {
             assert_near(color.red, expected);
             assert_near(color.green, expected);
             assert_near(color.blue, expected);
-            assert_near(color.alpha, if expected < 0.5 { 0.375 } else { 0.3 });
+            // Half way through the fade the contrast share is 0.35 + 0.65 / 2.
+            assert_near(color.alpha, if expected < 0.5 { 0.506_25 } else { 0.405 });
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_a_vertical_scroll_draws_a_thumb() {
+        let measure: MeasureTextFn = Arc::new(|_, _| TextDimensions {
+            width:       10.0,
+            height:      10.0,
+            line_height: 10.0,
+        });
+        let row_height = 20.0;
+        let child_height = 3.0 * row_height;
+        let thumbs = |row: El| {
+            let mut builder = LayoutBuilder::new(100.0, 100.0);
+            builder.with(row.size(100.0, row_height), |builder| {
+                builder.with(El::new().size(200.0, child_height), |_| {});
+            });
+            LayoutEngine::new(Arc::clone(&measure))
+                .compute(&builder.build(), 100.0, 100.0, 1.0)
+                .commands
+                .iter()
+                .filter(|command| {
+                    matches!(
+                        command.kind,
+                        RenderCommandKind::Rectangle {
+                            source: RectangleSource::ScrollIndicator,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(thumbs(El::row().scroll_x(0.0)), 0);
+        assert_eq!(thumbs(El::row().scroll_y(0.0)), 1);
     }
 
     fn text_bounds(result: &LayoutResult) -> BoundingBox {

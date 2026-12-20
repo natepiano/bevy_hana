@@ -16,23 +16,35 @@ pub enum ScrollRecordDrive {
     /// The tree author supplies the offset and receives `PanelScrolled`.
     #[default]
     Author,
-    /// The library owns the offset, gesture motion and indicator.
+    /// The library owns the offset and gesture motion.
     Library,
 }
 
 /// The overlay indicator recorded by the latest layout solve.
+///
+/// A vertical scrolling element whose content overflows always shows a thumb,
+/// whatever its drive. The thumb is quiet (thin, low contrast) at rest and
+/// full while the view scrolls.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ScrollIndicatorState {
-    /// The view is idle or its content fits.
+    /// The content fits, the element scrolls only across, or the element is
+    /// too small to hold a thumb.
     #[default]
     Hidden,
     /// A thumb in panel-local layout points, before panel projection.
     Shown {
-        /// Panel-local thumb rectangle.
+        /// Panel-local thumb rectangle. The quiet thumb is narrower than the
+        /// full thumb, and both share one right edge.
         thumb:   BoundingBox,
-        /// Activity fade in the range zero to one.
+        /// Share of the full thumb's ink alpha: lowest for the quiet thumb at
+        /// rest and one for the full thumb.
         opacity: f32,
     },
+}
+
+impl ScrollIndicatorState {
+    /// The gap in layout points between a thumb and its view's inner border.
+    pub(super) const INSET_POINTS: f32 = 1.5;
 }
 
 /// Content size of a scrolling element against the viewport that shows it.
@@ -91,7 +103,7 @@ pub struct ComputedScrollRecord {
     pub drive:                   ScrollRecordDrive,
     /// Signed elastic displacement in the panel's layout unit.
     pub overscroll:              f32,
-    /// Indicator thumb in panel-local points and its activity fade.
+    /// Indicator thumb in panel-local points and its look.
     pub indicator:               ScrollIndicatorState,
 }
 

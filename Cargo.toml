@@ -199,7 +199,7 @@ xcap = "0.9.8"
 zbus = "5.19.0"
 
 # dev-dependencies
-bevy_brp_extras   = "0.23.0"
+bevy_brp_extras   = "0.24.1"
 clay-layout       = { path = "vendor/clay-layout" }
 criterion         = { version = "0.8.2", features = ["html_reports"] }
 float-cmp         = "0.10.0"

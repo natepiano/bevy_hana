@@ -289,6 +289,7 @@ impl Plugin for HeadlessLayoutPlugin {
             .add_observer(coordinate_space::sync_panel_space_on_insert)
             .add_observer(anchoring::on_panel_attachment_inserted)
             .add_observer(anchoring::on_panel_attachment_removed)
+            .add_observer(scroll_view::sync_authored_thumbs)
             .configure_sets(
                 Update,
                 (

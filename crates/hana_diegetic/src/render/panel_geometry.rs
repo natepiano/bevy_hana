@@ -1149,7 +1149,8 @@ fn resolve_sdf_surface<'a>(
 
     let local_width = surface.bounds.width * context.points_to_world;
     let local_height = surface.bounds.height * context.points_to_world;
-    let corner_radii = if surface.source_part == SdfSourcePart::ScrollIndicator {
+    let is_scroll_indicator = surface.source_part == SdfSourcePart::ScrollIndicator;
+    let corner_radii = if is_scroll_indicator {
         [local_width * 0.5; 4]
     } else {
         visual_source_element.map_or([0.0; 4], |element_index| {
@@ -1161,9 +1162,13 @@ fn resolve_sdf_surface<'a>(
         .map_or([0.0; 4], |border| border.widths)
         .map(|width| width * context.points_to_world);
 
-    // Mesh is slightly larger than the SDF form so the exterior
-    // anti-aliasing ramp has fragments to render on.
-    let pad = constants::SDF_AA_PADDING;
+    // Keep the thumb mesh and its ancestor clips within their layout bounds.
+    // The curved ends keep antialiasing inside the mesh.
+    let pad = if is_scroll_indicator {
+        0.0
+    } else {
+        constants::SDF_AA_PADDING
+    };
     let edge_inset = if context.panel.contains_sdf_surface() {
         pad
     } else {
@@ -1179,6 +1184,7 @@ fn resolve_sdf_surface<'a>(
         surface,
         context.points_to_world,
         Vec2::new(mesh_half_width, mesh_half_height),
+        pad,
     );
 
     let local_center = bounds_to_panel_local_center(
@@ -1278,8 +1284,8 @@ fn sdf_surface_clip_rect(
     surface: &ElementSurface,
     points_to_world: f32,
     mesh_half_size: Vec2,
+    clip_padding: f32,
 ) -> Vec4 {
-    let pad = constants::SDF_AA_PADDING;
     // Convert layout-space clip rect to shader quad coords (centered, Y-down).
     //
     // ── DO NOT REMOVE THE `± pad` EXPANSION BELOW ─────────────────────────
@@ -1304,13 +1310,6 @@ fn sdf_surface_clip_rect(
     // look redundant or suspicious: run the `units` example, look at the
     // ruler ticks, and you'll see the staircase return immediately.
     // ──────────────────────────────────────────────────────────────────────
-    // The overlay thumb must stop exactly at its view and ancestor scissors.
-    // Retain the ordinary surface AA support and its existing clip expansion.
-    let clip_padding = if surface.source_part == SdfSourcePart::ScrollIndicator {
-        0.0
-    } else {
-        pad
-    };
     surface.clip_rect.map_or_else(
         || {
             Vec4::new(

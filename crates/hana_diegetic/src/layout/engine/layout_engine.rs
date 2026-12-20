@@ -26,12 +26,20 @@ use crate::layout::element::Element;
 use crate::layout::element::ElementContent;
 use crate::layout::element::LayoutTree;
 use crate::layout::render::RenderCommand;
+use crate::panel::scroll_view::AuthoredScrollId;
+use crate::panel::scroll_view::AuthoredThumbSolve;
+use crate::panel::scroll_view::ThumbLook;
 
-/// Previous caret offsets and library view state, keyed by element identity.
+/// Previous caret offsets, library view state, thumb looks and author-driven
+/// offsets, keyed by element identity.
 #[derive(Clone, Default)]
 pub(crate) struct ScrollSolveInput {
-    caret_x:          HashMap<PanelElementId, f32>,
-    pub(crate) views: HashMap<PanelElementId, ScrollViewSolve>,
+    caret_x:                    HashMap<PanelElementId, f32>,
+    pub(crate) views:           HashMap<PanelElementId, ScrollViewSolve>,
+    /// Library view thumbs that are not quiet.
+    pub(crate) thumb_looks:     HashMap<PanelElementId, ThumbLook>,
+    /// Author-driven scroll history in layout points.
+    pub(crate) authored_thumbs: HashMap<AuthoredScrollId, AuthoredThumbSolve>,
 }
 
 /// A library view's requested position, in solved layout points.
@@ -39,11 +47,15 @@ pub(crate) struct ScrollSolveInput {
 pub(crate) struct ScrollViewSolve {
     pub(crate) offset_points:     f32,
     pub(crate) overscroll_points: f32,
-    pub(crate) indicator_opacity: f32,
 }
 
 impl ScrollSolveInput {
-    pub(crate) fn is_empty(&self) -> bool { self.caret_x.is_empty() && self.views.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.caret_x.is_empty()
+            && self.views.is_empty()
+            && self.thumb_looks.is_empty()
+            && self.authored_thumbs.is_empty()
+    }
 
     pub(crate) fn insert(&mut self, id: PanelElementId, offset_points: f32) {
         self.caret_x.insert(id, offset_points);
@@ -659,7 +671,7 @@ fn caret_visual_width(tree: &LayoutTree, field_index: usize) -> f32 {
 pub struct SolvedScroll {
     /// Signed elastic displacement beyond the clamped offset, in points.
     pub overscroll_points: f32,
-    /// Overlay thumb geometry and activity fade.
+    /// Overlay thumb geometry and its share of the full thumb's ink alpha.
     pub indicator:         SolvedScrollIndicator,
     /// Index of the scrolling parent in the [`LayoutTree`].
     pub element_index:     usize,
@@ -680,17 +692,24 @@ pub struct SolvedScroll {
     pub line_pitch_points: f32,
 }
 
-/// Indicator geometry emitted inside a scrolling parent's clip.
+/// Indicator geometry of a vertical scrolling parent.
+///
+/// The thumb sits inside the parent's border, inset from its right, top and
+/// bottom edges. Its command follows the parent's own scissor end, so only
+/// ancestor clips cut it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SolvedScrollIndicator {
-    /// No visible indicator.
+    /// The content fits, the parent scrolls only across, or the parent is too
+    /// narrow to hold the full thumb.
     #[default]
     Hidden,
     /// Rounded thumb in panel-local layout points.
     Shown {
-        /// Thumb rectangle in points.
+        /// Thumb rectangle in points. The quiet thumb at rest is narrower than
+        /// the full thumb while the view scrolls; both share one right edge.
         thumb_points: BoundingBox,
-        /// Activity fade between zero and one.
+        /// Share of the full thumb's ink alpha: lowest for the quiet thumb at
+        /// rest and one for the full thumb.
         opacity:      f32,
     },
 }
@@ -846,25 +865,14 @@ impl LayoutResult {
             font_scale,
             measure_text,
         );
-        self.commands = if tree.contains_scroll_views() {
-            positioning::render_commands_from_geometry::<true>(
-                tree,
-                computed,
-                root,
-                wrapped,
-                font_scale,
-                &self.scrolls,
-            )
-        } else {
-            positioning::render_commands_from_geometry::<false>(
-                tree,
-                computed,
-                root,
-                wrapped,
-                font_scale,
-                &self.scrolls,
-            )
-        };
+        self.commands = positioning::render_commands_from_geometry(
+            tree,
+            computed,
+            root,
+            wrapped,
+            font_scale,
+            &self.scrolls,
+        );
     }
 
     /// Refreshes cap metrics for the actual text, including shaped line count,

@@ -6,6 +6,7 @@ use bevy::camera::Hdr;
 use bevy::camera::NormalizedRenderTarget;
 use bevy::camera::RenderTarget;
 use bevy::ecs::message::Messages;
+use bevy::ecs::system::RunSystemOnce;
 use bevy::input::mouse::MouseScrollUnit;
 use bevy::input::touch::TouchPhase;
 use bevy::picking::PickingSettings;
@@ -29,8 +30,10 @@ use hana_diegetic::Column;
 use hana_diegetic::ComputedDiegeticPanel;
 use hana_diegetic::ComputedScrollRecord;
 use hana_diegetic::DiegeticPanel;
+use hana_diegetic::DiegeticPanelCommands;
 use hana_diegetic::El;
 use hana_diegetic::LayoutBuilder;
+use hana_diegetic::LayoutTree;
 use hana_diegetic::Padding;
 use hana_diegetic::PanelElementId;
 use hana_diegetic::Pt;
@@ -56,6 +59,52 @@ const BACKGROUND: u8 = 24;
 const COLOUR_TOLERANCE: u8 = 6;
 const POINTER: PointerId = PointerId::Mouse;
 const INDICATOR_FRAME_SECONDS: f32 = 1.0 / 120.0;
+/// A point inside the view, well left of any thumb, that shows the bare panel.
+const BARE_PANEL_SAMPLE: UVec2 = UVec2::new(48, 128);
+/// Pixels added around a recorded thumb when its ink is painted over.
+const ERASE_MARGIN: f32 = 2.0;
+/// The depth below each thumb tip of the pixel row that tests the round end.
+/// Near the tip a round chord is about half the thumb width; a square end is
+/// the whole width.
+const TIP_ROW_DEPTH_PIXELS: f32 = 1.0;
+/// Antialiasing can add or remove up to this ink width in one pixel row.
+const ROW_WIDTH_TOLERANCE_PIXELS: f32 = 2.0;
+
+fn indicator_tree(rows: usize, clipped: bool, background: Color, view: El<Column>) -> LayoutTree {
+    let mut builder = LayoutBuilder::with_root(
+        El::column()
+            .width(Sizing::GROW)
+            .height(Sizing::GROW)
+            .background(background),
+    );
+    let populate = |builder: &mut LayoutBuilder| {
+        builder.with(
+            view.width(Sizing::GROW)
+                .height(Sizing::fixed(PANEL_SIZE))
+                .scroll_view("body"),
+            |builder| {
+                for _ in 0..rows {
+                    builder.with(
+                        El::new().width(Sizing::GROW).height(Sizing::fixed(20.0)),
+                        |_| {},
+                    );
+                }
+            },
+        );
+    };
+    if clipped {
+        builder.with(
+            El::column()
+                .width(Sizing::GROW)
+                .height(Sizing::fixed(50.0))
+                .clip(),
+            populate,
+        );
+    } else {
+        populate(&mut builder);
+    }
+    builder.build()
+}
 
 struct IndicatorScene {
     app:    CaseApp,
@@ -122,43 +171,11 @@ impl IndicatorScene {
             Msaa::Off,
             Transform::from_xyz(0.0, 0.0, 0.25).looking_at(Vec3::ZERO, Vec3::Y),
         ));
-        let mut builder = LayoutBuilder::with_root(
-            El::column()
-                .width(Sizing::GROW)
-                .height(Sizing::GROW)
-                .background(background),
-        );
-        let populate = |builder: &mut LayoutBuilder| {
-            builder.with(
-                view.width(Sizing::GROW)
-                    .height(Sizing::fixed(PANEL_SIZE))
-                    .scroll_view("body"),
-                |builder| {
-                    for _ in 0..rows {
-                        builder.with(
-                            El::new().width(Sizing::GROW).height(Sizing::fixed(20.0)),
-                            |_| {},
-                        );
-                    }
-                },
-            );
-        };
-        if clipped {
-            builder.with(
-                El::column()
-                    .width(Sizing::GROW)
-                    .height(Sizing::fixed(50.0))
-                    .clip(),
-                populate,
-            );
-        } else {
-            populate(&mut builder);
-        }
         let panel = DiegeticPanel::world()
             .size(Pt(PANEL_SIZE), Pt(PANEL_SIZE))
             .world_width(0.1)
             .anchor(Anchor::Center)
-            .with_tree(builder.build())
+            .with_tree(indicator_tree(rows, clipped, background, view))
             .build()
             .map_err(|error| error.to_string())?;
         let panel = app.world_mut().spawn((panel, Transform::IDENTITY)).id();
@@ -294,7 +311,41 @@ impl IndicatorScene {
         )?;
         Ok(pixels)
     }
+
+    /// A capture with the resting thumb painted over by the panel colour to
+    /// its left, so that ink against it measures only what scrolling adds.
+    fn bare_capture(&mut self) -> Result<Vec<u8>, String> {
+        let mut pixels = self.capture()?;
+        let record = self.record()?;
+        if matches!(record.indicator, ScrollIndicatorState::Hidden) {
+            return Ok(pixels);
+        }
+        let thumb = thumb_pixels(&record)?;
+        let left = (thumb.x - ERASE_MARGIN).floor().to_u32();
+        let right = (thumb.x + thumb.width + ERASE_MARGIN)
+            .ceil()
+            .to_u32()
+            .min(SIZE);
+        let top = (thumb.y - ERASE_MARGIN).floor().to_u32();
+        let bottom = (thumb.y + thumb.height + ERASE_MARGIN)
+            .ceil()
+            .to_u32()
+            .min(SIZE);
+        for y in top..bottom {
+            let source = pixel_index(UVec2::new(left - 1, y));
+            let bare: [u8; 4] = pixels[source..source + 4]
+                .try_into()
+                .map_err(|_| "bare panel pixel".to_string())?;
+            for x in left..right {
+                let index = pixel_index(UVec2::new(x, y));
+                pixels[index..index + 4].copy_from_slice(&bare);
+            }
+        }
+        Ok(pixels)
+    }
 }
+
+fn pixel_index(point: UVec2) -> usize { ((point.y * SIZE + point.x) * 4).to_usize() }
 
 /// Colour buckets tolerate llvmpipe fill dithering without counting it as ink.
 fn grey_bucket(pixel: &[u8]) -> i16 {
@@ -322,6 +373,57 @@ fn ink(before: &[u8], after: &[u8]) -> Vec<UVec2> {
                 .then_some(UVec2::new(index.to_u32() % SIZE, index.to_u32() / SIZE))
         })
         .collect()
+}
+
+/// Ink inside the panel against its bare colour, with no second capture.
+fn panel_ink(pixels: &[u8]) -> Vec<UVec2> {
+    let bare_index = pixel_index(BARE_PANEL_SAMPLE);
+    let bare = grey_bucket(&pixels[bare_index..bare_index + 4]);
+    let first = PANEL_ORIGIN.to_u32() + 2;
+    let last = PANEL_SIZE.mul_add(PIXELS_PER_POINT, PANEL_ORIGIN).to_u32() - 2;
+    (first..last)
+        .flat_map(|y| (first..last).map(move |x| UVec2::new(x, y)))
+        .filter(|&point| {
+            let index = pixel_index(point);
+            grey_bucket(&pixels[index..index + 4]) - bare > 1
+        })
+        .collect()
+}
+
+/// Luminance contrast of the thumb's centre against the bare panel.
+fn core_contrast(pixels: &[u8], thumb: BoundingBox) -> f32 {
+    let core = pixel_index(UVec2::new(
+        (thumb.x + thumb.width / 2.0).to_u32(),
+        (thumb.y + thumb.height / 2.0).to_u32(),
+    ));
+    let bare = pixel_index(BARE_PANEL_SAMPLE);
+    let ink = pixel_luminance(&pixels[core..core + 4]);
+    let stock = pixel_luminance(&pixels[bare..bare + 4]);
+    (ink.max(stock) + 0.05) / (ink.min(stock) + 0.05)
+}
+
+/// The ink width of one pixel row matches a round end across the row's depths
+/// from the thumb's tip, and is clearly narrower than a square end.
+///
+/// `near` is the depth of the row's edge nearer the tip. A pixel takes ink from
+/// any coverage, so the row is as wide as the chord at its far edge.
+fn assert_round_end_row(ink: &[UVec2], row: u32, near: f32, radius: f32) {
+    let width = ink.iter().filter(|point| point.y == row).count().to_f32();
+    // A circle's chord at depth d below its top: 2 √(d (2r − d)).
+    let chord = |depth: f32| 2.0 * (depth * 2.0_f32.mul_add(radius, -depth)).sqrt();
+    let (narrowest, widest) = (chord(near), chord(near + 1.0));
+    let square = 2.0 * radius;
+    assert!(
+        width >= narrowest - ROW_WIDTH_TOLERANCE_PIXELS
+            && width <= widest + ROW_WIDTH_TOLERANCE_PIXELS,
+        "row {row} at depths {near}..{} is {width} px wide; a round end of radius {radius} is \
+         {narrowest}..{widest}",
+        near + 1.0
+    );
+    assert!(
+        square - width > ROW_WIDTH_TOLERANCE_PIXELS,
+        "row {row} at depths {near}.. is {width} px wide; a square end is {square}"
+    );
 }
 
 fn thumb_pixels(record: &ComputedScrollRecord) -> Result<BoundingBox, String> {
@@ -358,10 +460,62 @@ fn close_pixel(actual: f32, expected: f32) {
     );
 }
 
+/// The ink's left and right edges each lie within one pixel of the record's.
+/// A faint antialiased pixel can sit outside each edge, so the ink can be two
+/// pixels wider than the record.
+fn close_edges(ink: BoundingBox, record: BoundingBox) {
+    close_pixel(ink.x, record.x);
+    close_pixel(ink.x + ink.width, record.x + record.width);
+}
+
+/// Fitting library views draw no thumb at spawn or after content replacement.
 fn fitting_ink() -> Result<(), String> {
-    let mut scene = IndicatorScene::new(2, false)?;
+    for rows in [2, 20] {
+        let mut scene = IndicatorScene::new(rows, false)?;
+        if rows == 20 {
+            scene.scroll(40.0)?;
+            assert!(
+                matches!(scene.record()?.indicator, ScrollIndicatorState::Shown { opacity, .. }
+                    if (opacity - 1.0).abs() <= f32::EPSILON)
+            );
+            assert_ne!(panel_ink(&scene.capture()?), Vec::<UVec2>::new());
+            let fitting = indicator_tree(
+                2,
+                false,
+                Color::srgb_u8(BACKGROUND, BACKGROUND, BACKGROUND),
+                El::column(),
+            );
+            let panel = scene.panel;
+            scene
+                .app
+                .world_mut()
+                .run_system_once(move |mut commands: Commands| {
+                    commands.set_tree(panel, fitting.clone())
+                })
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            scene.app.update();
+        }
+        assert_fitting_ink(&mut scene, rows)?;
+    }
+    Ok(())
+}
+
+fn assert_fitting_ink(scene: &mut IndicatorScene, initial_rows: usize) -> Result<(), String> {
     let before = scene.capture()?;
+    assert_eq!(
+        panel_ink(&before),
+        Vec::<UVec2>::new(),
+        "fitting view started with {initial_rows} rows"
+    );
+    assert_eq!(scene.record()?.indicator, ScrollIndicatorState::Hidden);
     scene.scroll(40.0)?;
+    let scrolling = scene.capture()?;
+    assert_eq!(ink(&before, &scrolling), Vec::<UVec2>::new());
+    assert!(matches!(
+        scene.record()?.indicator,
+        ScrollIndicatorState::Hidden
+    ));
     scene.advance(140)?;
     let after = scene.capture()?;
     assert_eq!(ink(&before, &after), Vec::<UVec2>::new());
@@ -387,32 +541,79 @@ fn fitting_ink() -> Result<(), String> {
     Ok(())
 }
 
-fn before_first_scroll() -> Result<(), String> {
+/// Overflowing content at rest, before any scroll, draws the quiet thumb on a
+/// dark panel: visible, and exactly where the record puts it.
+fn quiet_at_rest() -> Result<(), String> {
     let mut scene = IndicatorScene::new(20, false)?;
-    assert!(matches!(
-        scene.record()?.indicator,
-        ScrollIndicatorState::Hidden
-    ));
     let pixels = scene.capture()?;
-    let strip = (PANEL_SIZE - 5.0)
-        .mul_add(PIXELS_PER_POINT, PANEL_ORIGIN)
-        .to_u32();
-    for y in 32..224 {
-        for x in strip..strip + 6 {
-            let index = ((y * SIZE + x) * 4).to_usize();
-            assert!(
-                pixels[index].abs_diff(BACKGROUND) <= COLOUR_TOLERANCE,
-                "resting indicator ink at {x},{y}: {}",
-                pixels[index]
-            );
-        }
-    }
+    let quiet = ink_bounds(&panel_ink(&pixels))?;
+    let thumb = thumb_pixels(&scene.record()?)?;
+    close_pixel(quiet.x, thumb.x);
+    close_pixel(quiet.y, thumb.y);
+    close_pixel(quiet.x + quiet.width, thumb.x + thumb.width);
+    close_pixel(quiet.y + quiet.height, thumb.y + thumb.height);
+    let contrast = core_contrast(&pixels, thumb);
+    eprintln!("quiet thumb contrast={contrast}");
+    assert!(contrast >= 1.5, "quiet thumb contrast={contrast}");
+    Ok(())
+}
+
+/// The full thumb while scrolling is wider and higher in contrast than the
+/// quiet thumb at rest, and keeps the same right edge.
+fn full_while_scrolling() -> Result<(), String> {
+    let mut scene = IndicatorScene::new(20, false)?;
+    let quiet_pixels = scene.capture()?;
+    let quiet_thumb = thumb_pixels(&scene.record()?)?;
+    let quiet = ink_bounds(&panel_ink(&quiet_pixels))?;
+    scene.scroll(30.0)?;
+    let full_thumb = thumb_pixels(&scene.record()?)?;
+    let full_pixels = scene.capture()?;
+    let full = ink_bounds(&panel_ink(&full_pixels))?;
+    close_edges(quiet, quiet_thumb);
+    close_edges(full, full_thumb);
+    assert!(
+        full.width >= quiet.width + 4.0,
+        "full ink width={}, quiet ink width={}",
+        full.width,
+        quiet.width
+    );
+    close_pixel(full.x + full.width, quiet.x + quiet.width);
+    let quiet_contrast = core_contrast(&quiet_pixels, quiet_thumb);
+    let full_contrast = core_contrast(&full_pixels, full_thumb);
+    eprintln!("quiet contrast={quiet_contrast}, full contrast={full_contrast}");
+    assert!(
+        full_contrast >= 3.0 && full_contrast > 1.5 * quiet_contrast,
+        "quiet contrast={quiet_contrast}, full contrast={full_contrast}"
+    );
+    Ok(())
+}
+
+/// Both ends of the drawn thumb are round, and its length is the visible
+/// share of the content within one pixel.
+fn round_ends_and_length() -> Result<(), String> {
+    let mut scene = IndicatorScene::new(20, false)?;
+    scene.scroll(30.0)?;
+    let record = scene.record()?;
+    let thumb = thumb_pixels(&record)?;
+    let ink = panel_ink(&scene.capture()?);
+    let bounds = ink_bounds(&ink)?;
+    let right = (record.bounds.x + record.bounds.width).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN);
+    let inset = (right - thumb.x - thumb.width) / PIXELS_PER_POINT;
+    let track = 2.0_f32.mul_add(-inset, record.bounds.height);
+    let length = track * record.extent.viewport.y / record.extent.content.y;
+    close_pixel(bounds.height, length * PIXELS_PER_POINT);
+    let radius = thumb.width / 2.0;
+    let top_row = (thumb.y + TIP_ROW_DEPTH_PIXELS).floor();
+    assert_round_end_row(&ink, top_row.to_u32(), top_row - thumb.y, radius);
+    let bottom = thumb.y + thumb.height;
+    let bottom_row = (bottom - TIP_ROW_DEPTH_PIXELS).floor();
+    assert_round_end_row(&ink, bottom_row.to_u32(), bottom - bottom_row - 1.0, radius);
     Ok(())
 }
 
 fn recorded_thumb() -> Result<(), String> {
     let mut scene = IndicatorScene::new(20, false)?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(30.0)?;
     let expected = thumb_pixels(&scene.record()?)?;
     let after = scene.capture()?;
@@ -433,7 +634,7 @@ fn recorded_thumb() -> Result<(), String> {
 
 fn moves_down() -> Result<(), String> {
     let mut scene = IndicatorScene::new(20, false)?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(30.0)?;
     let first_record = thumb_pixels(&scene.record()?)?;
     let first = ink_bounds(&ink(&before, &scene.capture()?))?;
@@ -446,9 +647,10 @@ fn moves_down() -> Result<(), String> {
     Ok(())
 }
 
+/// The full thumb holds, fades, and ends at the quiet thumb, not at nothing.
 fn fades_away() -> Result<(), String> {
     let mut scene = IndicatorScene::new(20, false)?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(30.0)?;
     scene.dispatch_pixels(0.0, TouchPhase::Ended)?;
     let full = scene.capture()?;
@@ -474,17 +676,25 @@ fn fades_away() -> Result<(), String> {
         "baseline={baseline}, fading={fading}, full={full}"
     );
     scene.advance(30)?;
-    assert!(matches!(
-        scene.record()?.indicator,
-        ScrollIndicatorState::Hidden
-    ));
-    assert_eq!(ink(&before, &scene.capture()?), Vec::<UVec2>::new());
+    let quiet = thumb_pixels(&scene.record()?)?;
+    let rested = scene.capture()?;
+    assert!(
+        quiet.width < expected.width,
+        "quiet={quiet:?}, full={expected:?}"
+    );
+    close_edges(ink_bounds(&panel_ink(&rested))?, quiet);
+    // The quiet thumb keeps the full thumb's right edge, so the core stays on it.
+    let rested = grey_bucket(&rested[index..index + 4]);
+    assert!(
+        rested > baseline && rested < fading,
+        "baseline={baseline}, rested={rested}, fading={fading}"
+    );
     Ok(())
 }
 
 fn clipped_ink() -> Result<(), String> {
     let mut scene = IndicatorScene::new(20, true)?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(150.0)?;
     let expected = thumb_pixels(&scene.record()?)?;
     let clip_bottom = 50.0_f32.mul_add(PIXELS_PER_POINT, PANEL_ORIGIN);
@@ -509,57 +719,41 @@ fn clipped_ink() -> Result<(), String> {
 }
 
 fn padded_border_inset() -> Result<(), String> {
-    let mut scene = IndicatorScene::with_view(
-        20,
-        false,
-        Color::srgb_u8(BACKGROUND, BACKGROUND, BACKGROUND),
-        El::column().padding(Padding::all(8.0)),
-    )?;
-    let before = scene.capture()?;
-    scene.scroll(0.0)?;
-    let first = ink_bounds(&ink(&before, &scene.capture()?))?;
-    close_pixel(
-        first.x + first.width,
-        (PANEL_SIZE - 2.0).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN),
-    );
-    close_pixel(first.y, 2.0_f32.mul_add(PIXELS_PER_POINT, PANEL_ORIGIN));
-    let max = scene.record()?.extent.max_offset().y;
-    scene.scroll(max * PIXELS_PER_POINT)?;
-    let last = ink_bounds(&ink(&before, &scene.capture()?))?;
-    close_pixel(
-        last.y + last.height,
-        (PANEL_SIZE - 2.0).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN),
-    );
-    Ok(())
+    let view = El::column().padding(Padding::all(8.0));
+    assert_drawn_thumb_insets(view, 0.0)
 }
 
 fn padded_bordered_view_inset() -> Result<(), String> {
     const BORDER: f32 = 6.0;
+    let view = El::column()
+        .padding(Padding::all(8.0))
+        .border(Border::all(BORDER, Color::srgb_u8(128, 128, 128)));
+    assert_drawn_thumb_insets(view, BORDER)
+}
+
+fn assert_drawn_thumb_insets(view: El<Column>, border: f32) -> Result<(), String> {
     let mut scene = IndicatorScene::with_view(
         20,
         false,
         Color::srgb_u8(BACKGROUND, BACKGROUND, BACKGROUND),
-        El::column()
-            .padding(Padding::all(8.0))
-            .border(Border::all(BORDER, Color::srgb_u8(128, 128, 128))),
+        view,
     )?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(0.0)?;
     let first = ink_bounds(&ink(&before, &scene.capture()?))?;
-    let right = (PANEL_SIZE - BORDER - 2.0).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN);
-    close_pixel(first.x + first.width, right);
-    close_pixel(
-        first.y,
-        (BORDER + 2.0).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN),
-    );
     let max = scene.record()?.extent.max_offset().y;
     scene.scroll(max * PIXELS_PER_POINT)?;
     let last = ink_bounds(&ink(&before, &scene.capture()?))?;
-    close_pixel(last.x + last.width, right);
-    close_pixel(
-        last.y + last.height,
-        (PANEL_SIZE - BORDER - 2.0).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN),
-    );
+    let inner_far = (PANEL_SIZE - border).mul_add(PIXELS_PER_POINT, PANEL_ORIGIN);
+    let inner_top = border.mul_add(PIXELS_PER_POINT, PANEL_ORIGIN);
+    for (edge, inset) in [
+        ("right at the start", inner_far - first.x - first.width),
+        ("top", first.y - inner_top),
+        ("right at the end", inner_far - last.x - last.width),
+        ("bottom", inner_far - last.y - last.height),
+    ] {
+        assert!((2.0..=3.0).contains(&inset), "{edge} inset {inset} px");
+    }
     Ok(())
 }
 
@@ -572,7 +766,7 @@ fn pixel_luminance(pixel: &[u8]) -> f32 {
 
 fn assert_thumb_contrast(background: Color, view: El<Column>) -> Result<(), String> {
     let mut scene = IndicatorScene::with_view(20, false, background, view)?;
-    let before = scene.capture()?;
+    let before = scene.bare_capture()?;
     scene.scroll(30.0)?;
     let thumb = thumb_pixels(&scene.record()?)?;
     let after = scene.capture()?;
@@ -629,12 +823,20 @@ fn scroll_indicator_pixels() -> Result<(), String> {
             run:  dark_view_contrast,
         },
         DrawnCase {
-            name: "no_indicator_ink_is_drawn_while_content_fits",
+            name: "no_indicator_ink_is_drawn_while_content_fits_in_any_state",
             run:  fitting_ink,
         },
         DrawnCase {
-            name: "no_indicator_ink_is_drawn_before_the_first_scroll",
-            run:  before_first_scroll,
+            name: "a_quiet_thumb_is_drawn_while_overflowing_content_rests",
+            run:  quiet_at_rest,
+        },
+        DrawnCase {
+            name: "the_full_thumb_while_scrolling_is_wider_and_higher_in_contrast_than_the_quiet_thumb",
+            run:  full_while_scrolling,
+        },
+        DrawnCase {
+            name: "both_thumb_ends_are_round_and_its_length_is_the_visible_share",
+            run:  round_ends_and_length,
         },
         DrawnCase {
             name: "indicator_ink_matches_the_recorded_thumb_within_one_pixel",
@@ -645,7 +847,7 @@ fn scroll_indicator_pixels() -> Result<(), String> {
             run:  moves_down,
         },
         DrawnCase {
-            name: "indicator_ink_fades_and_is_gone_after_the_hold_and_fade_time",
+            name: "indicator_ink_fades_back_to_the_quiet_thumb_after_the_hold_and_fade_time",
             run:  fades_away,
         },
         DrawnCase {

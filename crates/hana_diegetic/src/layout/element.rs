@@ -87,8 +87,21 @@ pub(super) enum ChildOverflow {
     /// Clipped by [`El::clip`](crate::El::clip) alone: children never scroll.
     Clipped,
     /// Clipped and offset by the element's scroll offset; set by the builder's
-    /// `scroll_x`, `scroll_y`, and `scroll_y_from_end`.
-    Scrolled,
+    /// `scroll_x`, `scroll_y`, `scroll_y_from_end`, `scroll_view`, and
+    /// `scroll_view_from_end`. [`ScrollAxes`] records which of them were set.
+    Scrolled(ScrollAxes),
+}
+
+/// The axes that the builder set a scrolling element to scroll on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollAxes {
+    /// Set by `scroll_x` alone, and by an editable field's caret follow.
+    Horizontal,
+    /// Set by `scroll_y`, `scroll_y_from_end`, `scroll_view`, or
+    /// `scroll_view_from_end` alone.
+    Vertical,
+    /// Set by `scroll_x` and by one of the vertical scroll calls.
+    Both,
 }
 
 /// Who supplies a scrolling element's offset.
@@ -122,7 +135,43 @@ pub enum ScrollClip {
 
 impl ChildOverflow {
     /// Whether children are clipped to the element's content box.
-    pub(super) const fn clips(self) -> bool { matches!(self, Self::Clipped | Self::Scrolled) }
+    pub(super) const fn clips(self) -> bool { matches!(self, Self::Clipped | Self::Scrolled(_)) }
+
+    /// Whether the element scrolls its children on any axis.
+    pub(super) const fn scrolls(self) -> bool { matches!(self, Self::Scrolled(_)) }
+
+    /// Whether the element scrolls its children vertically. Only a vertical
+    /// scroll draws a scroll thumb.
+    pub(super) const fn scrolls_vertically(self) -> bool {
+        matches!(
+            self,
+            Self::Scrolled(ScrollAxes::Vertical | ScrollAxes::Both)
+        )
+    }
+
+    /// This overflow with a horizontal scroll added to any vertical scroll.
+    pub(super) const fn with_horizontal_scroll(self) -> Self {
+        match self {
+            Self::Scrolled(ScrollAxes::Vertical | ScrollAxes::Both) => {
+                Self::Scrolled(ScrollAxes::Both)
+            },
+            Self::Visible | Self::Clipped | Self::Scrolled(ScrollAxes::Horizontal) => {
+                Self::Scrolled(ScrollAxes::Horizontal)
+            },
+        }
+    }
+
+    /// This overflow with a vertical scroll added to any horizontal scroll.
+    pub(super) const fn with_vertical_scroll(self) -> Self {
+        match self {
+            Self::Scrolled(ScrollAxes::Horizontal | ScrollAxes::Both) => {
+                Self::Scrolled(ScrollAxes::Both)
+            },
+            Self::Visible | Self::Clipped | Self::Scrolled(ScrollAxes::Vertical) => {
+                Self::Scrolled(ScrollAxes::Vertical)
+            },
+        }
+    }
 }
 
 /// Whether an element bounds where its descendants' tooltips slide.
@@ -440,8 +489,7 @@ impl Element {
 
     /// Whether this element scrolls and its clip shows only whole rows.
     pub(super) const fn shows_whole_rows(&self) -> bool {
-        matches!(self.overflow, ChildOverflow::Scrolled)
-            && matches!(self.scroll_clip, ScrollClip::WholeRows)
+        self.overflow.scrolls() && matches!(self.scroll_clip, ScrollClip::WholeRows)
     }
 
     pub(super) fn child_clip_bounds(&self, bounds: BoundingBox) -> BoundingBox {
@@ -997,6 +1045,12 @@ impl LayoutTree {
             .map_or(ScrollDrive::Author, |element| element.scroll_drive)
     }
 
+    pub(crate) fn is_authored_vertical_scroll(&self, index: usize) -> bool {
+        self.elements.get(index).is_some_and(|element| {
+            element.scroll_drive == ScrollDrive::Author && element.overflow.scrolls_vertically()
+        })
+    }
+
     pub(crate) fn element_scroll_content_origin_y(&self, index: usize) -> f32 {
         self.elements
             .get(index)
@@ -1512,7 +1566,7 @@ impl LayoutTree {
             clone.content = ElementContent::Children(SmallVec::new());
         }
         if source_index == field_index {
-            clone.overflow = ChildOverflow::Scrolled;
+            clone.overflow = ChildOverflow::Scrolled(ScrollAxes::Horizontal);
             clone.scroll_offset.x = 0.0;
             clone.caret_follow = true;
             // The editor's column adds a second child only for a rejected
@@ -1666,7 +1720,7 @@ impl LayoutTree {
             }
             element.scroll_offset *= layout_scale;
             element.scroll_content_origin_y *= layout_scale;
-            if matches!(element.overflow, ChildOverflow::Scrolled) {
+            if element.overflow.scrolls() {
                 element.scroll_line = element.scroll_line.to_points(font_scale);
             }
             scale_editor_part(&mut element.editor_text, layout_scale);
@@ -3818,7 +3872,7 @@ mod tests {
         assert!(tree.elements[field_index].caret_follow);
         assert!(matches!(
             tree.elements[field_index].overflow,
-            super::ChildOverflow::Scrolled
+            super::ChildOverflow::Scrolled(super::ScrollAxes::Horizontal)
         ));
         assert!(
             tree.elements

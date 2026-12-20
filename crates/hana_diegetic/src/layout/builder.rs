@@ -1375,7 +1375,7 @@ impl<L, Role> El<L, Role> {
     /// `scroll_y`, and `scroll_y_from_end` do, and an element already set to
     /// scroll keeps scrolling.
     pub const fn clip(mut self) -> Self {
-        if !matches!(self.common.overflow, ChildOverflow::Scrolled) {
+        if !self.common.overflow.scrolls() {
             self.common.overflow = ChildOverflow::Clipped;
         }
         self
@@ -1402,7 +1402,7 @@ impl<L, Role> El<L, Role> {
         self.common.scroll_drive = ScrollDrive::Author;
         self.common.scroll_offset.y = offset;
         self.common.scroll_anchor_y = ScrollAnchor::Start;
-        self.common.overflow = ChildOverflow::Scrolled;
+        self.common.overflow = self.common.overflow.with_vertical_scroll();
         self
     }
 
@@ -1416,14 +1416,14 @@ impl<L, Role> El<L, Role> {
         self.common.scroll_drive = ScrollDrive::Author;
         self.common.scroll_offset.y = scrollback;
         self.common.scroll_anchor_y = ScrollAnchor::End;
-        self.common.overflow = ChildOverflow::Scrolled;
+        self.common.overflow = self.common.overflow.with_vertical_scroll();
         self
     }
 
     /// Vertical scroll view the library drives; opens at the first row.
     pub fn scroll_view(mut self, id: impl Into<PanelElementId>) -> Self {
         self.common.id = Some(id.into());
-        self.common.overflow = ChildOverflow::Scrolled;
+        self.common.overflow = self.common.overflow.with_vertical_scroll();
         self.common.scroll_drive = ScrollDrive::Library(ScrollRestEdge::Start);
         self
     }
@@ -1431,7 +1431,7 @@ impl<L, Role> El<L, Role> {
     /// Vertical scroll view that opens at the last row and follows arriving content.
     pub fn scroll_view_from_end(mut self, id: impl Into<PanelElementId>) -> Self {
         self.common.id = Some(id.into());
-        self.common.overflow = ChildOverflow::Scrolled;
+        self.common.overflow = self.common.overflow.with_vertical_scroll();
         self.common.scroll_drive = ScrollDrive::Library(ScrollRestEdge::End);
         self
     }
@@ -1477,7 +1477,7 @@ impl<L, Role> El<L, Role> {
         self.common.scroll_drive = ScrollDrive::Author;
         self.common.scroll_offset.x = offset;
         self.common.scroll_anchor_x = ScrollAnchor::Start;
-        self.common.overflow = ChildOverflow::Scrolled;
+        self.common.overflow = self.common.overflow.with_horizontal_scroll();
         self
     }
 
