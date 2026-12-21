@@ -4782,6 +4782,34 @@ mod tests {
         #[test]
         fn tooltip_shadow_draws_when_a_pending_resolve_import_arrives_for_two_cameras()
         -> Result<(), String> {
+            // Pipeline IDs belong to one cache. The shared task pool can run another
+            // app's queue on this thread while the trace records our update.
+            const CHILD: &str = "HANA_ISOLATED_RESOLVE_TRACE";
+            if std::env::var_os(CHILD).is_none() {
+                let module = module_path!().split_once("::").ok_or("test module")?.1;
+                let test = format!(
+                    "{module}::tooltip_shadow_draws_when_a_pending_resolve_import_arrives_for_two_cameras"
+                );
+                let output = std::process::Command::new(
+                    std::env::current_exe().map_err(|error| error.to_string())?,
+                )
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .map_err(|error| error.to_string())?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "isolated resolve trace failed ({}):\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Ok(());
+            }
+            check_pending_resolve_import()
+        }
+
+        fn check_pending_resolve_import() -> Result<(), String> {
             const IMPORT_PATH: &str = "embedded://tooltip_shadow_test/resolve_dependency.wesl";
 
             let (mut app, ()) = render_app(PipelineCompilation::Synchronous, |_| {});
