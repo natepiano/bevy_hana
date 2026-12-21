@@ -223,12 +223,13 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
             }
         }
     }
+    var world = run.transform * vec4<f32>(local, 0.0, 1.0);
 @if(PATH_EXPAND_QUADS) {
     // Grow line and text quads in screen space. Text sides that the CPU
     // clipped stay fixed at the clip edge; coverage UVs follow the affine
     // rect-to-path mapping at every moved corner.
     if packed_path.min_feature > 0.0 || packed_path.text_em_size > 0.0 {
-        let base_clip = position_world_to_clip((run.transform * vec4<f32>(local, 0.0, 1.0)).xyz);
+        let base_clip = position_world_to_clip(world.xyz);
         let axis_x = (run.transform * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz;
         let axis_y = (run.transform * vec4<f32>(0.0, 1.0, 0.0, 0.0)).xyz;
         var margin_px = LINE_AA_MARGIN_PX;
@@ -258,7 +259,10 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
         }
         let sign_x = (corner_x * 2.0 - 1.0) * face_x;
         let sign_y = corner_top * 2.0 - 1.0;
-        local += vec2<f32>(sign_x * margin_x, sign_y * margin_y);
+        // Add the margin to the world corner. Different local origins can round
+        // the same edge to different raster samples before the transform.
+        let margin = axis_x * (sign_x * margin_x) + axis_y * (sign_y * margin_y);
+        world += vec4<f32>(margin, 0.0);
         let inv_rect = vec2<f32>(face_x, 1.0) / rect_span;
         coverage_uv += vec2<f32>(
             sign_x * margin_x * record.uv_size.x * inv_rect.x,
@@ -267,7 +271,6 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
     }
 }
 
-    var world = run.transform * vec4<f32>(local, 0.0, 1.0);
     world.w = f32(path);
     out.world_position = world;
 

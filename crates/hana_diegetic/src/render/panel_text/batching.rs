@@ -100,6 +100,7 @@ use super::PanelTextLayout;
 use super::PreparedPanelText;
 use super::layout::PanelTextDrawZIndex;
 use super::layout::PanelTextDrawZIndexRank;
+use crate::DiegeticText;
 use crate::ReadableBackFrame;
 use crate::cascade::Brightness;
 use crate::cascade::BrightnessDefault;
@@ -488,24 +489,33 @@ where
 #[derive(Clone, Copy)]
 enum TextDepthBand {
     Panel,
+    /// A label on a mesh uses its authored depth for occlusion.
+    Stock,
     Tooltip,
 }
 
 impl TextDepthBand {
+    const fn for_panel(target: PanelDisplayTarget, has_stock: bool, is_tooltip: bool) -> Self {
+        if is_tooltip {
+            Self::Tooltip
+        } else if matches!(target, PanelDisplayTarget::World) && has_stock {
+            Self::Stock
+        } else {
+            Self::Panel
+        }
+    }
+
     const fn shader_flag(self) -> u32 {
         match self {
-            Self::Panel => 0,
+            Self::Panel | Self::Stock => 0,
             Self::Tooltip => 1,
         }
     }
-}
 
-impl From<bool> for TextDepthBand {
-    fn from(has_tooltip_depth_priority: bool) -> Self {
-        if has_tooltip_depth_priority {
-            Self::Tooltip
-        } else {
-            Self::Panel
+    const fn clip_depth_nudge(self, panel_nudge: f32) -> f32 {
+        match self {
+            Self::Stock => 0.0,
+            Self::Panel | Self::Tooltip => panel_nudge,
         }
     }
 }
@@ -525,6 +535,7 @@ pub(super) struct TextRunPanels<'w, 's> {
             Has<TooltipDepthPriority>,
             Has<TooltipFor>,
             Option<&'static ReadableBackFrame>,
+            Has<DiegeticText>,
         ),
     >,
     frames:           Query<'w, 's, &'static GlobalTransform>,
@@ -696,6 +707,7 @@ type ChangedTextPanelInput = Or<(
     Changed<TooltipDepthPriority>,
     Changed<TooltipFor>,
     Changed<ReadableBackFrame>,
+    Changed<DiegeticText>,
     (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
 )>;
 
@@ -795,6 +807,7 @@ struct RemovedTextPanelInputs<'w, 's> {
     tooltip:         RemovedComponents<'w, 's, TooltipDepthPriority>,
     tooltip_owner:   RemovedComponents<'w, 's, TooltipFor>,
     back_frame:      RemovedComponents<'w, 's, ReadableBackFrame>,
+    label:           RemovedComponents<'w, 's, DiegeticText>,
     brightness:      RemovedComponents<'w, 's, Resolved<Brightness>>,
 }
 
@@ -808,6 +821,7 @@ impl RemovedTextPanelInputs<'_, '_> {
             self.tooltip.read().count(),
             self.tooltip_owner.read().count(),
             self.back_frame.read().count(),
+            self.label.read().count(),
             self.brightness.read().count(),
         ]
         .into_iter()
@@ -823,6 +837,7 @@ impl RemovedTextPanelInputs<'_, '_> {
         panels.extend(self.tooltip.read());
         panels.extend(self.tooltip_owner.read());
         panels.extend(self.back_frame.read());
+        panels.extend(self.label.read());
         panels.extend(self.brightness.read());
         panels
     }
@@ -847,17 +862,28 @@ pub(super) struct TextBatchRouteResources<'w, 's> {
 
 impl TextBatchRouteResources<'_, '_> {
     fn text_material_candidate(
-        &self,
+        &mut self,
+        run: Entity,
+        panel: Entity,
+        element: usize,
         material: &Handle<StandardMaterial>,
         color: Color,
-        alpha: AlphaMode,
-        lighting: Lighting,
+        cascades: &PathBatchKeyCascades,
     ) -> Option<MaterialSlotCandidate> {
+        self.invalidation.track_run(
+            run,
+            material,
+            &self.standard_materials,
+            &self.asset_server,
+            &self.text_material_default,
+        );
+        self.invalidation
+            .track_visual_run(run, panel, element, &self.visual_overrides);
         text_material_candidate_for_frame(
             material,
             color,
-            alpha,
-            lighting,
+            cascades.alpha(run),
+            cascades.lighting(run),
             &self.standard_materials,
             &self.asset_server,
             &self.text_material_default,
@@ -1264,33 +1290,28 @@ fn route_changed_text_run(
         return;
     };
     let hidden = run_panels.run_is_hidden(label_visibility, child_of.parent());
-    let Ok((panel, panel_layers, panel_transform, tooltip_depth_priority, is_tooltip, back_frame)) =
+    let Ok((panel, layers, transform, priority, is_tooltip, back_frame, label)) =
         run_panels.panels.get(child_of.parent())
     else {
         remove_text_run_faces(&mut route.backend, storage_key);
         route.invalidation.forget_run(label_entity);
         return;
     };
-    let alpha_mode = cascades.alpha(label_entity);
-    let lighting = cascades.lighting(label_entity);
-    let shadow = cascades.visual_shadow(label_entity);
     let material = cascades.material(label_entity, &route.text_material_default);
     let slot_override = route
         .visual_overrides
         .get(child_of.parent(), panel_text_child.element_idx);
     let (fill_color, material) =
         apply_text_visual_override(slot_override, prepared.fill_color, material);
-    let placement = text_run_placement(label_transform, panel_transform, slot_override);
-    track_text_run_dependencies(
+    let placement = text_run_placement(label_transform, transform, slot_override);
+    let Some(material_candidate) = route.text_material_candidate(
         label_entity,
         child_of.parent(),
         panel_text_child.element_idx,
         &material,
-        route,
-    );
-    let Some(material_candidate) =
-        route.text_material_candidate(&material, fill_color, alpha_mode, lighting)
-    else {
+        fill_color,
+        cascades,
+    ) else {
         remove_text_run_faces(&mut route.backend, storage_key);
         route.invalidation.pending.insert(label_entity);
         return;
@@ -1308,15 +1329,16 @@ fn route_changed_text_run(
         return;
     }
     let back_placement =
-        run_panels.back_placement(&prepared, &placement, panel, panel_transform, back_frame);
+        run_panels.back_placement(&prepared, &placement, panel, transform, back_frame);
+    let display_target = PanelDisplayTarget::from(panel.coordinate_space());
     let batch_key = PathBatchKey {
-        display_target: PanelDisplayTarget::from(panel.coordinate_space()),
+        display_target,
         z_index: z_index.0,
         z_index_rank: z_index_rank.0,
         batch_family: DrawBatchFamily::Text,
         tooltip_owner: is_tooltip.then_some(child_of.parent()),
-        shadow,
-        layers: BatchRenderLayers(panel_layers.cloned().unwrap_or(RenderLayers::layer(0))),
+        shadow: cascades.visual_shadow(label_entity),
+        layers: BatchRenderLayers(layers.cloned().unwrap_or(RenderLayers::layer(0))),
         pipeline_compatibility: material_candidate.pipeline_compatibility,
         resource_compatibility: material_candidate.resource_compatibility.clone(),
     };
@@ -1330,7 +1352,11 @@ fn route_changed_text_run(
             panel_text_child: &panel_text_child,
             placement,
             back_placement,
-            depth_band: TextDepthBand::from(tooltip_depth_priority),
+            depth_band: TextDepthBand::for_panel(
+                display_target,
+                label && back_frame.is_some(),
+                priority,
+            ),
             anti_alias: cascades.anti_alias(label_entity),
             hdr_text_coverage_bias: cascades.hdr_text_coverage_bias(label_entity),
             // The panel cache updates when PostUpdate authors brightness.
@@ -1340,25 +1366,6 @@ fn route_changed_text_run(
         &prepared,
         &panel_text_child,
     );
-}
-
-fn track_text_run_dependencies(
-    run: Entity,
-    panel: Entity,
-    element: usize,
-    material: &Handle<StandardMaterial>,
-    route: &mut TextBatchRouteResources,
-) {
-    route.invalidation.track_run(
-        run,
-        material,
-        &route.standard_materials,
-        &route.asset_server,
-        &route.text_material_default,
-    );
-    route
-        .invalidation
-        .track_visual_run(run, panel, element, &route.visual_overrides);
 }
 
 /// Invisible outlines are omitted during preparation; only visible instances
@@ -1847,7 +1854,7 @@ fn run_record_for(
         transform:              placement.transform,
         material:               material.into(),
         render_mode:            u32::from(RenderMode::from(prepared.render_mode)),
-        clip_depth_nudge:       panel_text_child.clip_depth_nudge,
+        clip_depth_nudge:       depth_band.clip_depth_nudge(panel_text_child.clip_depth_nudge),
         oit_paint_order:        panel_text_child.oit_paint_order,
         aa_flags:               anti_alias.aa_flags(),
         text_coverage_bias:     hdr_text_coverage_bias.shader_value(),
@@ -2175,14 +2182,11 @@ fn build_glyph_records(
             continue;
         };
         let (box_uv_min, box_uv_size) = glyph_box_uv(&extents, box_min, box_size);
-        records.push(PathQuadRecord {
+        let quad = PathQuadRecord {
             rect_min: Vec2::new(extents.left, extents.bottom),
-            rect_size: Vec2::new(extents.right - extents.left, extents.top - extents.bottom),
+            rect_size: extents.rect_size,
             uv_min: Vec2::new(extents.uv_left, extents.uv_top),
-            uv_size: Vec2::new(
-                extents.uv_right - extents.uv_left,
-                extents.uv_bottom - extents.uv_top,
-            ),
+            uv_size: extents.uv_size,
             box_uv_min,
             box_uv_size,
             packed_path_index,
@@ -2192,7 +2196,8 @@ fn build_glyph_records(
             text_fit_mode: TextFitMode::SmallGlyph.shader_value(),
             padding_before_fit: 0,
             text_fit_offset: Vec2::ZERO,
-        });
+        };
+        records.push(quad);
     }
     Some(records)
 }
@@ -2639,6 +2644,7 @@ mod tests {
     use crate::Mm;
     use crate::PanelWidget;
     use crate::Px;
+    use crate::TextWrap;
     use crate::cascade;
     use crate::cascade::CascadeEntityCommandsExt;
     use crate::cascade::TextMaterial;
@@ -4592,6 +4598,59 @@ mod tests {
                 (1.0, constants::OIT_PAINT_STEP),
             ],
         );
+    }
+
+    #[test]
+    fn late_stock_text_rows_stay_behind_the_opposite_face_without_oit() {
+        const ROWS: usize = 24;
+        const STOCK_HALF_DEPTH: f32 = 0.0025;
+        const CLEARANCE: f32 = 0.001;
+        const VIEW_DISTANCE: f32 = 2.0;
+        const NEAR: f32 = 0.02;
+
+        let mut app = pipeline_app();
+        let stock = app.world_mut().spawn(Transform::IDENTITY).id();
+        let text = ["Readout"; ROWS].join("\n");
+        let mut builder = LayoutBuilder::new(100.0, 500.0);
+        builder.text(Text::new(text, TextStyle::new(10.0)).wrap(TextWrap::Newlines));
+        let tree = builder.build();
+        let face_depth = STOCK_HALF_DEPTH + CLEARANCE;
+        for z in [-face_depth, face_depth] {
+            app.world_mut().spawn((
+                DiegeticPanel::world()
+                    .size(Mm(100.0), Mm(500.0))
+                    .with_tree(tree.clone())
+                    .build()
+                    .expect("stock text panel"),
+                DiegeticText,
+                Transform::from_xyz(0.0, 0.0, z),
+                ReadableBackFrame(stock),
+            ));
+        }
+        settle(&mut app);
+
+        let records = text_run_records(&app);
+        assert_eq!(records.len(), 2 * ROWS);
+        let stock_depth = NEAR / (VIEW_DISTANCE - STOCK_HALF_DEPTH);
+        for view_side in [-1.0, 1.0] {
+            for record in &records {
+                let distance = f32::mul_add(view_side, -record.transform.w_axis.z, VIEW_DISTANCE);
+                let base_depth = NEAR / distance;
+                let depth = (record.clip_depth_nudge * constants::RELATIVE_DEPTH_STEP)
+                    .mul_add(base_depth, base_depth);
+                if distance > VIEW_DISTANCE {
+                    assert!(
+                        depth < stock_depth,
+                        "opposite face must hide the rear row: {depth} >= {stock_depth}"
+                    );
+                } else {
+                    assert!(
+                        depth > stock_depth,
+                        "text must draw over its own face: {depth} <= {stock_depth}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

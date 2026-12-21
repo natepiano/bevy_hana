@@ -1,4 +1,3 @@
-#[cfg(test)]
 use bevy::math::Vec2;
 
 #[cfg(test)]
@@ -62,33 +61,55 @@ pub(crate) struct GlyphQuadExtents {
     source_bottom:         f32,
     source_top:            f32,
     pub(crate) uv_left:    f32,
-    pub(crate) uv_right:   f32,
+    pub(crate) rect_size:  Vec2,
     pub(crate) uv_top:     f32,
-    pub(crate) uv_bottom:  f32,
+    pub(crate) uv_size:    Vec2,
     pub(crate) clip_edges: u32,
 }
 
 impl GlyphQuadExtents {
-    fn new(left: f32, right: f32, bottom: f32, top: f32, padding_x: f32, padding_y: f32) -> Self {
-        let width = (right - left).max(f32::EPSILON);
-        let height = (top - bottom).max(f32::EPSILON);
-        let uv_padding_x = padding_x / width;
-        let uv_padding_y = padding_y / height;
-
+    fn new(glyph: GlyphInstance, scale: f32) -> Self {
+        let bounds = glyph.bounds();
+        let bounds_scale = glyph.bounds_scale();
+        let origin = glyph.origin();
+        let min = bounds.min.mul_add(bounds_scale, origin) * scale;
+        let max = bounds.max.mul_add(bounds_scale, origin) * scale;
+        let padding = Vec2::splat(GLYPH_PADDING_DESIGN_UNITS);
+        let margin = padding * bounds_scale.abs() * scale;
+        // Measure whole glyphs in font units. Rounded layout edges depend on the run origin.
+        let span = bounds.max - bounds.min;
+        let size = span + 2.0 * padding;
+        let (lower, rect_size, uv_min, uv_size) = if span.min_element() > 0.0 {
+            (
+                (bounds.min - padding).mul_add(bounds_scale, origin) * scale,
+                size * bounds_scale * scale,
+                -padding / span,
+                size / span,
+            )
+        } else {
+            let uv_padding = margin / (max - min).max(Vec2::splat(f32::EPSILON));
+            (
+                min - margin,
+                max + margin - (min - margin),
+                -uv_padding,
+                Vec2::ONE + 2.0 * uv_padding,
+            )
+        };
+        let upper = lower + rect_size;
         Self {
-            left:          left - padding_x,
-            right:         right + padding_x,
-            bottom:        bottom - padding_y,
-            top:           top + padding_y,
-            source_left:   left,
-            source_right:  right,
-            source_bottom: bottom,
-            source_top:    top,
-            uv_left:       -uv_padding_x,
-            uv_right:      1.0 + uv_padding_x,
-            uv_top:        -uv_padding_y,
-            uv_bottom:     1.0 + uv_padding_y,
-            clip_edges:    0,
+            left: lower.x,
+            right: upper.x,
+            bottom: lower.y,
+            top: upper.y,
+            source_left: min.x,
+            source_right: max.x,
+            source_bottom: min.y,
+            source_top: max.y,
+            uv_left: uv_min.x,
+            uv_top: uv_min.y,
+            rect_size,
+            uv_size,
+            clip_edges: 0,
         }
     }
 
@@ -116,6 +137,9 @@ impl GlyphQuadExtents {
         if self.top >= clip_top {
             self.clip_edges |= CLIP_TOP;
         }
+        if self.clip_edges == 0 {
+            return Some(self);
+        }
         self.left = self.left.max(clip_left);
         self.right = self.right.min(clip_right);
         self.bottom = self.bottom.max(clip_bottom);
@@ -127,9 +151,11 @@ impl GlyphQuadExtents {
             return None;
         }
         self.uv_left = (self.left - self.source_left) / width;
-        self.uv_right = (self.right - self.source_left) / width;
+        let uv_right = (self.right - self.source_left) / width;
         self.uv_top = (self.source_top - self.top) / height;
-        self.uv_bottom = (self.source_top - self.bottom) / height;
+        let uv_bottom = (self.source_top - self.bottom) / height;
+        self.rect_size = Vec2::new(self.right - self.left, self.top - self.bottom);
+        self.uv_size = Vec2::new(uv_right - self.uv_left, uv_bottom - self.uv_top);
         Some(self)
     }
 }
@@ -141,16 +167,7 @@ pub(crate) fn glyph_quad_extents(
     scale: f32,
     clip_rect: Option<[f32; 4]>,
 ) -> Option<GlyphQuadExtents> {
-    let bounds = glyph.bounds();
-    let bounds_scale = glyph.bounds_scale();
-    let origin = glyph.origin();
-    let left = bounds.min.x.mul_add(bounds_scale.x, origin.x) * scale;
-    let right = bounds.max.x.mul_add(bounds_scale.x, origin.x) * scale;
-    let bottom = bounds.min.y.mul_add(bounds_scale.y, origin.y) * scale;
-    let top = bounds.max.y.mul_add(bounds_scale.y, origin.y) * scale;
-    let padding_x = GLYPH_PADDING_DESIGN_UNITS * bounds_scale.x.abs() * scale;
-    let padding_y = GLYPH_PADDING_DESIGN_UNITS * bounds_scale.y.abs() * scale;
-    GlyphQuadExtents::new(left, right, bottom, top, padding_x, padding_y).clipped(clip_rect)
+    GlyphQuadExtents::new(glyph, scale).clipped(clip_rect)
 }
 
 #[cfg(test)]

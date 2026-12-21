@@ -753,13 +753,15 @@ impl DiegeticPanel {
                 return 1.0 / to_pts;
             }
         }
-        let viewport_points_height = self.height * self.layout_unit.to_points();
-        let world_height = self.world_height();
-        if viewport_points_height > 0.0 {
-            world_height / viewport_points_height
-        } else {
-            Unit::Points.meters_per_unit()
+        // Only an explicit world size changes the physical size of a point.
+        // A round trip through the panel height can change the glyph scale by one bit.
+        if self.world_width.is_some() || self.world_height.is_some() {
+            let viewport_points_height = self.height * self.layout_unit.to_points();
+            if viewport_points_height > 0.0 {
+                return self.world_height() / viewport_points_height;
+            }
         }
+        Unit::Points.meters_per_unit()
     }
 
     /// Font-to-layout conversion factor for this panel.
@@ -2201,6 +2203,29 @@ mod tests {
     use crate::cascade::Resolved;
     use crate::layout::LayoutTreeChange;
     use crate::layout::ShadowCasting;
+
+    #[test]
+    fn unscaled_world_text_keeps_the_same_point_size_in_metres_and_points() {
+        let direct = DiegeticPanel::world()
+            .size(0.189_653_32, 0.020_861_866)
+            .with_tree(test_tree("No cameras connected"))
+            .build()
+            .expect("direct label");
+        let published = DiegeticPanel::world()
+            .size(
+                crate::Pt(0.312 * Unit::Meters.to_points()),
+                crate::Pt(0.296 * Unit::Meters.to_points()),
+            )
+            .with_tree(test_tree("No cameras connected"))
+            .build()
+            .expect("published panel");
+        for panel in [direct, published] {
+            assert_eq!(
+                panel.points_to_world().to_bits(),
+                Unit::Points.meters_per_unit().to_bits()
+            );
+        }
+    }
 
     fn test_tree(text: &str) -> crate::LayoutTree {
         let mut builder = LayoutBuilder::new(100.0, 50.0);

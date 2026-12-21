@@ -110,6 +110,17 @@ pub(crate) fn path_render_record_relative_to_first_draw_order_index(
     record
 }
 
+/// Runs on a physical stock have zero nudge, even if their batch starts after command zero.
+fn text_run_record_for_batch(
+    record: PathRenderRecord,
+    first_draw_order_index: DrawOrderIndex,
+) -> PathRenderRecord {
+    let mut record =
+        path_render_record_relative_to_first_draw_order_index(record, first_draw_order_index);
+    record.clip_depth_nudge = record.clip_depth_nudge.max(0.0);
+    record
+}
+
 /// Dirty state for material-table row id changes in `PathRenderRecord`.
 #[derive(Debug, Default)]
 pub(crate) struct MaterialDirty {
@@ -346,11 +357,10 @@ impl TextRunBatch {
                     ..*record
                 }));
             run.range = start..self.path_records.len().to_u32();
-            self.run_records
-                .push(path_render_record_relative_to_first_draw_order_index(
-                    run.record,
-                    first_draw_order_index,
-                ));
+            self.run_records.push(text_run_record_for_batch(
+                run.record,
+                first_draw_order_index,
+            ));
         }
         self.geometry_dirty.mark();
         self.material_dirty.mark();
@@ -416,10 +426,7 @@ impl TextRunBatch {
                     path_records_changed = true;
                 }
             }
-            let batch_record = path_render_record_relative_to_first_draw_order_index(
-                record,
-                self.first_draw_order_index,
-            );
+            let batch_record = text_run_record_for_batch(record, self.first_draw_order_index);
             if self.run_records[position] != batch_record {
                 self.run_records[position] = batch_record;
                 self.material_dirty.mark();
@@ -503,10 +510,8 @@ impl TextRunBatch {
         let Some(position) = self.position_of(key) else {
             return;
         };
-        let batch_record = path_render_record_relative_to_first_draw_order_index(
-            record,
-            self.first_draw_order_index,
-        );
+        let batch_record = text_run_record_for_batch(record, self.first_draw_order_index);
+        self.runs[position].record = record;
         let current = self.run_records[position];
         if current == batch_record {
             return;
@@ -521,7 +526,6 @@ impl TextRunBatch {
         if placement_probe != current {
             self.placement_dirty.mark();
         }
-        self.runs[position].record = record;
         self.run_records[position] = batch_record;
     }
 

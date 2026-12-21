@@ -1814,15 +1814,9 @@ fn embedded_run_probe_from_font(font: &[u8], text: &str) -> GlyphRunProbe {
                 .expect("visible glyph should produce a quad");
             let quad = PathQuadRecord {
                 rect_min:           Vec2::new(extents.left, extents.bottom),
-                rect_size:          Vec2::new(
-                    extents.right - extents.left,
-                    extents.top - extents.bottom,
-                ),
+                rect_size:          extents.rect_size,
                 uv_min:             Vec2::new(extents.uv_left, extents.uv_top),
-                uv_size:            Vec2::new(
-                    extents.uv_right - extents.uv_left,
-                    extents.uv_bottom - extents.uv_top,
-                ),
+                uv_size:            extents.uv_size,
                 box_uv_min:         Vec2::ZERO,
                 box_uv_size:        Vec2::ONE,
                 packed_path_index:  0,
