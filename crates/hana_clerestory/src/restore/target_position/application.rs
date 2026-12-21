@@ -33,12 +33,12 @@ use super::strategy::FullscreenRestoreState;
 use super::strategy::MonitorScaleStrategy;
 use super::strategy::NativeFullscreenState;
 use super::strategy::WindowRestoreState;
-use super::target::FullscreenRestoreDeadline;
 use super::target::FullscreenRestoreProgress;
 #[cfg(test)]
 use super::target::SavedWindowPlacementDecision;
 use super::target::TargetPosition;
 use super::target::WindowSettleProgress;
+use super::target::WindowedMoveDeadline;
 use crate::Platform;
 use crate::WindowRevealDisposition;
 use crate::constants::FULLSCREEN_MONITOR_MOVE_TIMEOUT_SECS;
@@ -377,8 +377,8 @@ fn advance_fullscreen_state(
             (
                 SavedGeometryPlacementProgress::Waiting,
                 FullscreenRestoreProgress::Advancing(FullscreenRestoreState::WaitForWindowed {
-                    deadline: FullscreenRestoreDeadline::Awaiting(
-                        OperatingSystemWorkDeadline::new(FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS),
+                    deadline: OperatingSystemWorkDeadline::new(
+                        FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS,
                     ),
                 }),
             )
@@ -430,8 +430,8 @@ fn advance_fullscreen_state(
             (
                 SavedGeometryPlacementProgress::Waiting,
                 FullscreenRestoreProgress::Advancing(FullscreenRestoreState::WaitForTarget {
-                    deadline: FullscreenRestoreDeadline::Awaiting(
-                        OperatingSystemWorkDeadline::new(FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS),
+                    deadline: OperatingSystemWorkDeadline::new(
+                        FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS,
                     ),
                 }),
             )
@@ -461,7 +461,7 @@ fn advance_windowed_monitor_move(
     target_position: &TargetPosition,
     window: &mut Window,
     current_monitor: Option<&CurrentMonitor>,
-    mut deadline: FullscreenRestoreDeadline,
+    mut deadline: WindowedMoveDeadline,
     delta: Duration,
 ) -> (SavedGeometryPlacementProgress, FullscreenRestoreProgress) {
     let progress = advance_move_windowed_to_target(
@@ -486,14 +486,14 @@ fn advance_windowed_monitor_move(
 fn advance_native_windowed_wait(
     entity: Entity,
     native_fullscreen: NativeFullscreenState,
-    mut deadline: FullscreenRestoreDeadline,
+    mut deadline: OperatingSystemWorkDeadline,
     delta: Duration,
 ) -> (SavedGeometryPlacementProgress, FullscreenRestoreProgress) {
     if native_fullscreen == NativeFullscreenState::Windowed {
         return (
             SavedGeometryPlacementProgress::Waiting,
             FullscreenRestoreProgress::Advancing(FullscreenRestoreState::MoveWindowedToTarget {
-                deadline: FullscreenRestoreDeadline::NotRequested,
+                deadline: WindowedMoveDeadline::NotRequested,
             }),
         );
     }
@@ -532,9 +532,7 @@ fn apply_mode_step(
     (
         SavedGeometryPlacementProgress::Waiting,
         FullscreenRestoreProgress::Advancing(FullscreenRestoreState::WaitForBorderlessTarget {
-            deadline: FullscreenRestoreDeadline::Awaiting(OperatingSystemWorkDeadline::new(
-                FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS,
-            )),
+            deadline: OperatingSystemWorkDeadline::new(FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS),
         }),
     )
 }
@@ -544,7 +542,7 @@ fn advance_borderless_target_wait(
     target_position: &TargetPosition,
     window: &Window,
     current_monitor: Option<&CurrentMonitor>,
-    mut deadline: FullscreenRestoreDeadline,
+    mut deadline: OperatingSystemWorkDeadline,
     delta: Duration,
 ) -> (SavedGeometryPlacementProgress, FullscreenRestoreProgress) {
     let arrived = current_monitor
@@ -577,10 +575,7 @@ fn advance_borderless_target_wait(
     )
 }
 
-fn fullscreen_wait_expired(deadline: &mut FullscreenRestoreDeadline, delta: Duration) -> bool {
-    let FullscreenRestoreDeadline::Awaiting(deadline) = deadline else {
-        return false;
-    };
+fn fullscreen_wait_expired(deadline: &mut OperatingSystemWorkDeadline, delta: Duration) -> bool {
     matches!(
         deadline.advance(delta),
         OperatingSystemWorkDeadlineStatus::Expired
@@ -592,7 +587,7 @@ fn advance_fullscreen_target_wait(
     monitor_index: CurrentMonitorIndex,
     current_monitor: Option<&CurrentMonitor>,
     native_fullscreen: NativeFullscreenState,
-    deadline: &mut FullscreenRestoreDeadline,
+    deadline: &mut OperatingSystemWorkDeadline,
     delta: Duration,
 ) -> (SavedGeometryPlacementProgress, FullscreenRestoreProgress) {
     let target_monitor_reached = current_monitor
@@ -633,7 +628,7 @@ fn advance_move_windowed_to_target(
     physical_position: ExpectedPhysicalPosition,
     window: &mut Window,
     current_monitor: Option<&CurrentMonitor>,
-    move_deadline: &mut FullscreenRestoreDeadline,
+    move_deadline: &mut WindowedMoveDeadline,
     delta: Duration,
 ) -> SavedGeometryPlacementProgress {
     let target_monitor_reached = current_monitor
@@ -661,16 +656,13 @@ fn advance_move_windowed_to_target(
         monitor_index
     );
     window.position = move_position;
-    let FullscreenRestoreDeadline::Awaiting(deadline) = move_deadline else {
-        *move_deadline = FullscreenRestoreDeadline::Awaiting(OperatingSystemWorkDeadline::new(
+    let WindowedMoveDeadline::Awaiting(deadline) = move_deadline else {
+        *move_deadline = WindowedMoveDeadline::Awaiting(OperatingSystemWorkDeadline::new(
             FULLSCREEN_MONITOR_MOVE_TIMEOUT_SECS,
         ));
         return SavedGeometryPlacementProgress::Waiting;
     };
-    if matches!(
-        deadline.advance(delta),
-        OperatingSystemWorkDeadlineStatus::Expired
-    ) {
+    if fullscreen_wait_expired(deadline, delta) {
         warn!(
             "The windowed window did not reach monitor {} within \
              {FULLSCREEN_MONITOR_MOVE_TIMEOUT_SECS}s (it is on monitor {:?}). Applying the saved \
@@ -1527,48 +1519,57 @@ mod tests {
     #[test]
     fn unresolved_native_state_wait_fails_at_its_deadline() {
         let fallback = current_monitor(FALLBACK_MONITOR_INDEX, 2.0);
-        let mut target = borderless_target();
-        target.saved_window_mode = SavedWindowMode::Fullscreen {
+        let native = SavedWindowMode::Fullscreen {
             video_mode: SavedFullscreenVideoMode::Current,
         };
-        target.fullscreen_restore_progress =
-            FullscreenRestoreProgress::Advancing(FullscreenRestoreState::LeaveFullscreen);
-        let mut window = Window::default();
-        advance(
-            &mut target,
-            &mut window,
-            &fallback,
-            NativeFullscreenState::Fullscreen,
-        );
-
-        let role = crate::persistence::primary_window_role().expect("primary role");
-        let preparation = WindowRestoreAttempt::for_test(role);
-        let progress = restore_window(
-            Entity::from_bits(1),
-            &preparation,
-            &mut target,
-            &mut window,
-            &ObservedScaleInputs::default(),
-            Platform::MacOs,
-            true,
-            Some(&fallback),
-            NativeFullscreenState::Fullscreen,
-            Duration::from_secs_f32(FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS),
-        );
-        assert!(matches!(progress, SavedGeometryPlacementProgress::Failed));
-        assert!(matches!(
-            target.fullscreen_restore_progress,
-            FullscreenRestoreProgress::Failed
-        ));
-        assert!(matches!(
+        for (mode, step) in [
+            (native.clone(), FullscreenRestoreState::LeaveFullscreen),
+            (native, FullscreenRestoreState::ActivateWindow),
+            (
+                SavedWindowMode::BorderlessFullscreen,
+                FullscreenRestoreState::ApplyMode,
+            ),
+        ] {
+            let mut target = borderless_target();
+            target.saved_window_mode = mode;
+            target.fullscreen_restore_progress = FullscreenRestoreProgress::Advancing(step);
+            let mut window = Window::default();
             advance(
                 &mut target,
                 &mut window,
                 &fallback,
-                NativeFullscreenState::Fullscreen
-            ),
-            SavedGeometryPlacementProgress::Failed
-        ));
+                NativeFullscreenState::Fullscreen,
+            );
+
+            let role = crate::persistence::primary_window_role().expect("primary role");
+            let preparation = WindowRestoreAttempt::for_test(role);
+            let progress = restore_window(
+                Entity::from_bits(1),
+                &preparation,
+                &mut target,
+                &mut window,
+                &ObservedScaleInputs::default(),
+                Platform::MacOs,
+                true,
+                Some(&fallback),
+                NativeFullscreenState::Fullscreen,
+                Duration::from_secs_f32(FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS),
+            );
+            assert!(matches!(progress, SavedGeometryPlacementProgress::Failed));
+            assert!(matches!(
+                target.fullscreen_restore_progress,
+                FullscreenRestoreProgress::Failed
+            ));
+            assert!(matches!(
+                advance(
+                    &mut target,
+                    &mut window,
+                    &fallback,
+                    NativeFullscreenState::Fullscreen
+                ),
+                SavedGeometryPlacementProgress::Failed
+            ));
+        }
     }
 
     /// A move the compositor never performs must not hold the window hidden forever.
@@ -1584,7 +1585,7 @@ mod tests {
         let mut target = borderless_target();
         target.fullscreen_restore_progress =
             FullscreenRestoreProgress::Advancing(FullscreenRestoreState::MoveWindowedToTarget {
-                deadline: FullscreenRestoreDeadline::Awaiting(OperatingSystemWorkDeadline::new(
+                deadline: WindowedMoveDeadline::Awaiting(OperatingSystemWorkDeadline::new(
                     FULLSCREEN_MONITOR_MOVE_TIMEOUT_SECS,
                 )),
             });
@@ -1659,7 +1660,7 @@ mod tests {
         let mut target = borderless_target();
         target.fullscreen_restore_progress =
             FullscreenRestoreProgress::Advancing(FullscreenRestoreState::MoveWindowedToTarget {
-                deadline: FullscreenRestoreDeadline::NotRequested,
+                deadline: WindowedMoveDeadline::NotRequested,
             });
         let mut window = Window::default();
         let Ok(role) = crate::persistence::primary_window_role() else {
@@ -1687,7 +1688,7 @@ mod tests {
         assert!(matches!(
             &target.fullscreen_restore_progress,
             FullscreenRestoreProgress::Advancing(FullscreenRestoreState::MoveWindowedToTarget {
-                deadline: FullscreenRestoreDeadline::Awaiting(_),
+                deadline: WindowedMoveDeadline::Awaiting(_),
             })
         ));
 

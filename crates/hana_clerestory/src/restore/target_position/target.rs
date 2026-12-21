@@ -312,12 +312,12 @@ pub(crate) enum FullscreenRestoreProgress {
     Failed,
 }
 
-/// Deadline for one fullscreen restore step that waits on the operating system.
+/// The move to the target monitor starts its clock on the first request.
 #[derive(Clone, Debug, PartialEq, Eq, Reflect)]
-pub(crate) enum FullscreenRestoreDeadline {
+pub(crate) enum WindowedMoveDeadline {
     /// The windowed monitor move has not been requested yet.
     NotRequested,
-    /// The current native state or monitor move must arrive before this expires.
+    /// The window must reach the target monitor before this deadline.
     Awaiting(OperatingSystemWorkDeadline),
 }
 
