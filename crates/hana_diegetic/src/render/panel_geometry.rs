@@ -11,11 +11,13 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use bevy::asset::RenderAssetUsages;
 use bevy::asset::load_internal_asset;
 use bevy::camera::NormalizedRenderTarget;
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
+use bevy::mesh::Indices;
 use bevy::picking::Pickable;
 use bevy::picking::mesh_picking::ray_cast::RayCastBackfaces;
 use bevy::prelude::AlphaMode;
@@ -39,7 +41,6 @@ use bevy::prelude::Or;
 use bevy::prelude::Plugin;
 use bevy::prelude::PostUpdate;
 use bevy::prelude::Query;
-use bevy::prelude::Rectangle;
 use bevy::prelude::RemovedComponents;
 use bevy::prelude::Res;
 use bevy::prelude::ResMut;
@@ -55,6 +56,7 @@ use bevy::prelude::With;
 use bevy::prelude::Without;
 use bevy::prelude::World;
 use bevy::prelude::default;
+use bevy::render::render_resource::PrimitiveTopology;
 
 use super::CommandIndex;
 use super::ElementIndex;
@@ -177,11 +179,32 @@ struct InteractionMeshAssets {
     material: Handle<StandardMaterial>,
 }
 
+// A centre ray can miss both triangles on a shared diagonal. Keep it inside one triangle.
+fn interaction_mesh() -> Mesh {
+    let positions: Vec<[f32; 3]> = vec![
+        [-0.5, -0.5, 0.0],
+        [0.0, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ];
+    let uvs = positions
+        .iter()
+        .map(|&[x, y, _]| [x + 0.5, 0.5 - y])
+        .collect::<Vec<_>>();
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_indices(Indices::U32(vec![0, 1, 4, 1, 3, 4, 1, 2, 3]))
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 5])
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+}
+
 impl FromWorld for InteractionMeshAssets {
     fn from_world(world: &mut World) -> Self {
-        let mesh = world
-            .resource_mut::<Assets<Mesh>>()
-            .add(Rectangle::new(1.0, 1.0));
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(interaction_mesh());
         let material = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(StandardMaterial {
@@ -1593,6 +1616,44 @@ mod tests {
 
     /// Logical viewport size seeded into every captured test camera.
     const RAY_VIEWPORT_SIZE: Vec2 = Vec2::new(800.0, 600.0);
+
+    #[test]
+    fn centre_rays_hit_a_turned_panel() {
+        use bevy::math::Affine3A;
+        use bevy::math::Dir3;
+        use bevy::picking::mesh_picking::ray_cast::Backfaces;
+        use bevy::picking::mesh_picking::ray_cast::ray_mesh_intersection;
+        use bevy::prelude::Ray3d;
+
+        let mesh = interaction_mesh();
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(bevy::mesh::VertexAttributeValues::as_float3)
+            .expect("panel vertices");
+        let indices = mesh
+            .indices()
+            .expect("panel triangles")
+            .iter()
+            .collect::<Vec<_>>();
+        let panel = Affine3A::from_mat3(Mat3::from_cols(Vec3::NEG_Z, Vec3::Y, Vec3::X));
+        for origin in [
+            Vec3::new(5.0, 3.0, -2.0),
+            Vec3::new(0.4, -0.1, 0.2),
+            Vec3::X,
+        ] {
+            let ray = Ray3d::new(origin, Dir3::new(-origin).expect("camera faces the origin"));
+            let hit = ray_mesh_intersection(
+                ray,
+                &panel,
+                positions,
+                None,
+                Some(&indices),
+                None,
+                Backfaces::Include,
+            );
+            assert!(hit.is_some(), "centre ray from {origin:?} missed the panel");
+        }
+    }
 
     #[test]
     fn panel_layer_sync_leaves_an_unowned_pick_mesh_alone() {
