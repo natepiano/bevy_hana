@@ -41,12 +41,18 @@
               avoided so the Rust results match the shader's operation order exactly"
 )]
 
+use std::fmt::Write;
+
 use bevy::math::Vec2;
 use bevy::math::Vec4;
+use hana_kana::ToF32;
+use hana_kana::ToUsize;
 
 use super::outline;
 use super::outline::Contour;
 use super::outline::Glyph;
+use crate::LucideIcon;
+use crate::LucideIcon as Icon;
 use crate::render::BandRecord;
 use crate::render::Bounds;
 use crate::render::ContourRole;
@@ -58,12 +64,21 @@ use crate::render::PathQuadRecord;
 use crate::render::QuadraticSegment;
 use crate::render::TextFitMode;
 use crate::text;
+use crate::text::FontId;
 use crate::text::slug::runtime;
 use crate::text::slug::runtime::FontKey;
 use crate::text::slug::runtime::GlyphInstance;
 use crate::text::slug::runtime::GlyphKey;
 
 type TestResult = Result<(), &'static str>;
+
+const ICON_FONT: &[u8] = include_bytes!("../../../../assets/fonts/lucide.ttf");
+const ICON_DISTANCE_TOLERANCE: f32 = 0.001;
+const ICON_BOUNDARY_OFFSET: f32 = 0.001;
+const BOUNDARY_STRIDE: usize = 37;
+const SIZE_STRIDE: usize = 17;
+const ICON_LAYOUT_SIZE: f32 = 0.05;
+const ICON_BOX_SIZE: f32 = 12.0;
 
 const ROOT_EPSILON: f32 = 0.000_01;
 const EDGE_FILTER_WIDTH: f32 = 1.2;
@@ -99,11 +114,18 @@ const CORNER_WING_MAX_REACH: f32 = 1.5;
 
 // ---- shader-math debugging model -------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DistanceWalk {
+    FullWindow,
+    CentreBands,
+}
+
 struct Probe {
     record:           PackedPathRecord,
     curves:           Vec<CurveRecord>,
     bands:            Vec<BandRecord>,
     neighbor_witness: NeighborWitness,
+    distance_walk:    DistanceWalk,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -153,6 +175,9 @@ impl Probe {
         let mut winding = (0, 0);
         for offset in 0..band.count {
             let curve = self.curves[(band.start + offset) as usize];
+            if curve.bounds.z < point.x {
+                break;
+            }
             let value = curve_winding(curve, point);
             if curve.fade_exponent > 0.0 || curve.island_extent_xy != 0 {
                 winding.1 += value;
@@ -231,42 +256,87 @@ impl Probe {
         (false, false)
     }
 
-    /// `along_y_coverage_terms` + `nearest_along_x_curve` fused: per-lane
-    /// winding, dilation-adjusted distance to the lane's nearest silhouette,
-    /// and the winning dilation/exponent (mirrors the shader's
-    /// `CoverageTerms`).
     fn coverage_terms(
         &self,
         point: Vec2,
         scan_width_sq: f32,
         hairline_target: f32,
     ) -> CoverageTerms {
-        let include_winding = !self.outside_bounds(point);
-        let mut terms = CoverageTerms::default();
+        self.band_walk_terms(point, scan_width_sq, hairline_target, self.distance_walk)
+    }
 
-        let hband =
-            &self.bands[(self.record.band_range.x + self.along_y_band_index(point)) as usize];
-        for offset in 0..hband.count {
-            let curve = self.curves[(hband.start + offset) as usize];
-            if include_winding {
-                let value = curve_winding(curve, point);
-                if curve.fade_exponent > 0.0 || curve.island_extent_xy != 0 {
-                    terms.faded.winding += value;
-                } else {
-                    terms.exempt.winding += value;
+    fn band_walk_terms(
+        &self,
+        point: Vec2,
+        scan_width_sq: f32,
+        hairline_target: f32,
+        walk: DistanceWalk,
+    ) -> CoverageTerms {
+        let mut terms = CoverageTerms::default();
+        let include_winding = !self.outside_bounds(point);
+        let full_window =
+            walk == DistanceWalk::FullWindow && self.record.minimum_feature_size == 0.0;
+        let centre = self.along_y_band_index(point);
+        let scan_width = scan_width_sq.sqrt();
+        let lower_y = point.y - scan_width;
+        let (first, last) = if full_window {
+            (
+                self.along_y_band_index(Vec2::new(point.x, lower_y)),
+                self.along_y_band_index(point + Vec2::Y * scan_width),
+            )
+        } else {
+            (centre, centre)
+        };
+        let count = if full_window { last - first + 1 } else { 2 };
+        for step_index in 0..count {
+            let along_x = !full_window && step_index == 1;
+            let mut index = centre;
+            if full_window && step_index > 0 {
+                index = first + step_index - 1;
+                if index >= centre {
+                    index += 1;
                 }
             }
-            if curve_bounds_distance_sq(point, curve) <= scan_width_sq {
-                accumulate_nearest(&mut terms, point, curve, hairline_target);
-            }
-        }
-
-        let vband =
-            &self.bands[(self.record.band_range.z + self.along_x_band_index(point)) as usize];
-        for offset in 0..vband.count {
-            let curve = self.curves[(vband.start + offset) as usize];
-            if curve_bounds_distance_sq(point, curve) <= scan_width_sq {
-                accumulate_nearest(&mut terms, point, curve, hairline_target);
+            let band_index = if along_x {
+                self.record.band_range.z + self.along_x_band_index(point)
+            } else {
+                self.record.band_range.x + index
+            };
+            let band = &self.bands[band_index as usize];
+            for offset in 0..band.count {
+                let curve = self.curves[(band.start + offset) as usize];
+                if along_x {
+                    if curve.bounds.w < lower_y {
+                        break;
+                    }
+                    if walk == DistanceWalk::CentreBands
+                        && curve.bounds.w - curve.bounds.y <= curve.bounds.z - curve.bounds.x
+                    {
+                        continue;
+                    }
+                } else if curve.bounds.z < point.x - scan_width {
+                    break;
+                }
+                if step_index == 0 && include_winding {
+                    let winding = curve_winding(curve, point);
+                    if curve.fade_exponent > 0.0 || curve.island_extent_xy != 0 {
+                        terms.faded.winding += winding;
+                    } else {
+                        terms.exempt.winding += winding;
+                    }
+                }
+                if full_window && step_index > 0 {
+                    let owner_y = curve.bounds.y.max(lower_y);
+                    let owner = self
+                        .along_y_band_index(Vec2::new(point.x, owner_y))
+                        .min(last);
+                    if owner != index {
+                        continue;
+                    }
+                }
+                if curve_bounds_distance_sq(point, curve) <= scan_width_sq {
+                    accumulate_nearest(&mut terms, point, curve, hairline_target);
+                }
             }
         }
         terms
@@ -281,8 +351,31 @@ impl Probe {
         scan_width_sq: f32,
         hairline_target: f32,
     ) -> SignedDistanceSample {
+        self.sample_with_walk(point, scan_width_sq, hairline_target, self.distance_walk)
+    }
+
+    fn make_text_sampler(
+        &self,
+        scan_width_sq: f32,
+        floor_strength: f32,
+    ) -> impl Fn(Vec2) -> SignedDistanceSample + '_ {
+        let walk = if floor_strength > 0.0 || self.record.minimum_feature_size > 0.0 {
+            self.distance_walk
+        } else {
+            DistanceWalk::CentreBands
+        };
+        move |point| self.sample_with_walk(point, scan_width_sq, 0.0, walk)
+    }
+
+    fn sample_with_walk(
+        &self,
+        point: Vec2,
+        scan_width_sq: f32,
+        hairline_target: f32,
+        walk: DistanceWalk,
+    ) -> SignedDistanceSample {
         let scan_width = scan_width_sq.sqrt();
-        let terms = self.coverage_terms(point, scan_width_sq, hairline_target);
+        let terms = self.band_walk_terms(point, scan_width_sq, hairline_target, walk);
         let union_terms = union_lane(&terms);
         let no_outside = self.lanes_no_outside_neighbor(&terms, &union_terms, point, scan_width);
         SignedDistanceSample {
@@ -304,6 +397,26 @@ impl Probe {
             .sd
     }
 
+    fn distance_terms(
+        &self,
+        point: Vec2,
+        pixel: Vec2,
+        scan_width_sq: f32,
+        hairline_target: f32,
+    ) -> CoverageTerms {
+        let strength = text_small_size_strength(
+            self.record.text_em_size,
+            Vec2::X * pixel.x,
+            Vec2::Y * pixel.y,
+        );
+        let walk = if strength > 0.0 {
+            self.distance_walk
+        } else {
+            DistanceWalk::CentreBands
+        };
+        self.band_walk_terms(point, scan_width_sq, hairline_target, walk)
+    }
+
     /// Verbatim port of `sample_terms` + `distance_terms_coverage` (the Off/Supersample path):
     /// inside-POSITIVE smoothstep ramps with per-curve dilation, combined as
     /// mix(exempt, union, fade factor) — at factor 1 the path renders as the
@@ -319,7 +432,7 @@ impl Probe {
         let edge_width = (pixel.x.max(pixel.y) * EDGE_FILTER_WIDTH).max(ROOT_EPSILON);
         let scan_width = edge_width + dilation_max;
         let scan_width_sq = scan_width * scan_width;
-        let terms = self.coverage_terms(point, scan_width_sq, hairline_target);
+        let terms = self.distance_terms(point, pixel, scan_width_sq, hairline_target);
         let union_terms = union_lane(&terms);
         let no_outside = self.lanes_no_outside_neighbor(&terms, &union_terms, point, edge_width);
 
@@ -361,16 +474,17 @@ impl Probe {
         let edge_width = (pixel.x.max(pixel.y) * EDGE_FILTER_WIDTH).max(ROOT_EPSILON);
         let scan_width_sq = edge_width.powi(2);
 
-        // Model fwidth(signed_distance) with forward differences across the
-        // 2x2 quad, floored by the nearest curve's analytic gradient.
-        let center = self.signed_distance_sample(point, scan_width_sq, 0.0);
-        let differences = (self.signed_distance(point + dx, scan_width_sq, 0.0) - center.sd).abs()
-            + (self.signed_distance(point + dy, scan_width_sq, 0.0) - center.sd).abs();
         let floor_strength = if analytic_floor {
             text_small_size_strength(em_size, dx, dy)
         } else {
             0.0
         };
+        // Model fwidth(signed_distance) with forward differences across the
+        // 2x2 quad, floored by the nearest curve's analytic gradient.
+        let sample_at = self.make_text_sampler(scan_width_sq, floor_strength);
+        let center = sample_at(point);
+        let differences = (sample_at(point + dx).sd - center.sd).abs()
+            + (sample_at(point + dy).sd - center.sd).abs();
         let analytic = Vec2::new(
             analytic_band(center.exempt_normal, dx, dy),
             analytic_band(center.union_normal, dx, dy),
@@ -395,7 +509,7 @@ impl Probe {
             (-0.375, -0.125),
             (0.125, -0.375),
         ] {
-            let sample = self.signed_distance_sample(point + a * dx + b * dy, scan_width_sq, 0.0);
+            let sample = sample_at(point + a * dx + b * dy);
             sum += lanes_band_coverage(&sample, band, axis_pixels_per_em, self.record.has_island);
         }
         (single, sum * 0.25)
@@ -477,7 +591,8 @@ impl Probe {
         );
         let edge_width = (pixel.x.max(pixel.y) * EDGE_FILTER_WIDTH).max(ROOT_EPSILON);
         let scan_width_sq = edge_width.powi(2);
-        let center = self.signed_distance_sample(point, scan_width_sq, 0.0);
+        let sample_at = self.make_text_sampler(scan_width_sq, floor_strength);
+        let center = sample_at(point);
 
         let major_is_x = dx.length() >= dy.length();
         let (major, minor, major_len, minor_len) = if major_is_x {
@@ -501,10 +616,10 @@ impl Probe {
         let major_x_scale = if major_is_x { 1.0 / 3.0 } else { 1.0 };
         let minor_x_scale = if major_is_x { 1.0 } else { 1.0 / 3.0 };
         // sd is 1-Lipschitz, so |Δsd| over a step can't exceed the step length.
-        let d_major = (self.signed_distance(point + major, scan_width_sq, 0.0) - center.sd)
+        let d_major = (sample_at(point + major).sd - center.sd)
             .abs()
             .min(Vec2::splat(major_len));
-        let d_minor = (self.signed_distance(point + minor, scan_width_sq, 0.0) - center.sd)
+        let d_minor = (sample_at(point + minor).sd - center.sd)
             .abs()
             .min(Vec2::splat(minor_len));
         let differences = d_minor * minor_x_scale + d_major * major_x_scale / n as f32;
@@ -542,7 +657,7 @@ impl Probe {
         for i in 0..n {
             let s = (i as f32 + 0.5) / n as f32 - 0.5;
             if cross_strength <= 0.0 {
-                let sample = self.signed_distance_sample(point + s * major, scan_width_sq, 0.0);
+                let sample = sample_at(point + s * major);
                 sum += lanes_band_coverage(
                     &sample,
                     single_band,
@@ -554,8 +669,7 @@ impl Probe {
             let mut single_coverage = 0.0;
             let mut cross_coverage = 0.0;
             for cross in [-1.0_f32 / 3.0, 0.0, 1.0 / 3.0] {
-                let sample =
-                    self.signed_distance_sample(point + s * major + cross * dx, scan_width_sq, 0.0);
+                let sample = sample_at(point + s * major + cross * dx);
                 cross_coverage += lanes_band_coverage(
                     &sample,
                     per_band,
@@ -1110,6 +1224,7 @@ fn build() -> (Probe, GroundTruth) {
         curves:           packed.curves().to_vec(),
         bands:            packed.bands().to_vec(),
         neighbor_witness: NeighborWitness::NearestCurve,
+        distance_walk:    DistanceWalk::FullWindow,
     };
     let gt = GroundTruth { segments };
     (probe, gt)
@@ -1365,7 +1480,8 @@ fn shader_mirror_matches_wesl() {
     const SHADER: &str = include_str!("../../../render/analytic_paths/analytic_path.wesl");
     // The edge-on fade scales glyph coverage after the mirrored math. The
     // probe models a face-on view, where that fade is 1.
-    const EXPECTED_SHADER_FNV1A: u64 = 0x2775_2db2_66ea_a452;
+    // Probe mirrors the full Y window and the two centre bands for tiny text.
+    const EXPECTED_SHADER_FNV1A: u64 = 0xcf6f_a04b_daf4_23a5;
     let actual = fnv1a_64(SHADER.as_bytes());
     assert_eq!(
         actual,
@@ -1425,6 +1541,12 @@ fn rectangle_probe_with_fade(
     minimum_feature_size: f32,
     fade_exponent: f32,
 ) -> Probe {
+    let contour = rectangle_contour(Vec2::ZERO, size, minimum_feature_size, fade_exponent);
+    build_contour_probe(size, band_count, contour)
+}
+
+fn build_contour_probe(size: Vec2, band_count: usize, contour: Contour) -> Probe {
+    let minimum_feature_size = contour.minimum_feature_size;
     let glyph = Glyph {
         character: '-',
         id:        0,
@@ -1432,12 +1554,7 @@ fn rectangle_probe_with_fade(
             min: Vec2::ZERO,
             max: size,
         },
-        contours:  vec![rectangle_contour(
-            Vec2::ZERO,
-            size,
-            minimum_feature_size,
-            fade_exponent,
-        )],
+        contours:  vec![contour],
     };
     let packed = super::build_packed_glyph(glyph, band_count);
     let band_count = (packed.bands().len() / 2) as u32;
@@ -1453,6 +1570,7 @@ fn rectangle_probe_with_fade(
         curves:           packed.curves().to_vec(),
         bands:            packed.bands().to_vec(),
         neighbor_witness: NeighborWitness::NearestCurve,
+        distance_walk:    DistanceWalk::FullWindow,
     }
 }
 
@@ -1477,6 +1595,7 @@ fn embedded_h_probe() -> Probe {
         curves:           packed.curves().to_vec(),
         bands:            packed.bands().to_vec(),
         neighbor_witness: NeighborWitness::NearestCurve,
+        distance_walk:    DistanceWalk::FullWindow,
     }
 }
 
@@ -1761,6 +1880,304 @@ fn six_pixel_eights_keep_both_counter_pixels_light_at_column_edges() {
     assert!(failures.is_empty(), "paired counter failures: {failures:?}");
 }
 
+#[test]
+fn icon_distance_window_keeps_the_nearest_curve_across_a_band_boundary() -> TestResult {
+    let (camera, _) = build_icon_probes(LucideIcon::Camera)?;
+    // The upper window limit rounds below the band of the edge at y = 5.
+    let rounded = build_contour_probe(
+        Vec2::splat(30.0),
+        DEFAULT_BAND_COUNT,
+        rectangle_contour(Vec2::new(0.0, 5.0), Vec2::new(30.0, 25.0), 0.0, 0.0),
+    );
+    for (probe, point, radius) in [
+        (&camera.probe, Vec2::new(546.875_1, 484.375), 37.5_f32),
+        (&camera.probe, Vec2::new(546.875_6, 484.374_88), 37.5),
+        (&rounded, Vec2::new(15.0, -13.750_001), 18.75),
+    ] {
+        let reference = probe.curves.iter().fold(f32::INFINITY, |nearest, curve| {
+            nearest.min(curve_distance(point, *curve).0)
+        });
+        let terms = probe.coverage_terms(point, radius.powi(2), 0.0);
+        assert_eq!(
+            terms.exempt.adjusted,
+            reference.sqrt(),
+            "distance window must retain the nearest curve at {point:?}",
+        );
+    }
+
+    // Both Plus edges are 10 units away. Only the vertical edge gives
+    // the true ink area for this wide pixel.
+    let (plus, _) = build_icon_probes(LucideIcon::Plus)?;
+    let coverage = plus.probe.aniso_shader_fix_with_floor(
+        Vec2::splat(551.0),
+        Vec2::X * 30.0,
+        Vec2::Y * 20.0,
+        MAX_ANISO_SAMPLES_TEXT,
+        plus.probe.record.text_em_size,
+        true,
+    );
+    let pixel_ink_share = 5.0 / 30.0;
+    assert!(
+        (coverage - pixel_ink_share).abs() <= ICON_DISTANCE_TOLERANCE,
+        "the tie must keep the edge of the centre band, got coverage {coverage}",
+    );
+    Ok(())
+}
+
+fn build_icon_probes(icon: crate::LucideIcon) -> Result<(PositionedProbe, Probe), &'static str> {
+    let (text, _) = crate::Icon::new(icon).resolved_text_for_box(FontId(1), ICON_BOX_SIZE);
+    let mut run = embedded_run_probe_from_font(ICON_FONT, &text);
+    let mut glyph = run.glyphs.pop().ok_or("missing icon")?;
+    // old_x_bands_probe keeps DistanceWalk::CentreBands and its vertical X edges.
+    glyph.old_x_bands_probe.record = glyph.probe.record;
+    glyph.old_x_bands_probe.neighbor_witness = glyph.probe.neighbor_witness;
+
+    // One band per axis gives each band every curve in the packer's sort order.
+    let face = ttf_parser::Face::parse(ICON_FONT, 0).map_err(|_| "invalid Lucide font")?;
+    let character = text.chars().next().ok_or("empty icon text")?;
+    let id = face.glyph_index(character).ok_or("missing Lucide glyph")?;
+    let outline = outline::load_glyph_from_face(&face, id, character)
+        .map_err(|_| "missing Lucide outline")?;
+    let packed = super::build_packed_glyph(outline, 1);
+    let reference = Probe {
+        record:           PackedPathRecord {
+            band_range: bevy::math::UVec4::new(0, 1, 1, 1),
+            ..glyph.probe.record
+        },
+        curves:           packed.curves().to_vec(),
+        bands:            packed.bands().to_vec(),
+        neighbor_witness: glyph.probe.neighbor_witness,
+        distance_walk:    DistanceWalk::FullWindow,
+    };
+    Ok((glyph, reference))
+}
+
+#[derive(Debug)]
+struct IconDistanceLoss {
+    icon:            crate::LucideIcon,
+    point:           Vec2,
+    pixels_per_em:   f32,
+    axis_ratio:      Vec2,
+    nearest:         f32,
+    found:           f32,
+    error_px:        f32,
+    coverage_change: f32,
+}
+
+enum IconDistanceResult {
+    OutsideWindow,
+    Matched,
+    Lost(IconDistanceLoss),
+}
+
+fn find_icon_distance_loss(
+    icon: crate::LucideIcon,
+    probe: &Probe,
+    reference: &Probe,
+    point: Vec2,
+    pixels_per_em: f32,
+    axis_ratio: Vec2,
+) -> IconDistanceResult {
+    let em = probe.record.text_em_size;
+    let units_per_pixel = em / pixels_per_em;
+    let radius = units_per_pixel * EDGE_FILTER_WIDTH;
+    let radius_sq = radius * radius;
+    let mut nearest_sq = f32::INFINITY;
+    for curve in &reference.curves[..reference.bands[0].count.to_usize()] {
+        if curve_bounds_distance_sq(point, *curve) <= nearest_sq.min(radius_sq) {
+            nearest_sq = nearest_sq.min(curve_distance(point, *curve).0);
+        }
+    }
+    if nearest_sq > radius_sq {
+        return IconDistanceResult::OutsideWindow;
+    }
+    let nearest = nearest_sq.sqrt();
+    let found = union_lane(&probe.coverage_terms(point, radius_sq, 0.0)).adjusted;
+    // Ignore rounding within 0.001 font units at Lucide's 1000 units per em.
+    if found <= nearest + ICON_DISTANCE_TOLERANCE {
+        return IconDistanceResult::Matched;
+    }
+    let dx = Vec2::X * units_per_pixel * axis_ratio.x;
+    let dy = Vec2::Y * units_per_pixel * axis_ratio.y;
+    let coverage = |path: &Probe| {
+        path.aniso_shader_fix_with_floor(point, dx, dy, MAX_ANISO_SAMPLES_TEXT, em, true)
+    };
+    // The shader saturates a missing distance at the search radius.
+    IconDistanceResult::Lost(IconDistanceLoss {
+        icon,
+        point,
+        pixels_per_em,
+        axis_ratio,
+        nearest,
+        found,
+        error_px: (found.min(radius) - nearest) / units_per_pixel,
+        coverage_change: (coverage(probe) - coverage(reference)).abs(),
+    })
+}
+
+fn sweep_icon(icon: crate::LucideIcon, report: &mut String) -> Result<usize, &'static str> {
+    let (glyph, reference) = build_icon_probes(icon)?;
+    let probe = &glyph.probe;
+    let em = probe.record.text_em_size;
+    let mut losses = Vec::new();
+    let mut tiny_losses = Vec::new();
+    // A curve outside both one-unit margins lies more than sqrt(2) units away.
+    // The radius drops below that distance at 849 pixels per em.
+    let sizes = [
+        0.5, 1.0, 2.0, 2.9, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0,
+        160.0, 320.0, 640.0, 850.0, 1200.0,
+    ];
+    let views = [Vec2::ONE, Vec2::new(1.0, 0.5), Vec2::new(0.25, 1.0)];
+    let count = probe.record.band_range.y.to_usize();
+    for (size_index, pixels_per_em) in sizes.into_iter().enumerate() {
+        let units = em / pixels_per_em;
+        for boundary in 0..=count {
+            // Stagger the grid across sizes so each boundary sees all three views.
+            let ratio = views[(boundary + size_index) % views.len()];
+            let pixel = ratio * units;
+            let strength = text_small_size_strength(em, Vec2::X * pixel.x, Vec2::Y * pixel.y);
+            let (search, failures) = if strength > 0.0 {
+                (probe, &mut losses)
+            } else {
+                (&glyph.old_x_bands_probe, &mut tiny_losses)
+            };
+            let margin = glyph
+                .quad
+                .vertex_text_margin(probe.record, pixel * (ICON_LAYOUT_SIZE / em));
+            let padding = -glyph.quad.uv_min * probe.bounds_size() + margin.margin_px * pixel;
+            let lower = glyph.bounds.min - padding;
+            let upper = glyph.bounds.max + padding;
+            let edge = if boundary == count {
+                glyph.bounds.max
+            } else {
+                Vec2::new(
+                    probe.bands[count + boundary].range_min,
+                    probe.bands[boundary].range_min,
+                )
+            };
+            let phase = (boundary * BOUNDARY_STRIDE + size_index * SIZE_STRIDE) % (count + 1);
+            let across = lower.lerp(upper, phase.to_f32() / count.to_f32());
+            for offset in [-ICON_BOUNDARY_OFFSET, 0.0, ICON_BOUNDARY_OFFSET] {
+                for point in [
+                    Vec2::new(edge.x + offset, across.y),
+                    Vec2::new(across.x, edge.y + offset),
+                ] {
+                    if let IconDistanceResult::Lost(loss) = find_icon_distance_loss(
+                        icon,
+                        search,
+                        &reference,
+                        point,
+                        pixels_per_em,
+                        ratio,
+                    ) {
+                        failures.push(loss);
+                    }
+                }
+            }
+        }
+    }
+    for (walk, failures) in [("full", &losses), ("tiny", &tiny_losses)] {
+        if let Some(worst) = failures.iter().max_by(|a, b| {
+            a.coverage_change
+                .total_cmp(&b.coverage_change)
+                .then(a.error_px.total_cmp(&b.error_px))
+        }) {
+            let maximum = failures
+                .iter()
+                .map(|loss| loss.error_px)
+                .fold(0.0, f32::max);
+            let found = if worst
+                .found
+                .total_cmp(&LaneTerms::default().adjusted)
+                .is_eq()
+            {
+                "none".to_owned()
+            } else {
+                worst.found.to_string()
+            };
+            writeln!(
+                report,
+                "{:?} {walk} count={} max_error_px={maximum:.6} max_coverage_change={:.6} ppem={} axes={:?} point={:?} nearest={} found={found} error_px={:.6}",
+                worst.icon, failures.len(), worst.coverage_change, worst.pixels_per_em,
+                worst.axis_ratio, worst.point, worst.nearest, worst.error_px,
+            )
+            .map_err(|_| "The report did not accept a line.")?;
+        }
+    }
+    Ok(losses.len())
+}
+
+#[test]
+fn icon_distance_window_sweeps_panel_icons() -> TestResult {
+    let mut report = String::new();
+    let mut failures = 0;
+    for icon in [
+        Icon::Play,
+        Icon::Eye,
+        Icon::Square,
+        Icon::Box,
+        Icon::Cross,
+        Icon::LayoutGrid,
+        Icon::Camera,
+        Icon::Monitor,
+        Icon::Search,
+        Icon::Image,
+        Icon::ScanEye,
+        Icon::Info,
+        Icon::ChevronDown,
+        Icon::ChevronUp,
+        Icon::Zap,
+        Icon::Pause,
+        Icon::StepForward,
+        Icon::RotateCcw,
+        Icon::SkipForward,
+        Icon::Plus,
+        Icon::Equal,
+        Icon::Settings,
+        Icon::Heart,
+        Icon::CircleCheck,
+        Icon::ArrowRight,
+        Icon::X,
+        Icon::Option,
+        Icon::ArrowBigUp,
+        Icon::Command,
+    ] {
+        failures += sweep_icon(icon, &mut report)?;
+    }
+    assert_eq!(failures, 0, "Icon distance losses\n{report}");
+    Ok(())
+}
+
+#[test]
+fn icon_distance_window_detects_a_removed_edge() -> TestResult {
+    let icon = LucideIcon::Square;
+    let (mut glyph, reference) = build_icon_probes(icon)?;
+    let probe = &mut glyph.probe;
+    let edge = probe
+        .curves
+        .iter()
+        .max_by(|a, b| {
+            let span = |curve: &CurveRecord| (zw(curve.bounds) - xy(curve.bounds)).length_squared();
+            span(a).total_cmp(&span(b))
+        })
+        .copied()
+        .ok_or("missing square edge")?;
+    let point = (xy(edge.start_delta) + zw(edge.curve_end)) * 0.5;
+    let compare =
+        |path: &Probe| find_icon_distance_loss(icon, path, &reference, point, 32.0, Vec2::ONE);
+    assert!(matches!(compare(probe), IconDistanceResult::Matched));
+    for band in &mut probe.bands {
+        let start = band.start.to_usize();
+        let curves = &mut probe.curves[start..start + band.count.to_usize()];
+        if let Some(index) = curves.iter().position(|curve| *curve == edge) {
+            curves[index..].rotate_left(1);
+            band.count -= 1;
+        }
+    }
+    assert!(matches!(compare(probe), IconDistanceResult::Lost(_)));
+    Ok(())
+}
+
 #[allow(clippy::expect_used, reason = "the embedded run fixture must exist")]
 fn embedded_run_probe_from_font(font: &[u8], text: &str) -> GlyphRunProbe {
     let face = ttf_parser::Face::parse(font, 0).expect("embedded face");
@@ -1802,6 +2219,7 @@ fn embedded_run_probe_from_font(font: &[u8], text: &str) -> GlyphRunProbe {
                 curves:           packed.curves().to_vec(),
                 bands:            packed.bands().to_vec(),
                 neighbor_witness: NeighborWitness::NearestCurve,
+                distance_walk:    DistanceWalk::FullWindow,
             };
             let layout_scale = 0.05 / f32::from(face.units_per_em());
             let instance = GlyphInstance::new_non_uniform(
@@ -1912,6 +2330,7 @@ fn vertical_only_x_band_baseline_probe(probe: &Probe) -> Probe {
         curves,
         bands,
         neighbor_witness: NeighborWitness::FilterWidth,
+        distance_walk: DistanceWalk::CentreBands,
     }
 }
 
@@ -1951,9 +2370,7 @@ fn run_coverage(run: &GlyphRunProbe, pixels_per_em: f32, policy: RunCoveragePoli
                 let rect_min = glyph.bounds.min - Vec2::splat(16.0 + margin);
                 let rect_max = glyph.bounds.max + Vec2::splat(16.0 + margin);
                 if local.cmpge(rect_min).all() && local.cmple(rect_max).all() {
-                    let probe = if policy.all_x_band_edges
-                        && text_small_size_strength(run.em, dx, dy) > 0.0
-                    {
+                    let probe = if policy.all_x_band_edges {
                         &glyph.probe
                     } else {
                         &glyph.old_x_bands_probe
@@ -2484,6 +2901,20 @@ fn split_crossbar_reaches_both_pixel_rows() {
 fn embedded_h_crossbar_keeps_coverage_across_pixel_phases() {
     let probe = embedded_h_probe();
     let em = 1000.0;
+    let mut tiny = embedded_h_probe();
+    tiny.record.text_em_size = em;
+    let pixel = Vec2::splat(em / 2.5);
+    let terms = tiny.distance_terms(
+        Vec2::splat(300.0),
+        pixel,
+        (pixel.x * EDGE_FILTER_WIDTH).powi(2),
+        0.0,
+    );
+    assert_eq!(
+        union_lane(&terms).adjusted,
+        117.0,
+        "tiny H must select the stem"
+    );
     for pixels_per_em in [6.0, 16.0 + 2.0 / 3.0] {
         let units_per_pixel = em / pixels_per_em;
         let dx = Vec2::new(units_per_pixel, 0.0);
@@ -2534,6 +2965,23 @@ fn grazing_ray_through_edge_join_has_zero_winding() {
         .map(|curve| curve_winding(curve, size * 0.5))
         .sum();
     assert_ne!(interior, 0, "interior point must still wind");
+
+    // Linear snapping moves the crossing beyond the original control bounds.
+    let size = Vec2::new(1002.0, 16384.0);
+    let mut contour = rectangle_contour(Vec2::ZERO, Vec2::new(1001.0, size.y), 0.0, 0.0);
+    contour.segments[0] = line(Vec2::ZERO, Vec2::new(1000.0, 0.0));
+    contour.segments[1] = QuadraticSegment {
+        start:   Vec2::new(1000.0, 0.0),
+        control: Vec2::new(1001.0, 8192.0),
+        end:     Vec2::new(1001.0, size.y),
+    };
+    let snapped = build_contour_probe(size, DEFAULT_BAND_COUNT, contour);
+    let terms = snapped.coverage_terms(Vec2::new(1001.25, 12288.0), 1.0, 0.0);
+    assert_ne!(
+        union_lane(&terms).winding,
+        0,
+        "the snapped edge must cross the ray"
+    );
 }
 
 /// The panel-route ruler spine packs as a 96x48000 design-unit rectangle
@@ -2660,6 +3108,7 @@ fn atlas_packed_tall_spine_covers_full_length() {
             curves:           curves.clone(),
             bands:            bands.clone(),
             neighbor_witness: NeighborWitness::NearestCurve,
+            distance_walk:    DistanceWalk::FullWindow,
         };
         let du_per_px = 49.0;
         let dx = Vec2::new(du_per_px, 0.0);
@@ -2975,6 +3424,7 @@ fn merged_mixed_fade_path_has_no_junction_dip() {
             curves:           packed.curves().to_vec(),
             bands:            packed.bands().to_vec(),
             neighbor_witness: NeighborWitness::NearestCurve,
+            distance_walk:    DistanceWalk::FullWindow,
         }
     };
     let mixed = merged_probe(0.0);

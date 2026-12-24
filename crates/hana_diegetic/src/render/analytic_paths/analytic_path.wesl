@@ -839,13 +839,9 @@ fn accumulate_nearest(
     }
 }
 
-// One walk over the point's along-Y band, then its along-X band. The along-Y
-// band gives the per-lane winding (the y-slab band holds every curve a +x ray
-// can cross, so the winding is complete after it) plus nearest-distance
-// candidates for curves whose AABB is within scan_width. The along-X band adds
-// distance candidates only: a curve above or below the point can sit outside
-// its along-Y band yet inside the AA scan radius. Both bands share one loop
-// body so the distance solver compiles once.
+// The centre Y band sets winding and wins distance ties. Above the text
+// floor, search the rest of the Y window for diagonal edges. Lines and
+// tiny text retain the centre X band as their second pass.
 fn band_walk_terms(
     point: vec2<f32>,
     scan_width: f32,
@@ -854,32 +850,45 @@ fn band_walk_terms(
     path: PackedPathRecord,
     include_horizontal_x_edges: bool,
 ) -> CoverageTerms {
-    let include_winding = !outside_path_bounds(point, path);
-    let along_x_band = bands[path.band_range.z + along_x_band_index(point, path)];
-    var band = bands[path.band_range.x + along_y_band_index(point, path)];
-    var along_y = true;
-    var offset = 0u;
     var terms = empty_coverage_terms();
-    loop {
-        if offset >= band.count {
-            if !along_y {
+    let include_winding = !outside_path_bounds(point, path);
+    let full_window = include_horizontal_x_edges && path.min_feature == 0.0;
+    let centre = along_y_band_index(point, path);
+    let lower_y = point.y - scan_width;
+    var first = centre;
+    var last = centre;
+    if full_window {
+        first = along_y_band_index(vec2<f32>(point.x, lower_y), path);
+        last = along_y_band_index(point + vec2<f32>(0.0, scan_width), path);
+    }
+    let count = select(2u, last - first + 1u, full_window);
+    for (var step_index = 0u; step_index < count; step_index += 1u) {
+        let along_x = !full_window && step_index == 1u;
+        var index = centre;
+        if full_window && step_index > 0u {
+            index = first + step_index - 1u;
+            if index >= centre {
+                index += 1u;
+            }
+        }
+        var band_index = path.band_range.x + index;
+        if along_x {
+            band_index = path.band_range.z + along_x_band_index(point, path);
+        }
+        let band = bands[band_index];
+        for (var offset = 0u; offset < band.count; offset += 1u) {
+            let curve = curves[band.start + offset];
+            if along_x {
+                if curve.bounds.w < lower_y {
+                    break;
+                }
+                if !include_horizontal_x_edges && curve.bounds.w - curve.bounds.y <= curve.bounds.z - curve.bounds.x {
+                    continue;
+                }
+            } else if curve.bounds.z < point.x - scan_width {
                 break;
             }
-            along_y = false;
-            band = along_x_band;
-            offset = 0u;
-            continue;
-        }
-        let curve = curves[band.start + offset];
-        offset += 1u;
-        if along_y {
-            // Along-Y bands are sorted by descending max-x. Once the whole
-            // curve is left of the AA scan window, all remaining curves are too.
-            if curve.bounds.z < point.x - scan_width {
-                offset = band.count;
-                continue;
-            }
-            if include_winding {
+            if step_index == 0u && include_winding {
                 let winding = curve_winding(curve, point);
                 if curve.fade_exponent > 0.0 || curve.island_extent_xy != 0u {
                     terms.faded.winding += winding;
@@ -887,21 +896,16 @@ fn band_walk_terms(
                     terms.exempt.winding += winding;
                 }
             }
-        } else {
-            // Along-X bands are sorted by descending max-y. Once the whole
-            // curve is below the AA scan window, all remaining curves are too.
-            if curve.bounds.w < point.y - scan_width {
-                break;
+            if full_window && step_index > 0u {
+                let owner_y = max(curve.bounds.y, lower_y);
+                let owner = min(along_y_band_index(vec2<f32>(point.x, owner_y), path), last);
+                if owner != index {
+                    continue;
+                }
             }
-            // With no quad or band-floor growth (tiny text), the x bands hold
-            // only tall curves, so tiny text draws as it does with both off.
-            if !include_horizontal_x_edges &&
-                curve.bounds.w - curve.bounds.y <= curve.bounds.z - curve.bounds.x {
-                continue;
+            if curve_bounds_distance_sq(point, curve) <= scan_width_sq {
+                accumulate_nearest(&terms, point, curve, hairline_target);
             }
-        }
-        if curve_bounds_distance_sq(point, curve) <= scan_width_sq {
-            accumulate_nearest(&terms, point, curve, hairline_target);
         }
     }
     return terms;
