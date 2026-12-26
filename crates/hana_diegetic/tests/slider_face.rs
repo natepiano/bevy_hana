@@ -5,6 +5,7 @@
 )]
 
 use std::f32::consts::FRAC_PI_8;
+use std::ops::RangeInclusive;
 
 use bevy::camera::Hdr;
 use bevy::camera::RenderTarget;
@@ -27,6 +28,7 @@ use hana_diegetic::AlignX;
 use hana_diegetic::AlignY;
 use hana_diegetic::Anchor;
 use hana_diegetic::BoundingBox;
+use hana_diegetic::Button;
 use hana_diegetic::CascadeEntityCommandsExt as _;
 use hana_diegetic::ComputedDiegeticPanel;
 use hana_diegetic::ControlMetrics;
@@ -41,6 +43,7 @@ use hana_diegetic::Mm;
 use hana_diegetic::PanelElementId;
 use hana_diegetic::PanelWidgetReader;
 use hana_diegetic::RenderCommandKind;
+use hana_diegetic::Sizing;
 use hana_diegetic::Slider;
 use hana_diegetic::SliderPushedValue;
 use hana_diegetic::SliderReachableBand;
@@ -49,6 +52,7 @@ use hana_diegetic::Text;
 use hana_diegetic::TextAlign;
 use hana_diegetic::TextStyle;
 use hana_diegetic::Unit;
+use hana_diegetic::WidgetInteractivity;
 use hana_kana::ToF32;
 use hana_kana::ToU32;
 
@@ -73,6 +77,11 @@ const WIDGETS_EXAMPLE_PANEL_BACKGROUND: Color = Color::srgba(0.02, 0.03, 0.07, 0
 // A 5.5 mm Hana face label draws at 20 px in the close Shape shot.
 const LABEL_PIXELS: f32 = 0.0055 * (34.0 / (0.0055 * 22.0 / 13.0));
 const HANA_FACE_LABEL_SIZE: f32 = 5.5;
+const PICTURE_LABEL_SIZE: f32 = 26.0;
+const PICTURE_CAPTION_WIDTH: f32 = 120.0;
+const PICTURE_COLUMN_WIDTH: f32 = 620.0;
+const PICTURE_ROW_HEIGHT: f32 = 180.0;
+const PICTURE_GAP: f32 = 24.0;
 
 fn spawn_camera(
     app: &mut CaseApp,
@@ -114,13 +123,28 @@ fn capture_face_on(
     band: SliderReachableBand,
     case_name: &str,
 ) -> Result<Vec<u8>, String> {
+    capture_face_with(
+        panel_background,
+        band,
+        WidgetInteractivity::Enabled,
+        case_name,
+    )
+}
+
+fn capture_face_with(
+    panel_background: Color,
+    band: SliderReachableBand,
+    interactivity: WidgetInteractivity,
+    case_name: &str,
+) -> Result<Vec<u8>, String> {
     let metrics = ControlMetrics::from_label_size(LABEL_PIXELS);
     let mut builder = LayoutBuilder::new(SIDE_FLOAT, SIDE_FLOAT);
     builder.with(
         El::overlay()
             .size(SIDE_FLOAT, SIDE_FLOAT)
             .background(panel_background)
-            .alignment(AlignX::Center, AlignY::Center),
+            .alignment(AlignX::Center, AlignY::Center)
+            .widget_interactivity(interactivity),
         |builder| {
             builder.slider("level", Slider::new(0.0..=1.0).value(0.5), &metrics, band);
         },
@@ -469,6 +493,219 @@ fn slider_face_draws_accent_before_knob_and_three_to_one_track_after_it() -> Res
         ratio >= 3.0,
         "unfilled track contrast {ratio:.2}:1 falls below 3:1"
     );
+    Ok(())
+}
+
+#[test]
+fn disabled_slider_draws_light_grey_parts_and_a_light_knob_with_a_dark_edge() -> Result<(), String>
+{
+    let live = capture_face(SliderReachableBand::Hidden)?;
+    let disabled = capture_face_with(
+        HANA_JACK_PANEL_BACKGROUND,
+        SliderReachableBand::Hidden,
+        WidgetInteractivity::Disabled,
+        "disabled_face",
+    )?;
+    let panel = rgb(&disabled, 10, 128);
+    let fill = rgb(&disabled, 70, 128);
+    let track = rgb(&disabled, 186, 128);
+    let knob = rgb(&disabled, 128, 128);
+    let darkest = |columns: RangeInclusive<u32>| {
+        columns
+            .map(|x| rgb(&disabled, x, 128))
+            .min_by(|left, right| luminance(*left).total_cmp(&luminance(*right)))
+            .ok_or("no columns at the knob edge")
+    };
+    let left_edge = darkest(108..=113)?;
+    let right_edge = darkest(143..=148)?;
+    eprintln!(
+        "disabled slider: panel {panel:?}, fill {fill:?}, track {track:?}, knob {knob:?}, edges {left_edge:?} {right_edge:?}"
+    );
+    assert!(
+        fill.iter().all(|channel| channel.abs_diff(fill[0]) <= 2),
+        "disabled fill {fill:?} is not grey"
+    );
+    assert!(
+        luminance(fill) > luminance(track),
+        "disabled fill {fill:?} is not brighter than its track {track:?}"
+    );
+    // The camera compresses white, so the live track itself is just above 3:1.
+    let live_track = rgb(&live, 186, 128);
+    assert!(
+        luminance(track) < luminance(live_track),
+        "disabled track {track:?} is not quieter than the live track {live_track:?}"
+    );
+    let track_panel = contrast(track, panel);
+    assert!(
+        track_panel >= 2.5,
+        "disabled track contrast {track_panel:.2}:1 falls below 2.5:1"
+    );
+    assert_eq!(
+        knob,
+        rgb(&live, 128, 128),
+        "a disabled knob keeps its light face"
+    );
+    for (edge, part, least) in [(left_edge, fill, 3.0), (right_edge, track, 2.5)] {
+        let edge_part = contrast(edge, part);
+        assert!(
+            edge_part >= least,
+            "knob edge {edge:?} measures {edge_part:.2}:1 against {part:?}, below {least}:1"
+        );
+    }
+    Ok(())
+}
+
+/// Adds one captioned control row to the disabled text picture.
+fn append_picture_row(
+    builder: &mut LayoutBuilder,
+    caption: &str,
+    controls: impl FnOnce(&mut LayoutBuilder),
+) {
+    builder.with(
+        El::row()
+            .size(PICTURE_COLUMN_WIDTH, PICTURE_ROW_HEIGHT)
+            .align_y(AlignY::Center),
+        |builder| {
+            builder.text(
+                Text::new(
+                    caption,
+                    TextStyle::new(PICTURE_LABEL_SIZE).with_color(Color::WHITE),
+                )
+                .layout(El::row().width(Sizing::fixed(PICTURE_CAPTION_WIDTH))),
+            );
+            controls(builder);
+        },
+    );
+}
+
+fn append_picture_controls(
+    builder: &mut LayoutBuilder,
+    interactivity: WidgetInteractivity,
+    id_prefix: &str,
+) {
+    let metrics = ControlMetrics::from_label_size(PICTURE_LABEL_SIZE);
+    let text_style = metrics
+        .field_text_style()
+        .with_color(ControlPalette::system_dark().field_text);
+    let id = |name: &str| format!("{id_prefix}-{name}");
+    let spec = |name: &str| ImeEditableFieldSpec::AppOwned(ImeAppOwnedFieldSpec::new(id(name)));
+    builder.with(
+        El::column()
+            .size(PICTURE_COLUMN_WIDTH, FIELD_IMAGE_HEIGHT.to_f32())
+            .widget_interactivity(interactivity),
+        |builder| {
+            append_picture_row(builder, "Slider", |builder| {
+                builder.slider(
+                    id("slider"),
+                    Slider::new(0.0..=1.0).value(0.5),
+                    &metrics,
+                    SliderReachableBand::Hidden,
+                );
+                builder.with(El::new().width(Sizing::fixed(PICTURE_GAP)), |_| {});
+                builder.text(
+                    Text::new("0.50", text_style.clone()).layout(El::row().slider_value_field(
+                        id("value"),
+                        spec("value"),
+                        &metrics,
+                    )),
+                );
+            });
+            append_picture_row(builder, "Field", |builder| {
+                builder.text(
+                    Text::new("Name", text_style.clone()).layout(El::row().text_value_field(
+                        id("field"),
+                        spec("field"),
+                        &metrics,
+                    )),
+                );
+            });
+            append_picture_row(builder, "Button", |builder| {
+                builder.text(Button::new().push(id("button"), "Button", &metrics));
+            });
+            append_picture_row(builder, "Jack", |builder| {
+                builder.text(Text::new("Scale z", text_style.clone()).layout(
+                    El::row().editable_field(id("jack"), spec("jack"), text_style.clone()),
+                ));
+            });
+        },
+    );
+}
+
+/// Draws the same controls enabled on the left and disabled on the right.
+fn capture_disabled_controls() -> Result<Vec<u8>, String> {
+    let size = UVec2::new(FIELD_IMAGE_WIDTH, FIELD_IMAGE_HEIGHT);
+    let (width, height) = (size.x.to_f32(), size.y.to_f32());
+    let mut builder = LayoutBuilder::new(width, height);
+    builder.with(
+        El::row()
+            .size(width, height)
+            .background(HANA_JACK_PANEL_BACKGROUND),
+        |builder| {
+            builder.with(El::new().width(Sizing::fixed(PICTURE_GAP)), |_| {});
+            append_picture_controls(builder, WidgetInteractivity::Enabled, "live");
+            append_picture_controls(builder, WidgetInteractivity::Disabled, "disabled");
+        },
+    );
+    let panel = DiegeticPanel::world()
+        .size(Mm(width), Mm(height))
+        .font_unit(Unit::Millimeters)
+        .anchor(Anchor::Center)
+        .with_tree(builder.build())
+        .build()
+        .map_err(|error| format!("invalid disabled controls panel: {error}"))?;
+    let mut app = CaseApp::new();
+    let region = CaptureRegion::new(size, UVec2::ZERO, size);
+    let target = app.target(region);
+    spawn_camera(&mut app, target.clone(), region, height);
+    let panel = app.world_mut().spawn((panel, Transform::IDENTITY)).id();
+    app.world_mut()
+        .commands()
+        .entity(panel)
+        .override_lighting(Lighting::Unlit);
+    app.settle()?;
+    let pixels = app.capture(target)?;
+    dump_pixels::<true>(
+        "slider_face",
+        "disabled_controls",
+        "enabled controls left, disabled controls right",
+        region,
+        region,
+        &pixels,
+    )?;
+    Ok(pixels)
+}
+
+#[test]
+fn disabled_slider_value_is_brighter_than_the_text_of_other_disabled_controls() -> Result<(), String>
+{
+    let pixels = capture_disabled_controls()?;
+    let brightest = |column: f32, from: f32, row: f32| {
+        let column_start = column.mul_add(PICTURE_COLUMN_WIDTH, PICTURE_GAP);
+        let columns = (column_start + from).to_u32()
+            ..(column_start + PICTURE_COLUMN_WIDTH)
+                .to_u32()
+                .min(FIELD_IMAGE_WIDTH);
+        let rows = (row * PICTURE_ROW_HEIGHT).to_u32()..((row + 1.0) * PICTURE_ROW_HEIGHT).to_u32();
+        rows.flat_map(|y| columns.clone().map(move |x| (x, y)))
+            .map(|(x, y)| luminance(rgb_at(&pixels, FIELD_IMAGE_WIDTH, x, y)))
+            .fold(0.0_f32, f32::max)
+    };
+    let slider = ControlMetrics::from_label_size(PICTURE_LABEL_SIZE).slider;
+    let value_start = PICTURE_GAP.mul_add(0.5, PICTURE_CAPTION_WIDTH + slider.width);
+    let live_value = brightest(0.0, value_start, 0.0);
+    let slider_value = brightest(1.0, value_start, 0.0);
+    assert!(
+        slider_value < live_value,
+        "disabled slider value {slider_value:.3} is not quieter than the live value {live_value:.3}"
+    );
+    for (row, name) in [(1.0, "text field"), (2.0, "button"), (3.0, "jack label")] {
+        let other = brightest(1.0, PICTURE_CAPTION_WIDTH, row);
+        eprintln!("disabled {name}: {other:.3}, disabled slider value: {slider_value:.3}");
+        assert!(
+            slider_value > other * 1.3,
+            "disabled {name} text {other:.3} is as bright as the slider value {slider_value:.3}"
+        );
+    }
     Ok(())
 }
 

@@ -1117,6 +1117,7 @@ impl El<Row, LayoutOnly> {
     ) -> El<Row, WidgetElement<EditableField>> {
         self.value_field(id, spec, metrics, TextAlign::Right)
             .width(Sizing::fixed(metrics.slider.value_width))
+            .disabled(Appearance::new().text_color(ControlPalette::DISABLED_SLIDER_TEXT))
     }
 
     /// Frames a left-aligned editable text value with the shared field metrics.

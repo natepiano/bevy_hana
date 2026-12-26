@@ -43,6 +43,9 @@ pub struct ControlPalette {
 }
 
 impl ControlPalette {
+    /// Text that belongs to a disabled slider, brighter than other disabled text.
+    pub(crate) const DISABLED_SLIDER_TEXT: Color = Color::srgb(0.73, 0.76, 0.80);
+
     /// Returns the standard dark control colors.
     #[must_use]
     pub const fn system_dark() -> Self {

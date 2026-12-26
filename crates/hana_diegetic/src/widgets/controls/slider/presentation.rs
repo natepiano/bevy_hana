@@ -1,4 +1,5 @@
 use bevy::color::Alpha;
+use bevy::color::Color;
 use bevy::ecs::query::QueryData;
 use bevy::picking::hover::PickingInteraction;
 use bevy::prelude::Changed;
@@ -60,6 +61,10 @@ pub(in crate::widgets) struct SliderPresentation {
 }
 
 impl SliderPresentation {
+    /// Grey of a live fill that must stay darker than the reach band of a disabled slider.
+    const DISABLED_CABLED_FILL: Color = Color::srgb(0.13, 0.13, 0.13);
+    /// Edge around the knob of a disabled slider, as a part of the knob height.
+    const DISABLED_RIM_HEIGHT_RATIO: f32 = 1.0 / 8.0;
     const REACH_RIM_HEIGHT_RATIO: f32 = 1.0 / 24.0;
 }
 
@@ -81,6 +86,36 @@ fn marker_translation(
     };
     projection::slot_translation(slots, state, VisualSlotId::SLIDER_MARKER, value)
         .map_err(MarkerHidden::Unplaced)
+}
+
+/// Moves the marker to the pushed value, or hides it when it has no place.
+fn present_marker(
+    desired: &mut WidgetVisualOverrides,
+    slots: &WidgetVisualSlots,
+    state: &SliderState,
+    panel: Option<&DiegeticPanel>,
+) {
+    if slots.element_index(VisualSlotId::SLIDER_MARKER).is_none() {
+        return;
+    }
+    let offset =
+        marker_translation(slots, state)
+            .ok()
+            .zip(panel)
+            .and_then(|(layout_delta, panel)| {
+                visual::layout_delta_to_render_offset(layout_delta, panel.points_to_world())
+            });
+    let marker = offset.map_or_else(
+        || VisualSlotOverride {
+            fill_color: Some(Color::NONE),
+            ..VisualSlotOverride::default()
+        },
+        |offset| VisualSlotOverride {
+            offset: Some(offset),
+            ..VisualSlotOverride::default()
+        },
+    );
+    desired.set(VisualSlotId::SLIDER_MARKER, marker);
 }
 
 fn present_signal_surfaces(
@@ -156,14 +191,69 @@ fn present_reach_band_knob_edge(
     state: &SliderState,
     points_to_world: f32,
 ) {
-    if has_visible_reach_band(slots, state)
-        && let Some(border) = slots.border_box(VisualSlotId::SLIDER_THUMB)
-    {
-        // Expand the dark rim outside the white face without changing the pointer geometry.
-        let rim = border.height * points_to_world * SliderPresentation::REACH_RIM_HEIGHT_RATIO;
+    if has_visible_reach_band(slots, state) {
         thumb.border_color = Some(crate::ControlPalette::system_dark().field_fill);
+        expand_knob_rim(
+            thumb,
+            slots,
+            points_to_world,
+            SliderPresentation::REACH_RIM_HEIGHT_RATIO,
+        );
+    }
+}
+
+/// Draws the edge whose color the shared thumb authors for its disabled state.
+///
+/// Only the shared thumb has the hit envelope slot, so a custom thumb keeps its own border.
+fn present_disabled_knob_edge(
+    thumb: &mut VisualSlotOverride,
+    slots: &WidgetVisualSlots,
+    panel: Option<&DiegeticPanel>,
+) {
+    if slots
+        .element_index(VisualSlotId::SLIDER_THUMB_HIT)
+        .is_some()
+        && let Some(panel) = panel
+    {
+        expand_knob_rim(
+            thumb,
+            slots,
+            panel.points_to_world(),
+            SliderPresentation::DISABLED_RIM_HEIGHT_RATIO,
+        );
+    }
+}
+
+/// Expands the rim outside the knob face without a change to the pointer geometry.
+fn expand_knob_rim(
+    thumb: &mut VisualSlotOverride,
+    slots: &WidgetVisualSlots,
+    points_to_world: f32,
+    height_ratio: f32,
+) {
+    if let Some(border) = slots.border_box(VisualSlotId::SLIDER_THUMB) {
+        let rim = border.height * points_to_world * height_ratio;
         thumb.border_widths = Some([rim; 4]);
         thumb.border_outset = Some(rim);
+    }
+}
+
+/// Keeps the live fill dark on the light reach band while the slider is disabled.
+fn present_disabled_cabled_fill(
+    desired: &mut WidgetVisualOverrides,
+    slots: &WidgetVisualSlots,
+    state: &SliderState,
+) {
+    if has_visible_reach_band(slots, state)
+        && let Some(fill) = slots.element_index(VisualSlotId::SLIDER_FILL)
+    {
+        desired.set_element(
+            fill,
+            VisualSlotOverride {
+                fill_color: Some(SliderPresentation::DISABLED_CABLED_FILL),
+                ..VisualSlotOverride::default()
+            },
+        );
     }
 }
 
@@ -194,9 +284,9 @@ fn present_knob_shadow(
         VisualSlotOverride {
             offset: render_offset.map(|offset| offset - Vec2::Y * drop),
             fill_color: Some(if shown {
-                bevy::color::Color::BLACK.with_alpha(0.35)
+                Color::BLACK.with_alpha(0.35)
             } else {
-                bevy::color::Color::NONE
+                Color::NONE
             }),
             ..VisualSlotOverride::default()
         },
@@ -347,30 +437,16 @@ pub(in crate::widgets) fn present_slider_state(
                 panel.points_to_world(),
             );
         }
+        if visually_disabled {
+            present_disabled_knob_edge(&mut thumb_override, slots, panel);
+            present_disabled_cabled_fill(&mut desired, slots, state);
+        }
         if thumb_override != VisualSlotOverride::default() {
             desired.set(VisualSlotId::SLIDER_THUMB, thumb_override);
         }
         present_knob_shadow(&mut desired, slots, state, render_offset, panel);
         present_signal_surfaces(&mut desired, slots, state);
-        let marker_override = match marker_translation(slots, state)
-            .ok()
-            .and_then(|layout_delta| {
-                panel.and_then(|panel| {
-                    visual::layout_delta_to_render_offset(layout_delta, panel.points_to_world())
-                })
-            }) {
-            Some(offset) => VisualSlotOverride {
-                offset: Some(offset),
-                ..Default::default()
-            },
-            None => VisualSlotOverride {
-                fill_color: Some(bevy::color::Color::NONE),
-                ..Default::default()
-            },
-        };
-        if slots.element_index(VisualSlotId::SLIDER_MARKER).is_some() {
-            desired.set(VisualSlotId::SLIDER_MARKER, marker_override);
-        }
+        present_marker(&mut desired, slots, state, panel);
         visual::write_widget_overrides(entity, desired, &mut overrides, &mut commands);
     }
 }
@@ -400,6 +476,7 @@ mod tests {
     use bevy::prelude::Window;
 
     use super::super::*;
+    use super::SliderPresentation;
     use crate::AlignX;
     use crate::AlignY;
     use crate::Appearance;
@@ -1375,6 +1452,47 @@ mod tests {
             .element_index(VisualSlotId::SLIDER_ROOT)
             .expect("slider root should exist");
         assert_eq!(indexed_root(&app, panel, root), None);
+    }
+
+    #[test]
+    fn disabled_cabled_fill_stays_darker_than_its_reach_band() {
+        let metrics = ControlMetrics::from_label_size(13.0);
+        let mut app = test_app();
+        let mut builder = LayoutBuilder::new(300.0, 50.0);
+        builder.slider(
+            "level",
+            plain_slider(0.5),
+            &metrics,
+            SliderReachableBand::Drawn,
+        );
+        let panel = spawn_panel(&mut app, builder.build());
+        app.update();
+        let widget = resolve_widget(&mut app, panel, "level");
+        app.world_mut()
+            .get_mut::<SliderState>(widget)
+            .expect("slider state")
+            .set_pushed(SliderPushedValue::PushedTo {
+                value:      0.75,
+                band_start: 0.0,
+                band_end:   1.0,
+            });
+        app.world_mut()
+            .entity_mut(widget)
+            .insert(WidgetDisabled::test_marker());
+        app.update();
+
+        let slots = slots_of(&app, widget);
+        let part = |slot| {
+            let index = slots.element_index(slot).expect("slider slot should exist");
+            indexed_root(&app, panel, index).expect("disabled visual override")
+        };
+        let fill = part(VisualSlotId::SLIDER_FILL);
+        assert_eq!(
+            fill.fill_color,
+            Some(SliderPresentation::DISABLED_CABLED_FILL)
+        );
+        assert!(!fill.dim_fill, "the dark fill is not dimmed again");
+        assert!(part(VisualSlotId::SLIDER_BAND).dim_fill);
     }
 
     #[test]

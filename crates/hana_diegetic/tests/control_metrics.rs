@@ -119,7 +119,13 @@ fn slider_thumb_and_switch_knob_share_one_capsule() -> Result<(), String> {
         close(fitted.row.height, label * 18.0 / 13.0);
 
         let metrics = ControlMetrics::from_label_size(label);
-        assert_eq!(metrics.slider.thumb, metrics.switch.thumb);
+        let mut slider_thumb = metrics.slider.thumb;
+        slider_thumb.disabled_fill = metrics.switch.thumb.disabled_fill;
+        assert_eq!(slider_thumb, metrics.switch.thumb);
+        assert_eq!(
+            metrics.slider.thumb.disabled_fill, metrics.slider.thumb.fill,
+            "a disabled slider keeps its light knob"
+        );
         let mut builder = LayoutBuilder::new(600.0, 200.0);
         builder.with(El::row().size(600.0, 200.0), |builder| {
             builder.slider(

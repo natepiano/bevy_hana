@@ -6,6 +6,7 @@ use bevy::color::Color;
 use super::Slider;
 use crate::AlignX;
 use crate::AlignY;
+use crate::Appearance;
 use crate::ControlLength;
 use crate::ControlMetrics;
 use crate::ControlPalette;
@@ -19,6 +20,13 @@ use crate::Tooltip;
 use crate::WidgetBuilder;
 use crate::WidgetInteractivity;
 use crate::widgets::VisualSlotId;
+
+/// Neutral fill of a disabled slider, brighter than its track.
+const DISABLED_FILL: Color = Color::srgb(0.62, 0.62, 0.62);
+/// Dark edge that separates the light knob from the light grey disabled fill.
+const DISABLED_KNOB_EDGE: Color = Color::srgb(0.192, 0.216, 0.263);
+/// Disabled track, translucent like the live track so that it suits each panel color.
+const DISABLED_TRACK: Color = Color::srgba(1.0, 1.0, 1.0, 0.21);
 
 /// Whether a slider declares a reachable live-signal band.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,12 +85,16 @@ impl LayoutBuilder {
                 );
             }
             builder.with(
-                El::new()
-                    .width(Sizing::fixed(size.width))
-                    .height(Sizing::fixed(size.track_height))
-                    .corner_radius(CornerRadius::all(size.track_radius()))
-                    .background(palette.track)
-                    .widget_interactivity(WidgetInteractivity::Disabled),
+                builder
+                    .child(
+                        El::new()
+                            .width(Sizing::fixed(size.width))
+                            .height(Sizing::fixed(size.track_height))
+                            .corner_radius(CornerRadius::all(size.track_radius()))
+                            .background(palette.track)
+                            .widget_interactivity(WidgetInteractivity::Disabled),
+                    )
+                    .disabled(Appearance::new().background(DISABLED_TRACK)),
                 |_| {},
             );
             if band == SliderReachableBand::Drawn {
@@ -100,12 +112,16 @@ impl LayoutBuilder {
                 );
             }
             builder.with(
-                El::new()
-                    .width(Sizing::fixed(size.width))
-                    .height(Sizing::fixed(size.track_height))
-                    .corner_radius(CornerRadius::all(size.track_radius()))
-                    .background(palette.accent)
-                    .widget_interactivity(WidgetInteractivity::Disabled)
+                builder
+                    .child(
+                        El::new()
+                            .width(Sizing::fixed(size.width))
+                            .height(Sizing::fixed(size.track_height))
+                            .corner_radius(CornerRadius::all(size.track_radius()))
+                            .background(palette.accent)
+                            .widget_interactivity(WidgetInteractivity::Disabled),
+                    )
+                    .disabled(Appearance::new().background(DISABLED_FILL))
                     .slider_fill(),
                 |_| {},
             );
@@ -125,6 +141,17 @@ impl WidgetBuilder<'_, Slider> {
                 .visual_slot(VisualSlotId::SLIDER_THUMB_HIT),
             |_| {},
         );
-        self.with(metrics.thumb.element(self).slider_thumb(), |_| {});
+        self.with(
+            metrics
+                .thumb
+                .element(self)
+                .disabled(
+                    Appearance::new()
+                        .background(metrics.thumb.disabled_fill)
+                        .border_color(DISABLED_KNOB_EDGE),
+                )
+                .slider_thumb(),
+            |_| {},
+        );
     }
 }

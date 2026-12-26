@@ -161,12 +161,16 @@ impl<L: ControlLength> ControlMetrics<L> {
                 thumb,
             },
             slider: SliderMetrics {
-                width: label_size.scaled(SLIDER_WIDTH_RATIO),
-                track_height: label_size.scaled(SLIDER_TRACK_HEIGHT_RATIO),
-                thumb,
-                thumb_hit_width: label_size.scaled(SLIDER_THUMB_HIT_WIDTH_RATIO),
+                width:            label_size.scaled(SLIDER_WIDTH_RATIO),
+                track_height:     label_size.scaled(SLIDER_TRACK_HEIGHT_RATIO),
+                // The slider knob keeps its light face; its dark edge shows the disabled state.
+                thumb:            CapsuleThumb {
+                    disabled_fill: thumb.fill,
+                    ..thumb
+                },
+                thumb_hit_width:  label_size.scaled(SLIDER_THUMB_HIT_WIDTH_RATIO),
                 thumb_hit_height: label_size.scaled(SLIDER_THUMB_HIT_HEIGHT_RATIO),
-                value_width: label_size.scaled(SLIDER_VALUE_WIDTH_RATIO),
+                value_width:      label_size.scaled(SLIDER_VALUE_WIDTH_RATIO),
             },
             field: FieldMetrics {
                 width: label_size.scaled(FIELD_WIDTH_RATIO),

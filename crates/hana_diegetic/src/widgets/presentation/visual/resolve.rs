@@ -5,6 +5,7 @@ use super::VisualSlotId;
 use super::VisualSlotOverride;
 use super::WidgetVisualOverrides;
 use super::WidgetVisualSlots;
+use crate::ControlPalette;
 use crate::DiegeticPanel;
 use crate::cascade::Cascade;
 use crate::cascade::Resolved;
@@ -170,11 +171,15 @@ fn clear_inherited_control_hover_fill(
     }
 }
 
-const fn dim_linked_caption(resolved: &mut VisualSlotOverride, disabled: &Appearance) {
-    resolved.text_color = Some(match &disabled.text_color {
+/// Text color of a disabled widget. A slider has brighter text than the other controls.
+fn disabled_text_color(disabled: &Appearance, slots: &WidgetVisualSlots) -> Color {
+    match &disabled.text_color {
         VisualChange::To(color) => *color,
+        VisualChange::Unchanged if slots.element_index(VisualSlotId::SLIDER_ROOT).is_some() => {
+            ControlPalette::DISABLED_SLIDER_TEXT
+        },
         VisualChange::Unchanged => DIMMED_TEXT,
-    });
+    }
 }
 
 fn apply_disabled_part_appearance(
@@ -188,7 +193,7 @@ fn apply_disabled_part_appearance(
     dimmed: bool,
 ) {
     if dimmed && slots.is_dimmed_caption(element_index) {
-        dim_linked_caption(resolved, disabled);
+        resolved.text_color = Some(disabled_text_color(disabled, slots));
     }
     if !active.contains(&Some(WidgetState::Disabled)) {
         return;
@@ -196,10 +201,7 @@ fn apply_disabled_part_appearance(
     let widget_level_applies = !slots.is_generated_editor_element(element_index);
     if widget_level_applies || capabilities.contains(VisualElementCapabilities::TEXT) {
         if capabilities.contains(VisualElementCapabilities::TEXT) {
-            resolved.text_color = Some(match &disabled.text_color {
-                VisualChange::To(color) => *color,
-                VisualChange::Unchanged => DIMMED_TEXT,
-            });
+            resolved.text_color = Some(disabled_text_color(disabled, slots));
         }
         if widget_level_applies
             && slots.element_index(VisualSlotId::SWITCH_ROOT) != Some(element_index)
@@ -334,6 +336,7 @@ fn render_border_widths(width: Dimension, panel: &DiegeticPanel) -> Option<[f32;
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use bevy::color::Luminance;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::picking::hover::PickingInteraction;
     use bevy::prelude::App;
@@ -350,6 +353,8 @@ mod tests {
     use super::merge_levels;
     use crate::Appearance;
     use crate::Border;
+    use crate::ControlMetrics;
+    use crate::ControlPalette;
     use crate::DiegeticPanel;
     use crate::DiegeticPanelCommands;
     use crate::EditorStateColors;
@@ -364,6 +369,7 @@ mod tests {
     use crate::PanelElementId;
     use crate::PanelWidgetReader;
     use crate::Px;
+    use crate::SliderReachableBand;
     use crate::WidgetFocusedAppearance;
     use crate::WidgetHoveredAppearance;
     use crate::WidgetPressedAppearance;
@@ -546,6 +552,91 @@ mod tests {
                     .border_width(Px(2.0)),
             )),
             ..StateAppearance::default()
+        }
+    }
+
+    #[test]
+    fn disabled_slider_text_reaches_body_contrast_on_the_jack_panel() {
+        // `crates/hana/src/world_panel_palette.rs::REAR_CARD_GROUP_BACKGROUND`.
+        let panel = Color::srgb(0.19, 0.215, 0.26).to_linear().luminance();
+        let text = ControlPalette::DISABLED_SLIDER_TEXT.to_linear().luminance();
+        let contrast = (text + 0.05) / (panel + 0.05);
+
+        assert!(
+            contrast >= 4.5,
+            "disabled slider text measures {contrast:.2}:1 on the jack panel"
+        );
+    }
+
+    #[test]
+    fn only_a_disabled_slider_gets_the_brighter_text() {
+        let metrics = ControlMetrics::from_label_size(4.0);
+        let style = || TextStyle::new(4.0);
+        let spec = |id: &'static str| ImeEditableFieldSpec::AppOwned(ImeAppOwnedFieldSpec::new(id));
+        let mut app = widgets_test_app();
+        let mut builder = LayoutBuilder::new(100.0, 50.0);
+        builder.with(El::column().size(90.0, 48.0), |builder| {
+            builder.text(Text::new("Level", style()).layout(El::new().dim_with_widget("slider")));
+            builder.slider(
+                "slider",
+                Slider::new(0.0..=1.0),
+                &metrics,
+                SliderReachableBand::Hidden,
+            );
+            builder.text(Text::new("1", style()).layout(El::row().slider_value_field(
+                "value",
+                spec("value"),
+                &metrics,
+            )));
+            builder.text(
+                Text::new("Name", style()).layout(El::row().text_value_field(
+                    "field",
+                    spec("field"),
+                    &metrics,
+                )),
+            );
+            builder.text(Text::new("Jack", style()).layout(El::row().editable_field(
+                "jack",
+                spec("jack"),
+                style(),
+            )));
+            builder.text(Text::new("Run", style()).layout(El::new().button("button")));
+            builder.text(Text::new("Power", style()).layout(El::new().dim_with_widget("switch")));
+            builder.with(El::new().size(20.0, 12.0).switch("switch"), |builder| {
+                builder.with(El::new().size(9.0, 9.0).switch_knob(), |_| {});
+            });
+        });
+        let panel = spawn_widget_panel(&mut app, builder.build());
+        app.update();
+        let cases = [
+            ("slider", ControlPalette::DISABLED_SLIDER_TEXT),
+            ("value", ControlPalette::DISABLED_SLIDER_TEXT),
+            ("field", super::DIMMED_TEXT),
+            ("jack", super::DIMMED_TEXT),
+            ("button", super::DIMMED_TEXT),
+            ("switch", super::DIMMED_TEXT),
+        ]
+        .map(|(id, color)| (id, resolve_widget(&mut app, panel, id), color));
+        for (_, widget, _) in cases {
+            app.world_mut()
+                .entity_mut(widget)
+                .insert(WidgetDisabled::test_marker());
+        }
+        app.update();
+
+        for (id, widget, color) in cases {
+            let text_colors: Vec<_> = app
+                .world()
+                .get::<WidgetVisualSlots>(widget)
+                .expect("widget visual slots")
+                .elements()
+                .iter()
+                .filter(|(_, capabilities)| capabilities.contains(VisualElementCapabilities::TEXT))
+                .map(|(element, _)| {
+                    part_override(&app, panel, *element).and_then(|visual| visual.text_color)
+                })
+                .collect();
+            assert_eq!(text_colors, [Some(color)], "disabled text of {id}");
         }
     }
 
