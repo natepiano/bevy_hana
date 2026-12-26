@@ -2059,16 +2059,16 @@ fn fragment(
         // Keep physical depth separate from the panel-local paint layer.
         // Pipeline depth_bias does not affect the OIT fragment position.
         var oit_pos = in.position;
-@if(DEPTH_PREPASS) {
-        if oit_pos.z * (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(oit_pos, 0u) {
-            discard;
-        }
-}
 @if(FRAGMENT_DATA_FROM_BATCHED_PATHS) {
         let run = run_records[render_index(in)];
         oit_pos.z = oit_plane_depth(in.position, run.panel_plane);
         if run.tooltip_depth_priority != 0u {
             oit_pos.z += TOOLTIP_NDC_DEPTH_PRIORITY + TOOLTIP_TEXT_DEPTH_SEPARATION;
+        }
+}
+@if(DEPTH_PREPASS) {
+        if oit_pos.z * (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(oit_pos, 0u) {
+            discard;
         }
 }
         // Bevy 0.20 supplies premultiplied RGB except for AlphaMode::Blend.

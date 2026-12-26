@@ -65,6 +65,7 @@ pub(crate) use packing::build_packed_path;
 use self::constants::ANALYTIC_PATH_SHADER_HANDLE;
 use self::constants::ANALYTIC_PATH_VERTEX_PULL_SHADER_HANDLE;
 use super::AntiAlias;
+use crate::constants::PLANE_DEPTH_SHADER_HANDLE;
 
 #[inline]
 pub(super) fn vertex_pull(
@@ -131,6 +132,12 @@ pub fn draws_analytic_paths(descriptor: &RenderPipelineDescriptor) -> bool {
 
 impl Plugin for AnalyticPathPlugin {
     fn build(&self, app: &mut App) {
+        load_internal_asset!(
+            app,
+            PLANE_DEPTH_SHADER_HANDLE,
+            "../../shaders/plane_depth.wesl",
+            |source, _| Shader::from_wesl(source, "embedded://hana_diegetic/plane_depth.wesl")
+        );
         load_internal_asset!(
             app,
             ANALYTIC_PATH_SHADER_HANDLE,

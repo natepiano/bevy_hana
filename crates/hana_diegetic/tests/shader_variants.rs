@@ -74,7 +74,7 @@ struct ShaderSource {
     asset_path:  &'static str,
 }
 
-const SOURCES: [ShaderSource; 7] = [
+const SOURCES: [ShaderSource; 8] = [
     ShaderSource {
         source_path: "crates/hana_diegetic/src/render/analytic_paths/analytic_path.wesl",
         asset_path:  "embedded://hana_diegetic/analytic_path.wesl",
@@ -102,6 +102,10 @@ const SOURCES: [ShaderSource; 7] = [
     ShaderSource {
         source_path: "crates/hana_diegetic/src/shaders/sdf_panel.wesl",
         asset_path:  "embedded://hana_diegetic/sdf_panel.wesl",
+    },
+    ShaderSource {
+        source_path: "crates/hana_diegetic/src/shaders/plane_depth.wesl",
+        asset_path:  "embedded://hana_diegetic/plane_depth.wesl",
     },
 ];
 const ALPHA_MODES: [AlphaMode; 7] = [

@@ -1,6 +1,7 @@
 
 import bevy_pbr::render::mesh_view_bindings::{view, oit_nodes, oit_heads, oit_atomic_counter, oit_settings};
 import bevy_pbr::prepass::utils as prepass_utils;
+import hana_diegetic::plane_depth::coplanar_depth_slack;
 
 // A node is four u32 words: RGB9E5, physical depth, local paint/alpha, next.
 // Physical depth is the full positive f32 reverse-Z bit pattern. Paint never
@@ -15,7 +16,8 @@ struct OitPaintNode {
 }
 
 // One plane and one pixel produce the same physical key for fills, images and
-// ink, regardless of their independently rasterized or expanded quads.
+// ink, regardless of their independently rasterized or expanded quads. The key
+// includes the slack against one rasterized opaque surface in the same plane.
 fn oit_plane_depth(position: vec4f, plane: vec4f) -> f32 {
     let clip_plane = transpose(view.world_from_clip) * plane;
     if clip_plane.z == 0.0 {
@@ -28,11 +30,13 @@ fn oit_plane_depth(position: vec4f, plane: vec4f) -> f32 {
     // behind the hardware depth buffer, which then discards its ink at resolve.
     let origin = -plane.w * plane.xyz / dot(plane.xyz, plane.xyz);
     let clip_origin = view.clip_from_world * vec4f(origin, 1.0);
-    if clip_origin.w == 0.0 {
-        return -(dot(clip_plane.xy, ndc) + clip_plane.w) / clip_plane.z;
+    var depth = -(dot(clip_plane.xy, ndc) + clip_plane.w) / clip_plane.z;
+    if clip_origin.w != 0.0 {
+        let projected_origin = clip_origin.xyz / clip_origin.w;
+        depth = projected_origin.z
+            - dot(clip_plane.xy, ndc - projected_origin.xy) / clip_plane.z;
     }
-    let projected_origin = clip_origin.xyz / clip_origin.w;
-    return projected_origin.z - dot(clip_plane.xy, ndc - projected_origin.xy) / clip_plane.z;
+    return depth + coplanar_depth_slack(plane, depth, 1.0, 1.0);
 }
 
 fn oit_depth_key(depth: f32) -> u32 {

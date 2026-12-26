@@ -15,6 +15,8 @@ import bevy_pbr::render::{
     pbr_functions::calculate_view,
     view_transformations::position_world_to_clip,
 };
+@if(!MATERIAL_OIT_ENABLED)
+import hana_diegetic::plane_depth::coplanar_depth_slack;
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::io::VertexOutput;
 @if(!PREPASS_PIPELINE)
@@ -277,6 +279,10 @@ fn pull_vertex(vertex_index: u32, instance_index: u32) -> PulledVertex {
     var clip = position_world_to_clip(world.xyz);
 @if(!MATERIAL_OIT_ENABLED) {
     clip.z += run.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.z;
+    // Both the content and an opaque surface in its plane are rasterized quads.
+    if run.clip_depth_nudge >= 0.0 {
+        clip.z += coplanar_depth_slack(run.panel_plane, clip.z, clip.w, 2.0);
+    }
 }
     if run.tooltip_depth_priority != 0u {
         clip.z += (TOOLTIP_NDC_DEPTH_PRIORITY + TOOLTIP_TEXT_DEPTH_SEPARATION) * clip.w;

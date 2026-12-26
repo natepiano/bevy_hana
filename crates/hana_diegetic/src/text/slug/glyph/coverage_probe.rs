@@ -1481,7 +1481,7 @@ fn shader_mirror_matches_wesl() {
     // The edge-on fade scales glyph coverage after the mirrored math. The
     // probe models a face-on view, where that fade is 1.
     // Probe mirrors the full Y window and the two centre bands for tiny text.
-    const EXPECTED_SHADER_FNV1A: u64 = 0xcf6f_a04b_daf4_23a5;
+    const EXPECTED_SHADER_FNV1A: u64 = 0x1a14_a05d_cfc7_66a3;
     let actual = fnv1a_64(SHADER.as_bytes());
     assert_eq!(
         actual,

@@ -940,6 +940,41 @@ mod tests {
     }
 
     #[test]
+    fn only_layer_zero_and_higher_clear_an_opaque_surface_in_their_plane_without_oit() {
+        for (name, shader, record) in [
+            (
+                "sdf_panel.wesl",
+                include_str!("../shaders/sdf_panel.wesl"),
+                "record",
+            ),
+            (
+                "image_panel.wesl",
+                include_str!("../shaders/image_panel.wesl"),
+                "record",
+            ),
+            (
+                "analytic_path_vertex_pull.wesl",
+                include_str!("analytic_paths/analytic_path_vertex_pull.wesl"),
+                "run",
+            ),
+        ] {
+            let (_, guarded) = shader
+                .split_once(&format!("if {record}.clip_depth_nudge >= 0.0 {{"))
+                .expect("each panel shader limits its coplanar slack");
+            let (guarded, _) = guarded.split_once('}').expect("the limit has a body");
+            assert!(
+                guarded.contains("clip.z += coplanar_depth_slack("),
+                "{name}"
+            );
+            assert_eq!(
+                shader.matches("coplanar_depth_slack(").count(),
+                1,
+                "{name}: layers below zero stay behind the panel plane"
+            );
+        }
+    }
+
+    #[test]
     fn adjacent_panel_oit_layers_keep_two_packed_quanta_at_focus_distance() {
         let sdf = include_str!("../shaders/sdf_panel.wesl");
         let text = include_str!("analytic_paths/analytic_path.wesl");

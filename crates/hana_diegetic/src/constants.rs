@@ -29,6 +29,11 @@ pub(crate) const MATERIAL_TABLE_SHADER_HANDLE: Handle<Shader> =
 pub(crate) const DISPLAY_COMPENSATION_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("06886cf9-9783-4c84-85b5-e27fc9d17051");
 
+/// Stable handle to `plane_depth.wesl`, the shared depth slack of content that
+/// has an opaque surface in its plane.
+pub(crate) const PLANE_DEPTH_SHADER_HANDLE: Handle<Shader> =
+    uuid_handle!("5479e4b7-66a4-4ecb-acc6-3481392bd604");
+
 /// Stable handle to `sdf_material_table.wesl`, registered as a synchronous shader
 /// library so the `hana_diegetic::sdf_material_table` import composes
 /// deterministically for the batched SDF fragment path.

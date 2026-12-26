@@ -5,6 +5,8 @@ import bevy_pbr::render::{
     mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
 };
+@if(!MATERIAL_OIT_ENABLED)
+import hana_diegetic::plane_depth::coplanar_depth_slack;
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::io::VertexOutput;
 @if(!PREPASS_PIPELINE)
@@ -282,6 +284,10 @@ fn pull_sdf_vertex(vertex_index: u32, instance_index: u32) -> PulledSdfVertex {
     var clip = position_world_to_clip(world.xyz);
 @if(!MATERIAL_OIT_ENABLED) {
     clip.z += record.clip_depth_nudge * CLIP_DEPTH_NUDGE_PER_LAYER * clip.z;
+    // Both the content and an opaque surface in its plane are rasterized quads.
+    if record.clip_depth_nudge >= 0.0 {
+        clip.z += coplanar_depth_slack(record.panel_plane, clip.z, clip.w, 2.0);
+    }
 }
     if (record.flags & TOOLTIP_DEPTH_PRIORITY_FLAG) != 0u {
         clip.z += TOOLTIP_NDC_DEPTH_PRIORITY * clip.w;
@@ -666,12 +672,12 @@ fn fragment(
     let alpha_mode = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
     if alpha_mode != STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE {
         var oit_pos = in.position;
+        oit_pos.z = panel_plane_depth(in.position, record);
 @if(DEPTH_PREPASS) {
         if oit_pos.z * (1.0 + OIT_OCCLUSION_SLACK) < prepass_utils::prepass_depth(oit_pos, 0u) {
             discard;
         }
 }
-        oit_pos.z = panel_plane_depth(in.position, record);
         // Bevy 0.20 supplies premultiplied RGB except for AlphaMode::Blend.
         if alpha_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND {
             out.color = vec4<f32>(out.color.rgb * out.color.a, out.color.a);
