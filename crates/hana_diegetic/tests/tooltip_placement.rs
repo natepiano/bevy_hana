@@ -17,9 +17,11 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::camera::visibility::ViewVisibility;
 use bevy::ecs::system::RunSystemOnce;
 use bevy::mesh::Mesh3d;
+use bevy::picking::hover::HoverMap;
 use bevy::picking::mesh_picking::ray_cast::MeshRayCast;
 use bevy::picking::mesh_picking::ray_cast::MeshRayCastSettings;
 use bevy::picking::mesh_picking::ray_cast::RayCastVisibility;
+use bevy::picking::pointer::PointerId;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use bevy::transform::TransformPlugin;
@@ -29,6 +31,7 @@ use hana_diegetic::AlignX;
 use hana_diegetic::Anchor;
 use hana_diegetic::Border;
 use hana_diegetic::ClearWidgetFocus;
+use hana_diegetic::ComputedDiegeticPanel;
 use hana_diegetic::DiegeticPanel;
 use hana_diegetic::DiegeticPanelCommands;
 use hana_diegetic::DiegeticTextMeasurer;
@@ -44,6 +47,7 @@ use hana_diegetic::PanelPlane;
 use hana_diegetic::PanelWidgetReader;
 use hana_diegetic::Pt;
 use hana_diegetic::Px;
+use hana_diegetic::RenderCommandKind;
 use hana_diegetic::RequestWidgetFocus;
 use hana_diegetic::Sizing;
 use hana_diegetic::TOOLTIP_SHADOW_EXTENT;
@@ -52,6 +56,8 @@ use hana_diegetic::TextStyle;
 use hana_diegetic::TextWrap;
 use hana_diegetic::Tooltip;
 use hana_diegetic::TooltipCardOccupiedRegions;
+use hana_diegetic::TooltipCommandsExt;
+use hana_diegetic::TooltipHidden;
 use hana_diegetic::TooltipShown;
 use hana_diegetic::Unit;
 use hana_valence::AnchorFrame;
@@ -66,6 +72,9 @@ mod test_pointer;
 
 const VIEW: Vec2 = Vec2::new(800.0, 600.0);
 const MARGIN: f32 = 8.0;
+const FULL_ROOM: f32 = 65.0;
+const SLIDER_PREPARATION_UPDATES: usize = 10;
+const SLIDER_SETTLING_UPDATES: usize = 8;
 
 #[derive(Resource, Default)]
 struct Shows(Vec<Entity>);
@@ -1566,14 +1575,7 @@ fn world_reflows_into_room_before_far_floating_panel() {
     );
 }
 
-#[test]
-fn moving_overlay_away_restores_waiting_world_tooltip_width() {
-    let mut tooltip = Tooltip::new(El::new())
-        .show_after(Duration::from_millis(500))
-        .source_anchor(Anchor::CenterLeft)
-        .target_anchor(Anchor::CenterRight);
-    tooltip.text(Text::new("alpha ".repeat(100), TextStyle::new(20.0)).wrap(TextWrap::Words));
-    let mut scene = Scene::new(Vec3::new(-2.2, 0.0, 0.0), tooltip);
+fn add_tooltip_overlay(scene: &mut Scene) -> Entity {
     for y in [245.0, 355.0] {
         let blocker = DiegeticPanel::screen()
             .size(Px(100.0), Px(80.0))
@@ -1597,6 +1599,18 @@ fn moving_overlay_away_restores_waiting_world_tooltip_width() {
         .expect("floating overlay");
     let overlay = scene.app.world_mut().spawn(overlay).id();
     scene.app.update();
+    overlay
+}
+
+#[test]
+fn moving_overlay_away_restores_waiting_world_tooltip_width() {
+    let mut tooltip = Tooltip::new(El::new())
+        .show_after(Duration::from_millis(500))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    tooltip.text(Text::new("alpha ".repeat(100), TextStyle::new(20.0)).wrap(TextWrap::Words));
+    let mut scene = Scene::new(Vec3::new(-2.2, 0.0, 0.0), tooltip);
+    let overlay = add_tooltip_overlay(&mut scene);
     scene.app.world_mut().trigger(RequestWidgetFocus {
         window: scene.window,
         widget: scene.control,
@@ -1642,6 +1656,446 @@ fn moving_overlay_away_restores_waiting_world_tooltip_width() {
         scene.shown_count(),
         1,
         "tooltip should reveal after overlay moves"
+    );
+}
+
+#[derive(Resource, Default)]
+struct TooltipHideCount(usize);
+
+fn hover_slider_at(camera_x: f32) -> (Scene, Entity) {
+    hover_slider_with_tooltip(camera_x, clamp_reflow_tooltip())
+}
+
+fn hover_fixed_width_slider_at(camera_x: f32) -> (Scene, Entity) {
+    let mut tooltip = Tooltip::new(
+        El::column()
+            .width(Sizing::Fixed(Px(170.0).into()))
+            .height(Sizing::FIT),
+    )
+    .show_after(Duration::ZERO)
+    .with_label_size(Px(5.0))
+    .ink_padding(Px(0.0));
+    tooltip.text("Gain");
+    hover_slider_with_tooltip(camera_x, tooltip)
+}
+
+fn hover_slider_with_tooltip(camera_x: f32, tooltip: Tooltip) -> (Scene, Entity) {
+    let view = Vec2::new(265.0, 100.0);
+    let target = Rect::new(75.0, 12.0, 125.0, 88.0);
+    let size = target.size();
+    let tooltip = tooltip
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    let mut tree = LayoutBuilder::new(Px(size.x), Px(size.y));
+    tree.with(
+        El::new()
+            .size(Px(size.x), Px(size.y))
+            .slider("control", 0.0..=1.0)
+            .tooltip(tooltip),
+        |_| {},
+    );
+    let mut scene = orthographic_card_scene(view, target, tree.build());
+    scene
+        .app
+        .init_resource::<TooltipHideCount>()
+        .add_observer(|_: On<TooltipHidden>, mut count: ResMut<TooltipHideCount>| count.0 += 1);
+    let world = scene.app.world_mut();
+    let card = Rect::from_center_size(Vec2::ZERO, size);
+    world
+        .entity_mut(scene.control)
+        .insert(TooltipCardOccupiedRegions::new(scene.host, card, Vec::new()).beside_target(&[]));
+    // Give the headless slider a surface for mesh picking.
+    let mesh = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(4.0, 4.0, 0.1));
+    let surface = world
+        .spawn((
+            ChildOf(scene.control),
+            Mesh3d(mesh),
+            Transform::from_xyz(0.0, 0.0, 0.1),
+            Visibility::Visible,
+        ))
+        .id();
+    scene.app.update();
+    pan_over_slider(&mut scene, surface, camera_x);
+    for _ in 0..SLIDER_PREPARATION_UPDATES {
+        scene.app.update();
+        if scene.shown_count() > 0 {
+            assert_slider_hover(&scene, surface);
+        }
+    }
+    (scene, surface)
+}
+
+fn pan_over_slider(scene: &mut Scene, surface: Entity, camera_x: f32) {
+    // Picking needs the new camera pose before the transform systems run.
+    let pose = Transform::from_xyz(camera_x, 0.0, 5.0);
+    let world = scene.app.world_mut();
+    world
+        .entity_mut(scene.camera)
+        .insert((pose, GlobalTransform::from(pose)));
+    let point = world
+        .get::<GlobalTransform>(surface)
+        .expect("slider surface")
+        .translation();
+    test_pointer::move_world(&mut scene.app, scene.camera, point);
+}
+
+fn assert_slider_hover(scene: &Scene, surface: Entity) -> f32 {
+    let width = assert_slider_visible(scene, surface);
+    scene.assert_painted_inside(scene.placement_area(), "slider view");
+    width
+}
+
+fn assert_slider_visible(scene: &Scene, surface: Entity) -> f32 {
+    assert_eq!(scene.shown_count(), 1, "slider tooltip must reveal once");
+    let world = scene.app.world();
+    let hits = &world.resource::<HoverMap>()[&PointerId::Mouse];
+    assert!(
+        hits.contains_key(&surface),
+        "slider surface {surface:?}, hits {hits:?}"
+    );
+    assert_eq!(
+        world.resource::<TooltipHideCount>().0,
+        0,
+        "slider tooltip hid"
+    );
+    assert_eq!(
+        world.get::<Visibility>(scene.tooltip),
+        Some(&Visibility::Inherited),
+        "slider tooltip lost visibility"
+    );
+    let paint = scene.painted_bounds();
+    let slider = scene.bounds(scene.host);
+    assert!(
+        paint.min.x >= slider.max.x,
+        "expected paint {paint:?} to the right of {slider:?}"
+    );
+    world
+        .get::<DiegeticPanel>(scene.tooltip)
+        .expect("slider tooltip")
+        .world_width()
+}
+
+fn slider_tooltip_position_bits(scene: &Scene) -> [u32; 3] {
+    scene
+        .app
+        .world()
+        .get::<GlobalTransform>(scene.tooltip)
+        .expect("slider tooltip pose")
+        .translation()
+        .to_array()
+        .map(f32::to_bits)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExpectedSliderWidth {
+    Narrow,
+    Natural,
+    ChangeInProgress,
+}
+
+fn matches_fresh_dimension(actual: f32, fresh: f32) -> bool {
+    // The two tooltips measure their raster grids at different camera positions.
+    const RELATIVE_TOLERANCE: f32 = 1e-5;
+    (actual - fresh).abs() <= fresh.abs() * RELATIVE_TOLERANCE
+}
+
+#[test]
+fn held_slider_tooltip_restores_only_when_the_full_width_fits() {
+    use ExpectedSliderWidth::ChangeInProgress;
+    use ExpectedSliderWidth::Narrow;
+    use ExpectedSliderWidth::Natural;
+
+    const PARTIAL_ROOM: f32 = 10.0;
+    let gradual = &[
+        (5.0, Narrow),
+        (15.0, ChangeInProgress),
+        (25.0, ChangeInProgress),
+        (35.0, ChangeInProgress),
+        (45.0, ChangeInProgress),
+        (55.0, ChangeInProgress),
+        (FULL_ROOM, ChangeInProgress),
+    ][..];
+    let partial = &[(5.0, Narrow), (PARTIAL_ROOM, Narrow)][..];
+    let reverse = &[(FULL_ROOM, Narrow), (0.0, Natural)][..];
+    let hover: fn(f32) -> (Scene, Entity) = hover_slider_at;
+    for (open, path, settled) in [
+        (hover, gradual, Natural),
+        (hover, partial, Narrow),
+        (hover, reverse, Natural),
+        (hover_fixed_width_slider_at, gradual, Natural),
+    ] {
+        let (fresh, surface) = open(FULL_ROOM);
+        let natural = assert_slider_hover(&fresh, surface);
+        let fresh_height = tooltip_world_height(&fresh);
+        let full_paint = fresh.painted_bounds().width();
+        let (mut scene, surface) = open(0.0);
+        let narrow = assert_slider_hover(&scene, surface);
+        let room = scene.placement_area().max.x - scene.bounds(scene.host).max.x;
+        assert!(
+            narrow < natural && room + PARTIAL_ROOM < full_paint,
+            "path {path:?}, narrow {narrow}, fresh {natural}, room {room}, full paint {full_paint}"
+        );
+        let mut previous = narrow;
+        let mut position = slider_tooltip_position_bits(&scene);
+        for frame in 0..path.len() + SLIDER_SETTLING_UPDATES {
+            let expected = match path.get(frame) {
+                Some(&(x, expectation)) => {
+                    pan_over_slider(&mut scene, surface, x);
+                    expectation
+                },
+                None => settled,
+            };
+            scene.app.update();
+            // A restored tooltip stays wide when the camera returns to the edge.
+            let width = if matches!(path.last(), Some((0.0, Natural))) && frame > 0 {
+                assert_slider_visible(&scene, surface)
+            } else {
+                assert_slider_hover(&scene, surface)
+            };
+            let was_natural = matches_fresh_dimension(previous, natural);
+            if was_natural {
+                assert_eq!(
+                    width.to_bits(),
+                    previous.to_bits(),
+                    "path {path:?}, frame {frame}, width {width}, previous {previous}"
+                );
+            }
+            let available = scene.placement_area().max.x - scene.bounds(scene.host).max.x;
+            let expected = match expected {
+                ChangeInProgress if available < full_paint => Narrow,
+                ChangeInProgress if was_natural => Natural,
+                other => other,
+            };
+            let current = slider_tooltip_position_bits(&scene);
+            match expected {
+                Narrow => {
+                    assert_eq!(
+                        width.to_bits(),
+                        narrow.to_bits(),
+                        "path {path:?}, frame {frame}, width {width}, narrow {narrow}"
+                    );
+                    if frame >= path.len() {
+                        assert_eq!(
+                            current, position,
+                            "path {path:?}, frame {frame}, position bits changed"
+                        );
+                    }
+                },
+                Natural => {
+                    assert!(
+                        matches_fresh_dimension(width, natural),
+                        "path {path:?}, frame {frame}, width {width}, fresh {natural}"
+                    );
+                    let height = tooltip_world_height(&scene);
+                    assert!(
+                        matches_fresh_dimension(height, fresh_height),
+                        "path {path:?}, frame {frame}, height {height}, fresh {fresh_height}"
+                    );
+                },
+                ChangeInProgress => assert!(
+                    width.to_bits() == narrow.to_bits() || matches_fresh_dimension(width, natural),
+                    "path {path:?}, frame {frame}, width {width}, narrow {narrow}, fresh {natural}"
+                ),
+            }
+            previous = width;
+            position = current;
+        }
+    }
+}
+
+fn tooltip_world_height(scene: &Scene) -> f32 {
+    scene
+        .app
+        .world()
+        .get::<DiegeticPanel>(scene.tooltip)
+        .expect("tooltip")
+        .world_height()
+}
+
+fn replacement_slider_tooltip() -> Tooltip {
+    let mut tooltip = Tooltip::new(El::column())
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(5.0))
+        .ink_padding(Px(0.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    tooltip.text("Balance");
+    tooltip
+}
+
+#[test]
+fn new_slider_content_cancels_pending_width_restoration() {
+    let (original, surface) = hover_slider_at(FULL_ROOM);
+    let natural = assert_slider_hover(&original, surface);
+    let (fresh, surface) = hover_slider_with_tooltip(FULL_ROOM, replacement_slider_tooltip());
+    let expected = assert_slider_hover(&fresh, surface);
+    let (mut scene, surface) = hover_slider_at(0.0);
+    let narrow = assert_slider_hover(&scene, surface);
+    assert!(
+        expected < narrow && narrow < natural,
+        "replacement {expected}, narrow {narrow}, original {natural}"
+    );
+    pan_over_slider(&mut scene, surface, FULL_ROOM);
+    scene.app.update();
+    let pending = assert_slider_hover(&scene, surface);
+    assert_eq!(
+        pending.to_bits(),
+        narrow.to_bits(),
+        "pending {pending}, narrow {narrow}"
+    );
+    let world = scene.app.world_mut();
+    world
+        .commands()
+        .update_tooltip(scene.tooltip, replacement_slider_tooltip());
+    world.flush();
+    for _ in 0..SLIDER_SETTLING_UPDATES {
+        scene.app.update();
+        assert_slider_hover(&scene, surface);
+    }
+    let width = assert_slider_hover(&scene, surface);
+    assert!(
+        matches_fresh_dimension(width, expected),
+        "replacement {width}, fresh {expected}"
+    );
+    let layout = scene
+        .app
+        .world()
+        .get::<ComputedDiegeticPanel>(scene.tooltip)
+        .expect("tooltip layout")
+        .layout()
+        .solved()
+        .expect("solved tooltip");
+    let labels = layout
+        .commands
+        .iter()
+        .filter_map(|command| match &command.kind {
+            RenderCommandKind::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["Balance"], "replacement labels {labels:?}");
+}
+
+fn show_tooltip_below(view: Vec2) -> Scene {
+    let tooltip = clamp_reflow_tooltip()
+        .source_anchor(Anchor::Center)
+        .target_anchor(Anchor::Center)
+        .offset(PanelAnchorOffset::new(Px(0.0), Px(22.0)));
+    let target = Rect::from_center_size(
+        Vec2::new(view.x.mul_add(0.5, -44.0), 35.0),
+        Vec2::new(24.0, 10.0),
+    );
+    let mut scene = orthographic_tooltip_scene(view, target, tooltip);
+    scene.show();
+    scene
+}
+
+#[test]
+fn widening_the_view_keeps_a_slid_tooltip_below_its_control() {
+    let wide = Vec2::new(300.0, 110.0);
+    let fresh = show_tooltip_below(wide);
+    let natural = fresh.assert_visible_inside_view().width();
+    let mut scene = show_tooltip_below(Vec2::new(150.0, wide.y));
+    let narrow = scene.assert_visible_inside_view();
+    let control = scene.bounds(scene.host);
+    let shift = narrow.center() - control.center();
+    let slid_mostly_horizontal = shift.x.abs() > shift.y.abs();
+    assert!(
+        narrow.width() < natural && slid_mostly_horizontal && narrow.min.y > control.max.y,
+        "narrow {narrow:?}, control {control:?}, shift {shift:?}, fresh {natural}"
+    );
+    scene.view = wide;
+    let world = scene.app.world_mut();
+    world
+        .get_mut::<Window>(scene.window)
+        .expect("window")
+        .resolution
+        .set(wide.x, wide.y);
+    let mut projection = Projection::Orthographic(OrthographicProjection::default_3d());
+    projection.update(wide.x, wide.y);
+    {
+        let mut camera = world.get_mut::<Camera>(scene.camera).expect("camera");
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: wide.as_uvec2(),
+            scale_factor:  1.0,
+        });
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+    }
+    for _ in 0..SLIDER_SETTLING_UPDATES {
+        scene.app.update();
+        let paint = scene.assert_painted_inside(scene.placement_area(), "wider view");
+        let control = scene.bounds(scene.host);
+        assert!(
+            paint.min.y >= control.max.y,
+            "paint {paint:?} must stay below {control:?}"
+        );
+    }
+    let restored = scene.bounds(scene.tooltip).width();
+    assert!(
+        (restored - natural).abs() < 0.01,
+        "restored {restored}, fresh {natural}"
+    );
+}
+
+const ORDER_TEST_OVERLAY_LEFT: f32 = 215.0;
+
+fn show_tooltip_with_overlay(order: isize) -> Scene {
+    let mut tooltip = Tooltip::new(El::column())
+        .show_after(Duration::ZERO)
+        .with_label_size(Px(10.0))
+        .source_anchor(Anchor::CenterLeft)
+        .target_anchor(Anchor::CenterRight);
+    tooltip.text("word ".repeat(11).trim_end());
+    let mut scene = orthographic_tooltip_scene(VIEW, Rect::new(60.0, 280.0, 140.0, 320.0), tooltip);
+    add_floating_panel(
+        &mut scene,
+        Rect::new(ORDER_TEST_OVERLAY_LEFT, 220.0, 365.0, 380.0),
+    );
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Camera>(scene.camera)
+        .expect("camera")
+        .order = order;
+    scene.show();
+    scene
+}
+
+#[test]
+fn raising_camera_order_above_an_overlay_restores_tooltip_width() {
+    let fresh = show_tooltip_with_overlay(2);
+    let natural = fresh.assert_visible_inside_view();
+    let full_paint = fresh.painted_bounds();
+    let mut scene = show_tooltip_with_overlay(0);
+    let narrow = scene.assert_visible_inside_view();
+    let narrow_paint = scene.painted_bounds();
+    let control = scene.bounds(scene.host);
+    assert!(
+        narrow.min.x >= control.max.x
+            && narrow_paint.max.x < ORDER_TEST_OVERLAY_LEFT
+            && full_paint.max.x > ORDER_TEST_OVERLAY_LEFT
+            && narrow.width() < natural.width(),
+        "narrow {narrow:?}, paint {narrow_paint:?}, fresh {natural:?}, paint {full_paint:?}, control {control:?}"
+    );
+    scene
+        .app
+        .world_mut()
+        .get_mut::<Camera>(scene.camera)
+        .expect("camera")
+        .order = 2;
+    for _ in 0..SLIDER_SETTLING_UPDATES {
+        scene.app.update();
+        scene.assert_visible_inside_view();
+    }
+    let restored = scene.bounds(scene.tooltip);
+    let restored_paint = scene.painted_bounds();
+    assert!(
+        (restored.width() - natural.width()).abs() < 0.01
+            && restored.min.x >= control.max.x
+            && restored_paint.max.x > ORDER_TEST_OVERLAY_LEFT,
+        "restored {restored:?}, paint {restored_paint:?}, fresh {natural:?}, control {control:?}"
     );
 }
 

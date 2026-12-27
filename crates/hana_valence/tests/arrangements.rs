@@ -54,6 +54,7 @@ use bevy::log::tracing_subscriber::Layer;
 use bevy::log::tracing_subscriber::Registry;
 use bevy::log::tracing_subscriber::layer::Context;
 use bevy::log::tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
+use bevy::log::tracing_subscriber::util::SubscriberInitExt;
 use bevy::math::Quat;
 use bevy::math::Vec3;
 use bevy::scene::ScenePlugin;
@@ -2350,6 +2351,25 @@ impl FoldRecipe for DownstreamRecipe {
     }
 }
 
+#[derive(Clone, Default)]
+struct FoldRecipeWarnings(Arc<Mutex<Vec<String>>>);
+
+impl<S: Subscriber> Layer<S> for FoldRecipeWarnings {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if *event.metadata().level() != Level::WARN {
+            return;
+        }
+        event.record(&mut |field: &Field, value: &dyn Debug| {
+            if field.name() == "message" {
+                self.0
+                    .lock()
+                    .expect("fold warning log")
+                    .push(format!("{value:?}"));
+            }
+        });
+    }
+}
+
 #[test]
 fn a_downstream_recipe_folds_and_its_own_error_changes_no_hinge() {
     let mut app = app();
@@ -2362,12 +2382,26 @@ fn a_downstream_recipe_folds_and_its_own_error_changes_no_hinge() {
         ChainSelection,
         DownstreamRecipe(DownstreamBehavior::Fold),
     );
+    let warnings = FoldRecipeWarnings::default();
+    // Bevy uses log::warn. Install the log bridge for the command flush.
+    let guard = Registry::default().with(warnings.clone()).set_default();
     apply(
         &mut app,
         refused,
         ChainSelection,
         DownstreamRecipe(DownstreamBehavior::Fail),
     );
+    drop(guard);
+    let messages = std::mem::take(&mut *warnings.0.lock().expect("fold warning log"));
+    let [message] = messages.as_slice() else {
+        panic!("expected one fold warning, got {messages:?}");
+    };
+    let cause = "downstream recipe refused to fold";
+    let expected = format!("fold recipe failed for arrangement {refused:?}: {cause}");
+    // Bevy can append a backtrace after the first line.
+    let first_line = message.lines().next().expect("fold warning message");
+    assert!(first_line.ends_with(&expected), "{message}");
+    assert_eq!(message.matches(cause).count(), 1);
 
     for crease in chain_creases(&mut app, folded) {
         assert_eq!(

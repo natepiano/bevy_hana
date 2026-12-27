@@ -219,6 +219,7 @@ impl ArrangementCommandsExt for Commands<'_, '_> {
         self.queue_handled(
             move |world: &mut World| {
                 fold::apply_fold_recipe(world, arrangement_entity, &selection, &recipe)
+                    .map_err(|error| hana_kana::error_chain(&error).to_string())
             },
             warn,
         );

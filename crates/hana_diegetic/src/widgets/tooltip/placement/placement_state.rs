@@ -16,6 +16,7 @@ use bevy::prelude::Window;
 #[cfg(test)]
 use bevy::window::PrimaryWindow;
 
+use super::width_restore::WorldWidthRestore;
 use crate::layout::Unit;
 use crate::panel::PanelAttachment;
 use crate::panel::PanelScreenBounds;
@@ -35,6 +36,7 @@ pub(in crate::widgets::tooltip) struct TooltipPlacementState {
     pub(in crate::widgets::tooltip) result:     TooltipPlacementResult,
     pub(super) world_target:                    WorldTargetObservation,
     pub(super) world_occlusion:                 WorldTooltipOcclusion,
+    pub(super) world_width_restore:             WorldWidthRestore,
     pub(super) side_room_width:                 SideRoomWidth,
     world_view:                                 WorldTooltipViewObservation,
     world_side_room:                            WorldSideRoomObservation,
@@ -48,6 +50,7 @@ impl TooltipPlacementState {
             result: TooltipPlacementResult::Pending,
             world_target: WorldTargetObservation::Unobserved,
             world_occlusion: WorldTooltipOcclusion::SceneBound,
+            world_width_restore: WorldWidthRestore::Inactive,
             side_room_width: SideRoomWidth::Unused,
             world_view: WorldTooltipViewObservation::Unobserved,
             world_side_room: WorldSideRoomObservation::Unobserved,
@@ -56,6 +59,7 @@ impl TooltipPlacementState {
     }
 
     pub(in crate::widgets::tooltip) const fn reset_new_show(&mut self) {
+        self.cancel_world_width_restore();
         self.side_room_width = SideRoomWidth::Unused;
         self.world_occlusion = WorldTooltipOcclusion::SceneBound;
         self.result = TooltipPlacementResult::Pending;

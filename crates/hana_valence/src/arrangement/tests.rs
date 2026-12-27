@@ -461,12 +461,30 @@ fn provider_plan_retains_its_typed_selection_and_received_association() {
 
 #[test]
 fn provider_errors_preserve_the_downstream_error_source() {
-    let error = ArrangementError::provider(ProviderError);
-
-    assert_eq!(
-        core::error::Error::source(&error).map(std::string::ToString::to_string),
-        Some(String::from("provider authoring failed")),
-    );
+    let arrangement = Entity::PLACEHOLDER;
+    for (error, outer) in [
+        (
+            ArrangementError::provider(ProviderError),
+            "arrangement provider failed".to_owned(),
+        ),
+        (
+            ArrangementError::FoldRecipe {
+                arrangement,
+                source: Box::new(ProviderError),
+            },
+            format!("fold recipe failed for arrangement {arrangement:?}"),
+        ),
+    ] {
+        assert_eq!(
+            core::error::Error::source(&error).map(std::string::ToString::to_string),
+            Some(String::from("provider authoring failed")),
+        );
+        assert_eq!(error.to_string(), outer);
+        assert_eq!(
+            hana_kana::error_chain(&error).to_string(),
+            format!("{outer}: provider authoring failed"),
+        );
+    }
 }
 
 fn accepts_no_fold_plan(plan: ArrangementPlan<Infallible>) -> [Entity; 2] {

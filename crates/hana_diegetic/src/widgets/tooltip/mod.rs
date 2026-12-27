@@ -15,11 +15,13 @@ use bevy::prelude::Plugin;
 use bevy::prelude::PostUpdate;
 use bevy::prelude::PreUpdate;
 use bevy::prelude::Query;
+use bevy::prelude::SystemCondition;
 use bevy::prelude::SystemSet;
 use bevy::prelude::Update;
 use bevy::transform::TransformSystems;
 use declaration::TooltipPhase;
 use hana_valence::AnchorSystems;
+use materialization::WorldTooltipRasterFitAwaitingPlacement;
 
 use self::attachment::ScreenTooltipAttachmentCorrection;
 use self::attachment::attach_materialized_tooltips;
@@ -110,6 +112,21 @@ enum TooltipPlacementSystems {
     WorldDecide,
     WorldCommandsApplied,
     OccludersResolved,
+}
+
+fn world_tooltip_needs_fit(
+    tooltips: Query<(
+        &TooltipPhase,
+        &MaterializedTooltip,
+        Has<WorldTooltipResizeFitPending>,
+        Has<WorldTooltipRasterFitAwaitingPlacement>,
+    )>,
+) -> bool {
+    tooltips
+        .iter()
+        .any(|(phase, materialized, resize, raster)| {
+            materialized.space() == PanelSpace::World && (!phase.is_visible() || resize || raster)
+        })
 }
 
 fn world_tooltip_placement_requested(
@@ -264,13 +281,23 @@ fn register_tooltip_post_update_systems(app: &mut App) {
         PostUpdate,
         (
             reveal_ready_tooltips.in_set(TooltipSystems::Reveal),
+            placement::observe_visible_world_view
+                .after(panel::refresh_world_anchor_globals)
+                .before(placement::refresh_occluder_globals),
             resolve_world_tooltip_placements
                 .in_set(TooltipPlacementSystems::WorldDecide)
-                .run_if(tooltip_readiness_or_reveal),
+                .run_if(
+                    tooltip_readiness_or_reveal
+                        .and_then(world_tooltip_needs_fit)
+                        .or_else(placement::world_width_trial_requested),
+                ),
             placement::refresh_occluder_globals
                 .after(panel::refresh_world_anchor_globals)
                 .before(TooltipPlacementSystems::WorldDecide)
-                .run_if(world_tooltip_placement_requested),
+                .run_if(
+                    world_tooltip_placement_requested
+                        .or_else(placement::world_width_trial_requested),
+                ),
             ApplyDeferred.in_set(TooltipPlacementSystems::WorldCommandsApplied),
             placement::refresh_occluder_globals_after_resolve
                 .in_set(TooltipPlacementSystems::OccludersResolved)

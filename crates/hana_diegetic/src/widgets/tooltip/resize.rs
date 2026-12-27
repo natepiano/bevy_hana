@@ -110,6 +110,7 @@ pub(super) fn resize_world_tooltip(
         return;
     }
     let scale = new_size / old_size;
+    placement.cancel_world_width_restore();
     tooltip.resize_label_size(request.label_size, scale);
     pose.scale *= scale;
     *global = GlobalTransform::from(*pose);

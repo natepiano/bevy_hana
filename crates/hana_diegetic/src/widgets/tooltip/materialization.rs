@@ -1558,16 +1558,51 @@ pub(super) fn apply_tooltip_width_constraints(
         (
             Entity,
             &mut DiegeticPanel,
-            &TooltipWidthConstraintRequest,
+            Option<&TooltipWidthConstraintRequest>,
             Option<&TooltipWidthConstraint>,
             &mut TooltipReadiness,
+            &mut TooltipPlacementState,
+            &TooltipPhase,
+            &MaterializedTooltip,
+            &Tooltip,
+            Option<&WorldTooltipFrameProjection>,
         ),
-        With<MaterializedTooltip>,
+        Or<(
+            With<TooltipWidthConstraintRequest>,
+            With<TooltipWidthConstraint>,
+        )>,
     >,
+    windows: Query<&Window>,
+    defaults: Res<crate::cascade::PanelDefaults>,
+    surface_material: Res<TooltipSurfaceMaterial>,
+    text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
     mut commands: Commands,
 ) {
-    for (entity, mut panel, request, current, mut readiness) in &mut controllers {
-        match *request {
+    for (
+        entity,
+        mut panel,
+        request,
+        current,
+        mut readiness,
+        mut placement,
+        phase,
+        materialized,
+        tooltip,
+        frame,
+    ) in &mut controllers
+    {
+        let request = match request {
+            Some(request) => *request,
+            None if placement.natural_width_ready() && phase.is_visible() => {
+                TooltipWidthConstraintRequest::Restore
+            },
+            None if placement.natural_width_ready() => {
+                placement.cancel_world_width_restore();
+                continue;
+            },
+            None => continue,
+        };
+        match request {
             TooltipWidthConstraintRequest::Apply(max_width)
                 if current.is_some_and(|current| (current.0 - max_width).abs() <= f32::EPSILON) =>
             {
@@ -1588,8 +1623,45 @@ pub(super) fn apply_tooltip_width_constraints(
                     .entity(entity)
                     .remove::<TooltipWidthConstraintRequest>();
             },
-            TooltipWidthConstraintRequest::Restore => {
+            TooltipWidthConstraintRequest::Restore
+                if materialized.space() == PanelSpace::Screen =>
+            {
                 panel::constrain_fit_width(&mut panel, f32::MAX);
+                *readiness = TooltipReadiness::Pending;
+                commands
+                    .entity(entity)
+                    .remove::<(TooltipWidthConstraintRequest, TooltipWidthConstraint)>();
+            },
+            TooltipWidthConstraintRequest::Restore => {
+                // Rebuild from Tooltip::blueprint so Restore keeps fixed widths and the current
+                // raster grid.
+                let context = TooltipMaterializationContext {
+                    target:        materialized.target,
+                    presentation:  materialized.presentation,
+                    layout_unit:   materialized.layout_unit,
+                    render_layers: materialized.render_layers.clone(),
+                };
+                let Some(natural) = build_tooltip_panel(
+                    tooltip,
+                    tooltip.blueprint(),
+                    &context,
+                    &windows,
+                    &surface_material.0,
+                    defaults.panel_font_unit,
+                    TooltipTextMeasure::from_resources(text.as_ref()),
+                    frame.map_or(TooltipFrameRasterGrid::Unprojected, |frame| frame.grid),
+                ) else {
+                    commands
+                        .entity(entity)
+                        .remove::<TooltipWidthConstraintRequest>();
+                    placement.cancel_world_width_restore();
+                    continue;
+                };
+                commands.run_system_cached_with(
+                    panel::apply_precompose_helper_panel,
+                    (entity, natural),
+                );
+                placement.apply_width_attachment(entity, materialized, &mut commands);
                 *readiness = TooltipReadiness::Pending;
                 commands
                     .entity(entity)

@@ -404,7 +404,7 @@ where
 #[derive(Debug, Error)]
 pub enum ArrangementError {
     /// A provider-specific authoring operation failed.
-    #[error("arrangement provider failed: {source}")]
+    #[error("arrangement provider failed")]
     Provider {
         /// Original provider error, retained for error-chain inspection.
         #[source]
@@ -533,7 +533,7 @@ pub enum ArrangementError {
         arrangement: Entity,
     },
     /// A fold recipe rejected the selected groups.
-    #[error("fold recipe failed for arrangement {arrangement:?}: {source}")]
+    #[error("fold recipe failed for arrangement {arrangement:?}")]
     FoldRecipe {
         /// Arrangement controller whose hinges were left unchanged.
         arrangement: Entity,

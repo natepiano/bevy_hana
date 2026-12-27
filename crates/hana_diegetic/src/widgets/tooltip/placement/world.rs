@@ -64,6 +64,10 @@ use super::viewport::TooltipProjectedFootprint;
 use super::viewport::TooltipShiftBoundary;
 use super::viewport::TooltipSide;
 use super::viewport::TooltipSlide;
+use super::width_restore;
+use super::width_restore::WorldFitPurpose;
+use super::width_restore::WorldPlacementCamera;
+use super::width_restore::WorldWidthRestore;
 use super::world_target;
 use super::world_target::CardTooltipPlacement;
 use super::world_target::TargetControlRow;
@@ -208,15 +212,7 @@ pub(in crate::widgets::tooltip) fn resolve_world_tooltip_placements(
     >,
     anchor_geometry: Query<(&ResolvedAnchorGeometry, &GlobalTransform)>,
     card_sources: WorldTooltipCardSources,
-    cameras: Query<(
-        Ref<Camera>,
-        Ref<GlobalTransform>,
-        Option<Ref<RenderTarget>>,
-        Option<Ref<RenderLayers>>,
-    )>,
-    windows: Query<Ref<Window>>,
-    camera_transforms: Query<(Ref<Transform>, Option<&ChildOf>)>,
-    primary_window: Query<Entity, With<PrimaryWindow>>,
+    source: WorldPlacementCamera,
     screen_panels: Query<
         (
             Entity,
@@ -259,7 +255,13 @@ pub(in crate::widgets::tooltip) fn resolve_world_tooltip_placements(
         if materialized.space() != PanelSpace::World {
             continue;
         }
-        if phase.is_visible() && raster_fit.is_none() && resize_fit.is_none() {
+        let purpose = match (resize_fit, raster_fit) {
+            (Some(_), _) => WorldFitPurpose::Resize,
+            (_, Some(_)) => WorldFitPurpose::Raster,
+            _ if placement.world_width_restore.is_trial() => WorldFitPurpose::WidthTrial,
+            _ => WorldFitPurpose::Initial,
+        };
+        if phase.is_visible() && purpose == WorldFitPurpose::Initial {
             continue;
         }
         if matches!(width_request, Some(TooltipWidthConstraintRequest::Restore)) {
@@ -276,53 +278,88 @@ pub(in crate::widgets::tooltip) fn resolve_world_tooltip_placements(
             );
             continue;
         }
-        let camera_layers = presentation_camera
-            .and_then(|input| cameras.get(input.camera).ok())
-            .and_then(|(_, _, _, layers)| layers.map(|layers| layers.into_inner().clone()))
-            .unwrap_or_else(|| RenderLayers::layer(0));
+        let camera_layers = source.render_layers(presentation_camera.as_deref());
         let mut scene_occlusion =
             occluders.scene_occlusion(controller, materialized.target, camera_layers);
+        let width_limit = TooltipWidthLimit::from_constraint(width_constraint);
         let decision = keep_visible_world_tooltip_placement(
             tooltip,
             font_unit.0.0,
             materialized,
             phase,
-            resize_fit.is_some(),
+            purpose,
             panel,
             computed,
             panel_global,
             presentation_camera,
-            TooltipWidthLimit::from_constraint(width_constraint),
+            width_limit,
             &mut placement,
             &panels,
             &widgets,
             &panel_widgets,
             &anchor_geometry,
             &card_sources,
-            &cameras,
-            &windows,
-            &camera_transforms,
-            &primary_window,
+            &source,
             &screen_panels,
             &mut scene_occlusion,
         );
-        if matches!(
-            decision,
-            TooltipPlacementDecision::Move(_) | TooltipPlacementDecision::Fits
-        ) {
-            commands.entity(controller).remove::<(
-                WorldTooltipRasterFitAwaitingPlacement,
-                WorldTooltipResizeFitPending,
-            )>();
-        }
-        apply_world_placement_decision(
+        finish_world_fit(
             controller,
             materialized,
+            purpose,
+            panel,
+            width_limit,
             &mut placement,
             decision,
             &mut commands,
         );
     }
+}
+
+fn finish_world_fit(
+    controller: Entity,
+    materialized: &MaterializedTooltip,
+    purpose: WorldFitPurpose,
+    panel: &DiegeticPanel,
+    width_limit: TooltipWidthLimit,
+    placement: &mut Mut<'_, TooltipPlacementState>,
+    decision: TooltipPlacementDecision,
+    commands: &mut Commands<'_, '_>,
+) {
+    if purpose == WorldFitPurpose::WidthTrial {
+        TooltipPlacementState::finish_width_trial(placement, decision);
+        return;
+    }
+    if purpose == WorldFitPurpose::Initial
+        && matches!(width_limit, TooltipWidthLimit::Natural)
+        && matches!(
+            decision,
+            TooltipPlacementDecision::ConstrainWidth(_)
+                | TooltipPlacementDecision::ConstrainSideRoomWidth(_)
+        )
+    {
+        // Wait for ComputeLayout before a width constraint replaces the natural size.
+        let natural_size = Vec2::new(panel.width(), panel.height());
+        let natural_size_ready = natural_size.x > 0.0 && natural_size.y > 0.0;
+        if !natural_size_ready {
+            placement_state::set_tooltip_placement_result(
+                placement,
+                TooltipPlacementResult::Pending,
+            );
+            return;
+        }
+        placement.world_width_restore = WorldWidthRestore::Constrained(natural_size);
+    }
+    if matches!(
+        decision,
+        TooltipPlacementDecision::Move(_) | TooltipPlacementDecision::Fits
+    ) {
+        commands.entity(controller).remove::<(
+            WorldTooltipRasterFitAwaitingPlacement,
+            WorldTooltipResizeFitPending,
+        )>();
+    }
+    apply_world_placement_decision(controller, materialized, placement, decision, commands);
 }
 
 fn apply_world_placement_decision(
@@ -350,6 +387,7 @@ fn apply_world_placement_decision(
                 .insert(TooltipWidthConstraintRequest::Apply(width));
         },
         TooltipPlacementDecision::RestoreWidth => {
+            placement.cancel_world_width_restore();
             placement.side_room_width = SideRoomWidth::Unused;
             placement_state::set_tooltip_placement_result(
                 placement,
@@ -667,7 +705,7 @@ fn keep_visible_world_tooltip_placement(
     font_unit: Unit,
     materialized: &MaterializedTooltip,
     phase: &TooltipPhase,
-    resize_fit: bool,
+    purpose: WorldFitPurpose,
     panel: &DiegeticPanel,
     computed: &ComputedDiegeticPanel,
     panel_global: &GlobalTransform,
@@ -682,15 +720,7 @@ fn keep_visible_world_tooltip_placement(
     >,
     anchor_geometry: &Query<(&ResolvedAnchorGeometry, &GlobalTransform)>,
     card_sources: &WorldTooltipCardSources<'_, '_>,
-    cameras: &Query<(
-        Ref<Camera>,
-        Ref<GlobalTransform>,
-        Option<Ref<RenderTarget>>,
-        Option<Ref<RenderLayers>>,
-    )>,
-    windows: &Query<Ref<Window>>,
-    camera_transforms: &Query<(Ref<Transform>, Option<&ChildOf>)>,
-    primary_window: &Query<Entity, With<PrimaryWindow>>,
+    source: &WorldPlacementCamera<'_, '_>,
     screen_panels: &Query<
         (
             Entity,
@@ -706,6 +736,13 @@ fn keep_visible_world_tooltip_placement(
     >,
     scene_occlusion: &mut SceneOcclusion<'_, '_, '_>,
 ) -> TooltipPlacementDecision {
+    let trial;
+    let panel = if let WorldWidthRestore::Trial(size, ..) = placement.world_width_restore {
+        trial = width_restore::measure_natural_panel(panel, size);
+        &trial
+    } else {
+        panel
+    };
     let geometry = match resolve_world_tooltip_geometry(
         tooltip,
         font_unit,
@@ -721,17 +758,29 @@ fn keep_visible_world_tooltip_placement(
         panel_widgets,
         anchor_geometry,
         card_sources,
-        cameras,
-        windows,
-        camera_transforms,
-        primary_window,
+        source,
         screen_panels,
         scene_occlusion,
     ) {
         Ok(geometry) => geometry,
         Err(decision) => return decision,
     };
-    if phase.is_visible() && !resize_fit {
+    if purpose == WorldFitPurpose::WidthTrial {
+        return projected_world_tooltip_placement(
+            materialized,
+            &geometry.target,
+            panel,
+            panel_global,
+            &geometry.camera_view(),
+            placement,
+            screen_panels,
+            &source.primary_window,
+            geometry.window_size,
+            &geometry.neighbouring_controls,
+            scene_occlusion,
+        );
+    }
+    if phase.is_visible() && purpose == WorldFitPurpose::Raster {
         return snap_refitted_world_tooltip(panel, computed, panel_global, placement, &geometry);
     }
     fit_world_tooltip(
@@ -743,7 +792,7 @@ fn keep_visible_world_tooltip_placement(
         placement,
         &geometry,
         screen_panels,
-        primary_window,
+        &source.primary_window,
         scene_occlusion,
     )
 }
@@ -822,15 +871,7 @@ fn resolve_world_tooltip_geometry<'a>(
     >,
     anchor_geometry: &Query<(&ResolvedAnchorGeometry, &GlobalTransform)>,
     card_sources: &WorldTooltipCardSources<'_, '_>,
-    cameras: &'a Query<(
-        Ref<Camera>,
-        Ref<GlobalTransform>,
-        Option<Ref<RenderTarget>>,
-        Option<Ref<RenderLayers>>,
-    )>,
-    windows: &Query<Ref<Window>>,
-    camera_transforms: &Query<(Ref<Transform>, Option<&ChildOf>)>,
-    primary_window: &Query<Entity, With<PrimaryWindow>>,
+    source: &'a WorldPlacementCamera<'_, '_>,
     screen_panels: &Query<
         (
             Entity,
@@ -846,36 +887,23 @@ fn resolve_world_tooltip_geometry<'a>(
     >,
     scene_occlusion: &mut SceneOcclusion<'_, '_, '_>,
 ) -> Result<WorldTooltipGeometrySnapshot<'a>, TooltipPlacementDecision> {
-    let camera_entity = presentation_camera.as_ref().map(|input| input.camera);
-    let Some(initial_camera_view) = presentation_camera.and_then(|input| {
-        compatible_tooltip_camera(input, materialized, cameras, windows, primary_window)
-    }) else {
-        return Err(TooltipPlacementDecision::Unavailable);
-    };
-    let camera = initial_camera_view.camera;
-    let current_camera =
-        camera_entity.and_then(|entity| current_camera_transform(entity, camera_transforms));
-    let camera_transform = current_camera
-        .as_ref()
-        .map_or(*initial_camera_view.global_transform, |(global, _)| *global);
+    let input = presentation_camera.ok_or(TooltipPlacementDecision::Unavailable)?;
+    let (initial, camera_transform, window_size) =
+        source.measure_world_camera(input, materialized)?;
+    let camera = initial.camera;
     let mut camera_view = TooltipCameraView {
-        camera:           initial_camera_view.camera,
         global_transform: &camera_transform,
-        window:           initial_camera_view.window,
-        viewport:         initial_camera_view.viewport,
-        inputs_changed:   initial_camera_view.inputs_changed
-            || current_camera.as_ref().is_some_and(|(_, changed)| *changed),
+        ..initial
     };
-    let window_size = camera_view
-        .camera
-        .logical_target_size()
-        .ok_or(TooltipPlacementDecision::Unavailable)?;
+    if !phase.is_visible() {
+        source.record_world_camera(placement, &camera_view, window_size);
+    }
     camera_view.viewport = world_placement_area(
         &camera_view,
         materialized.target,
         window_size,
         screen_panels,
-        primary_window,
+        &source.primary_window,
     );
     let Some(target) = world_target::world_tooltip_target(
         materialized,
@@ -903,12 +931,14 @@ fn resolve_world_tooltip_geometry<'a>(
         materialized,
         window_size,
         screen_panels,
-        primary_window,
+        &source.primary_window,
         scene_occlusion,
     ) {
         return Err(TooltipPlacementDecision::Unavailable);
     }
-    if world_width_restore_needed(placement, &target, phase, width_limit, &camera_view) {
+    if !placement.world_width_restore.is_trial()
+        && world_width_restore_needed(placement, &target, phase, width_limit, &camera_view)
+    {
         return Err(TooltipPlacementDecision::RestoreWidth);
     }
     let Some(source) = world_source_footprint(
@@ -1644,6 +1674,9 @@ fn projected_world_tooltip_placement(
     for &pass in passes {
         let mut spots = Vec::new();
         for (side, slide) in slides_for_placement_pass(preferred, target, camera.viewport, pass) {
+            if !placement.allows_world_side(side) {
+                continue;
+            }
             let (source_anchor, target_anchor, layout_offset) =
                 world_candidate_layout(authored_layout, authored, preferred, side, target, camera);
             let attachment = panel_attachment(source_anchor, target_anchor, layout_offset);
@@ -1685,23 +1718,7 @@ fn projected_world_tooltip_placement(
                 }
             }
         }
-        // Spots clear of the border first, then fewest covered regions; the
-        // stable sort keeps side and shift order on ties.
-        spots.sort_by(|(left, ..), (right, ..)| {
-            (left.crosses_border, left.covered)
-                .cmp(&(right.crosses_border, right.covered))
-                .then_with(|| {
-                    if matches!(
-                        target.placement_area,
-                        WorldTooltipPlacementArea::AdjacentCard(_)
-                    ) {
-                        left.tangent_displacement
-                            .total_cmp(&right.tangent_displacement)
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-        });
+        sort_world_help_spots(&mut spots, target);
         let overflow = |spot: &HelpSpot| {
             world_tooltip_candidate_overflow(
                 panel,
@@ -1727,7 +1744,10 @@ fn projected_world_tooltip_placement(
             neighbouring_controls,
             overflow,
         ) {
-            if placement.world_occlusion != spot.occlusion {
+            TooltipPlacementState::record_accepted_side(placement, spot.side);
+            if !placement.world_width_restore.is_trial()
+                && placement.world_occlusion != spot.occlusion
+            {
                 placement.world_occlusion = spot.occlusion;
             }
             let current_attachment = placement.attachment;
@@ -1739,6 +1759,29 @@ fn projected_world_tooltip_placement(
         }
     }
     TooltipPlacementDecision::Unavailable
+}
+
+/// Rank `HelpSpot` values by `crosses_border` and `covered`. Adjacent cards also use
+/// `tangent_displacement`.
+fn sort_world_help_spots(
+    spots: &mut [(HelpSpot, WorldTooltipCandidate, Vec2)],
+    target: &WorldTooltipTarget,
+) {
+    spots.sort_by(|(left, ..), (right, ..)| {
+        (left.crosses_border, left.covered)
+            .cmp(&(right.crosses_border, right.covered))
+            .then_with(|| {
+                if matches!(
+                    target.placement_area,
+                    WorldTooltipPlacementArea::AdjacentCard(_)
+                ) {
+                    left.tangent_displacement
+                        .total_cmp(&right.tangent_displacement)
+                } else {
+                    Ordering::Equal
+                }
+            })
+    });
 }
 
 fn first_clear_world_help_spot(
@@ -2050,6 +2093,7 @@ fn checked_world_help_spot(
         return WorldSpotEvaluation::Refused;
     };
     WorldSpotEvaluation::Fits(HelpSpot {
+        side,
         attachment,
         painted: placed.painted,
         crosses_border: !target.placement_area.clears_border(placed.painted),
@@ -2410,6 +2454,7 @@ enum CardSpotFit {
 /// One spot a help box may take, with what it paints and the occupied card
 /// regions it covers.
 struct HelpSpot {
+    side:                 TooltipSide,
     attachment:           PanelAttachment,
     painted:              PanelScreenBounds,
     /// Whether it lies across the border it keeps clear of, kept only when no
@@ -2958,9 +3003,9 @@ fn panel_attachment(
     )
 }
 
-fn current_camera_transform(
+pub(super) fn current_camera_transform(
     camera: Entity,
-    transforms: &Query<(Ref<Transform>, Option<&ChildOf>)>,
+    transforms: &Query<(Ref<Transform>, Option<Ref<ChildOf>>)>,
 ) -> Option<(GlobalTransform, bool)> {
     let mut entity = camera;
     let mut chain = Vec::new();
@@ -2983,7 +3028,7 @@ fn current_camera_transform(
     Some((global, changed))
 }
 
-fn compatible_tooltip_camera<'a>(
+pub(super) fn compatible_tooltip_camera<'a>(
     input: Ref<'_, TooltipPresentationCamera>,
     materialized: &MaterializedTooltip,
     cameras: &'a Query<(

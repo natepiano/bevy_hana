@@ -193,6 +193,9 @@ impl TooltipCommandsExt for Commands<'_, '_> {
             // Only a built surface rebuilds now. An unbuilt tooltip reads the new
             // content when hover first prepares it, so hidden help builds no surface.
             if materialized {
+                if let Some(mut placement) = entity.get_mut::<TooltipPlacementState>() {
+                    placement.cancel_world_width_restore();
+                }
                 entity.insert((TooltipContentChanged, PrepareTooltip));
             }
         });
