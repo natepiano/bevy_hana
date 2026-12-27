@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bevy::curve::easing::EaseFunction;
+use bevy::ecs::system::CachedSystemId;
+use bevy::ecs::system::SystemId;
 use bevy::prelude::Assets;
 use bevy::prelude::Camera;
 use bevy::prelude::Children;
@@ -9,6 +11,7 @@ use bevy::prelude::Commands;
 use bevy::prelude::Entity;
 use bevy::prelude::EntityEvent;
 use bevy::prelude::GlobalTransform;
+use bevy::prelude::In;
 use bevy::prelude::Mesh;
 use bevy::prelude::On;
 use bevy::prelude::Projection;
@@ -159,6 +162,7 @@ impl AnimateToFit {
 pub(crate) fn on_animate_to_fit(
     event: On<AnimateToFit>,
     mut commands: Commands,
+    neighbours: Option<Res<CachedSystemId<AnimateToFit>>>,
     cameras: Query<&Camera>,
     projections: Query<&Projection>,
     orbit_cameras: Query<(), With<OrbitCam>>,
@@ -183,6 +187,16 @@ pub(crate) fn on_animate_to_fit(
         &global_transform_query,
         &meshes,
     );
+    // The host can widen the prepared move before animation admission.
+    if let Some(system) = neighbours
+        && let Ok(animation) = preparation
+    {
+        commands.run_system_with(
+            SystemId::<In<PlayAnimation>>::from_entity(system.entity),
+            animation,
+        );
+        return;
+    }
     request::finish_higher_camera_request_preparation(
         &mut commands,
         camera,
