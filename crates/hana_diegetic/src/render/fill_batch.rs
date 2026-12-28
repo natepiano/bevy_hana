@@ -1785,6 +1785,7 @@ struct SdfBatchRouteWakeInputs<'w, 's> {
     panels:             Query<'w, 's, Entity, ChangedSdfPanelInput>,
     tooltip_hosts:      Query<'w, 's, (), Or<(Changed<TooltipFor>, Changed<WidgetOf>)>>,
     visibility:         BatchVisibilityChanges<'w, 's>,
+    ancestors:          AncestorVisibility<'w, 's>,
     disabled:           Query<'w, 's, (), With<Disabled>>,
     removed_brightness: RemovedComponents<'w, 's, Resolved<Brightness>>,
 }
@@ -2215,9 +2216,16 @@ fn take_dirty_sdf_panels(
     wake: &mut SdfBatchRouteWakeInputs,
     assets: &SdfBatchRouteAssets,
 ) -> HashSet<Entity> {
-    let visibility_changes: HashSet<_> = wake.visibility.read().collect();
+    // A disabled panel can still own surfaces after it leaves the panel query.
+    let visibility_changes: HashSet<_> = wake
+        .visibility
+        .read_subtrees()
+        .into_iter()
+        .filter(|&entity| {
+            panels.contains(entity) || surfaces.panel_surfaces(entity).next().is_some()
+        })
+        .collect();
     let full_pass = !wake.tooltip_hosts.is_empty()
-        || !visibility_changes.is_empty()
         || assets.standard_materials.is_changed()
         || assets.sdf_default.is_changed()
         || assets.lighting_default.is_changed()
@@ -2232,7 +2240,13 @@ fn take_dirty_sdf_panels(
             .filter(|&entity| panels.contains(entity)),
     );
     if full_pass {
-        dirty_panels.extend(panels.iter().map(|(entity, ..)| entity));
+        // A shown panel is in `visibility_changes`, so a hidden one can wait.
+        dirty_panels.extend(
+            panels
+                .iter()
+                .map(|(entity, ..)| entity)
+                .filter(|&entity| !wake.ancestors.is_hidden(entity)),
+        );
     } else if assets.brightness_default.is_changed() {
         dirty_panels.extend(
             panels
@@ -2254,7 +2268,6 @@ fn route_sdf_batch_records(
     mut wake: SdfBatchRouteWakeInputs,
     panel_treatments: SdfPanelTreatmentQueries,
     tooltip_hosts: TooltipHosts,
-    mut ancestor_visibility: AncestorVisibility,
     mut store: ResMut<SdfBatchStore>,
     mut perf: ResMut<DiegeticPerfStats>,
     #[cfg(test)] mut counts: Option<ResMut<SdfBatchRouteCounts>>,
@@ -2300,7 +2313,7 @@ fn route_sdf_batch_records(
         };
         // Hidden panels keep their frame-table rows and SDF batch records so a
         // `Visibility` change updates the existing GPU buffer allocation.
-        let panel_hidden = ancestor_visibility.is_hidden(panel_entity);
+        let panel_hidden = wake.ancestors.is_hidden(panel_entity);
         let panel_lighting =
             resolved_lighting.map_or(*assets.lighting_default, |resolved| resolved.0);
         let brightness = assets.brightness_default.resolve(resolved_brightness);
@@ -8937,6 +8950,114 @@ mod tests {
             .insert(Visibility::Inherited);
         app.update();
         assert_eq!(sdf_records(&app)[0].paint_mask.bits(), shown_mask);
+    }
+
+    #[test]
+    fn a_material_change_visits_only_visible_sdf_panels() {
+        const CHANGED_METALLIC: f32 = 0.77;
+        const HIDDEN_PANELS: usize = 30;
+
+        let mut app = sdf_pipeline_app();
+        let tool = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Hidden))
+            .id();
+        for _ in 0..HIDDEN_PANELS {
+            let panel = spawn_sdf_panel(
+                &mut app,
+                single_surface_tree(Color::WHITE),
+                StandardMaterial::default(),
+            );
+            app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        }
+        spawn_sdf_panel(
+            &mut app,
+            single_surface_tree(Color::WHITE),
+            StandardMaterial::default(),
+        );
+        settle_sdf_pipeline(&mut app);
+
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let ids: Vec<_> = materials.ids().collect();
+        for id in ids {
+            if let Some(mut material) = materials.get_mut(id) {
+                material.metallic = CHANGED_METALLIC;
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<SdfBatchRouteCounts>().visits,
+            1,
+            "a material change does no work for a hidden panel"
+        );
+        let visible: Vec<_> = sdf_records(&app)
+            .into_iter()
+            .filter(|record| record.paint_mask.bits() != 0)
+            .collect();
+        assert_eq!(visible.len(), 1);
+        for record in &visible {
+            assert_same_f32(fill_row_metallic(&app, record), CHANGED_METALLIC);
+        }
+
+        app.world_mut()
+            .entity_mut(tool)
+            .insert(Visibility::Inherited);
+        app.update();
+        let records = sdf_records(&app);
+        assert_eq!(records.len(), HIDDEN_PANELS + 1);
+        for record in &records {
+            assert_ne!(record.paint_mask.bits(), 0);
+            assert_same_f32(fill_row_metallic(&app, record), CHANGED_METALLIC);
+        }
+    }
+
+    #[test]
+    fn a_visibility_change_visits_only_the_sdf_panels_below_it() {
+        const OTHER_PANELS: usize = 30;
+
+        let mut app = sdf_pipeline_app();
+        for _ in 0..OTHER_PANELS {
+            spawn_sdf_panel(
+                &mut app,
+                single_surface_tree(Color::WHITE),
+                StandardMaterial::default(),
+            );
+        }
+        let tool = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Inherited))
+            .id();
+        let panel = spawn_sdf_panel(
+            &mut app,
+            single_surface_tree(Color::WHITE),
+            StandardMaterial::default(),
+        );
+        app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        let marker = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Inherited))
+            .id();
+        settle_sdf_pipeline(&mut app);
+
+        app.world_mut()
+            .entity_mut(marker)
+            .insert(Visibility::Hidden);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SdfBatchRouteCounts>().visits,
+            0,
+            "an entity without panels causes no panel work"
+        );
+
+        app.world_mut().entity_mut(tool).insert(Visibility::Hidden);
+        app.update();
+        assert_eq!(app.world().resource::<SdfBatchRouteCounts>().visits, 1);
+        let hidden: Vec<_> = sdf_records(&app)
+            .into_iter()
+            .filter(|record| record.paint_mask.bits() == 0)
+            .map(|record| record.record_key.panel)
+            .collect();
+        assert_eq!(hidden, [panel]);
     }
 
     #[test]

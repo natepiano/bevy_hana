@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use bevy::prelude::App;
 use bevy::prelude::Entity;
 use bevy::prelude::IntoScheduleConfigs;
+use bevy::prelude::Local;
 use bevy::prelude::Plugin;
 use bevy::prelude::PreUpdate;
 use bevy::prelude::Resource;
@@ -49,6 +50,7 @@ pub use latches::CameraSlowModeState;
 use latches::clear_latches_on_mode_replaced;
 use snapshot::CameraRoutingSnapshot;
 use snapshot::CameraRoutingSnapshotFlags;
+use snapshot::RoutingQueries;
 use snapshot::collect_camera_snapshots;
 use snapshot::collect_window_snapshots;
 
@@ -108,10 +110,10 @@ impl Plugin for CameraInputRoutingPlugin {
     }
 }
 
-fn resolve_camera_input_routing(world: &mut World) {
+fn resolve_camera_input_routing(world: &mut World, mut queries: Local<RoutingQueries>) {
     let camera_input_routing_config = *world.resource::<CameraInputRoutingConfig>();
-    let windows = collect_window_snapshots(world);
-    let snapshots = collect_camera_snapshots(world, &windows);
+    let windows = collect_window_snapshots(world, &mut queries);
+    let snapshots = collect_camera_snapshots(world, &windows, &mut queries);
     let available_cameras = snapshots
         .iter()
         .filter(|snapshot| {

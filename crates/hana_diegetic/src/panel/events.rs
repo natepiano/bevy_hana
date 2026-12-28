@@ -4,6 +4,7 @@ use bevy::prelude::Commands;
 use bevy::prelude::Component;
 use bevy::prelude::Entity;
 use bevy::prelude::EntityEvent;
+use bevy::prelude::Mut;
 use bevy::prelude::Vec2;
 
 use super::constants::PANEL_RESIZE_EPSILON;
@@ -106,37 +107,24 @@ pub(crate) struct LastPanelDimensions {
     last: Option<PanelDimensions>,
 }
 
-enum DimensionRecord {
-    Unchanged,
-    Changed { previous: Option<PanelDimensions> },
-}
-
-impl LastPanelDimensions {
-    fn record(&mut self, dimensions: PanelDimensions) -> DimensionRecord {
-        match self.last {
-            Some(previous) if !dimensions.differs_from(previous) => DimensionRecord::Unchanged,
-            previous => {
-                self.last = Some(dimensions);
-                DimensionRecord::Changed { previous }
-            },
-        }
-    }
-}
-
+/// Triggers [`PanelDimensionsChanged`] and writes `last` only when the
+/// dimensions differ, so an idle panel does not count as changed.
 pub(crate) fn trigger_panel_dimensions_changed(
     commands: &mut Commands,
     entity: Entity,
     panel: &DiegeticPanel,
     computed: &ComputedDiegeticPanel,
-    last: &mut LastPanelDimensions,
+    last: &mut Mut<LastPanelDimensions>,
 ) {
     if !computed.is_solved() {
         return;
     }
     let dimensions = PanelDimensions::from_panel(panel, computed);
-    let DimensionRecord::Changed { previous } = last.record(dimensions) else {
+    let previous = last.last;
+    if previous.is_some_and(|previous| !dimensions.differs_from(previous)) {
         return;
-    };
+    }
+    last.last = Some(dimensions);
     commands
         .entity(entity)
         .trigger(move |current_entity| PanelDimensionsChanged {
@@ -157,4 +145,64 @@ pub(super) fn trigger_panel_changed(
             entity: current_entity,
             kind,
         });
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use bevy::ecs::change_detection::Tick;
+    use bevy::prelude::App;
+    use bevy::prelude::DetectChanges;
+    use bevy::prelude::MinimalPlugins;
+
+    use super::*;
+    use crate::HeadlessLayoutPlugin;
+    use crate::LayoutBuilder;
+    use crate::Mm;
+    use crate::text::DiegeticTextMeasurer;
+
+    const PANEL_WIDTH_MM: f32 = 50.0;
+    const WIDER_PANEL_WIDTH_MM: f32 = 80.0;
+
+    fn last_write(app: &App, panel: Entity) -> Tick {
+        app.world()
+            .entity(panel)
+            .get_ref::<LastPanelDimensions>()
+            .expect("panel keeps its last dimensions")
+            .last_changed()
+    }
+
+    #[test]
+    fn an_idle_panel_does_not_write_its_last_dimensions() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(DiegeticTextMeasurer::default())
+            .add_plugins(HeadlessLayoutPlugin);
+        let panel = app
+            .world_mut()
+            .spawn(
+                DiegeticPanel::world()
+                    .size(Mm(PANEL_WIDTH_MM), Mm(PANEL_WIDTH_MM))
+                    .with_tree(LayoutBuilder::new(PANEL_WIDTH_MM, PANEL_WIDTH_MM).build())
+                    .build()
+                    .expect("panel builds"),
+            )
+            .id();
+        app.update();
+        app.update();
+        let settled = last_write(&app, panel);
+
+        app.update();
+        assert_eq!(last_write(&app, panel), settled, "an idle frame writes");
+
+        app.world_mut()
+            .get_mut::<DiegeticPanel>(panel)
+            .expect("panel exists")
+            .set_width(WIDER_PANEL_WIDTH_MM);
+        app.update();
+        assert_ne!(last_write(&app, panel), settled, "a new width is recorded");
+    }
 }

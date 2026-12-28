@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use bevy::camera::RenderTarget;
 use bevy::prelude::Camera;
 use bevy::prelude::Entity;
+use bevy::prelude::FromWorld;
 use bevy::prelude::Has;
+use bevy::prelude::QueryState;
 use bevy::prelude::Rect;
 use bevy::prelude::Vec2;
 use bevy::prelude::Window;
@@ -153,25 +155,54 @@ struct CameraSnapshotInputs<'a> {
     explicit_metrics: Option<&'a CameraInputSurfaceMetrics>,
 }
 
-pub(super) fn collect_window_snapshots(world: &mut World) -> WindowSnapshots {
-    let mut snapshots = WindowSnapshots::default();
+type CameraRoutingInputs<K> = (
+    Entity,
+    &'static Camera,
+    &'static RenderTarget,
+    Option<&'static CameraManual<K>>,
+    Option<&'static CameraInputDisabled>,
+    Has<CameraScrollInputDisabled>,
+    Option<&'static CameraSequencePlayback>,
+    Option<&'static CameraInputInterruptBehavior>,
+    Option<&'static CameraInputSurfaceMetrics>,
+);
 
-    let mut primary_query = world.query_filtered::<&Window, With<PrimaryWindow>>();
-    if let Ok(window) = primary_query.single(world) {
+pub(super) struct RoutingQueries {
+    primary: QueryState<&'static Window, With<PrimaryWindow>>,
+    other:   QueryState<(Entity, &'static Window), Without<PrimaryWindow>>,
+    orbit:   QueryState<CameraRoutingInputs<OrbitCamKind>, With<OrbitCam>>,
+    free:    QueryState<CameraRoutingInputs<FreeCamKind>, (With<FreeCam>, Without<OrbitCam>)>,
+}
+
+impl FromWorld for RoutingQueries {
+    fn from_world(world: &mut World) -> Self {
+        Self {
+            primary: world.query_filtered(),
+            other:   world.query_filtered(),
+            orbit:   world.query_filtered(),
+            free:    world.query_filtered(),
+        }
+    }
+}
+
+pub(super) fn collect_window_snapshots(
+    world: &World,
+    queries: &mut RoutingQueries,
+) -> WindowSnapshots {
+    let mut snapshots = WindowSnapshots::default();
+    if let Ok(window) = queries.primary.single(world) {
         snapshots.insert(WindowKey::Primary, window);
     }
-
-    let mut other_query = world.query_filtered::<(Entity, &Window), Without<PrimaryWindow>>();
-    for (entity, window) in other_query.iter(world) {
+    for (entity, window) in queries.other.iter(world) {
         snapshots.insert(WindowKey::Entity(entity), window);
     }
-
     snapshots
 }
 
 pub(super) fn collect_camera_snapshots(
-    world: &mut World,
+    world: &World,
     windows: &WindowSnapshots,
+    queries: &mut RoutingQueries,
 ) -> Vec<CameraRoutingSnapshot> {
     let mut snapshots = Vec::new();
     let drag_claimed = matches!(
@@ -179,19 +210,7 @@ pub(super) fn collect_camera_snapshots(
         Some(CameraDragClaim::Claimed)
     );
 
-    let mut orbit_query = world.query_filtered::<(
-        Entity,
-        &Camera,
-        &RenderTarget,
-        Option<&CameraManual<OrbitCamKind>>,
-        Option<&CameraInputDisabled>,
-        Has<CameraScrollInputDisabled>,
-        Option<&CameraSequencePlayback>,
-        Option<&CameraInputInterruptBehavior>,
-        Option<&CameraInputSurfaceMetrics>,
-    ), With<OrbitCam>>();
-
-    snapshots.extend(orbit_query.iter(world).map(
+    snapshots.extend(queries.orbit.iter(world).map(
         |(
             entity,
             camera,
@@ -221,19 +240,7 @@ pub(super) fn collect_camera_snapshots(
         },
     ));
 
-    let mut free_query = world.query_filtered::<(
-        Entity,
-        &Camera,
-        &RenderTarget,
-        Option<&CameraManual<FreeCamKind>>,
-        Option<&CameraInputDisabled>,
-        Has<CameraScrollInputDisabled>,
-        Option<&CameraSequencePlayback>,
-        Option<&CameraInputInterruptBehavior>,
-        Option<&CameraInputSurfaceMetrics>,
-    ), (With<FreeCam>, Without<OrbitCam>)>();
-
-    snapshots.extend(free_query.iter(world).map(
+    snapshots.extend(queries.free.iter(world).map(
         |(
             entity,
             camera,

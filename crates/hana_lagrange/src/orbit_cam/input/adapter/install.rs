@@ -19,6 +19,7 @@
 
 use bevy::prelude::Component;
 use bevy::prelude::Entity;
+use bevy::prelude::QueryState;
 use bevy::prelude::Resource;
 use bevy::prelude::With;
 use bevy::prelude::World;
@@ -132,9 +133,11 @@ pub(super) struct OrbitCamAdapterDiagnostics {
     pub(super) gated_cameras:      usize,
 }
 
-pub(super) fn clear_replaced_or_manual_installations(world: &mut World) {
-    let mut query = world.query_filtered::<Entity, With<OrbitCamInputContext>>();
-    let cameras = query.iter(world).collect::<Vec<_>>();
+pub(super) fn clear_replaced_or_manual_installations(
+    world: &mut World,
+    contexts: &mut QueryState<Entity, With<OrbitCamInputContext>>,
+) {
+    let cameras = contexts.iter(world).collect::<Vec<_>>();
 
     for camera in cameras {
         let installed_entities = input::installed_input_entities_for::<OrbitCamKind>(world, camera);
@@ -160,8 +163,10 @@ fn clear_enhanced_input_components(world: &mut World, camera: Entity) {
         .remove::<OrbitCamAdapterFrameSources>();
 }
 
-pub(super) fn install_enhanced_input_entities(world: &mut World) {
-    let mut query = world.query_filtered::<(Entity, &OrbitCamResolvedBindings), With<OrbitCam>>();
+pub(super) fn install_enhanced_input_entities(
+    world: &mut World,
+    query: &mut QueryState<(Entity, &OrbitCamResolvedBindings), With<OrbitCam>>,
+) {
     let cameras = query
         .iter(world)
         .filter(|(camera, _)| {
@@ -611,12 +616,16 @@ fn insert_trackpad_condition(
     entity
 }
 
-pub(super) fn apply_context_gating(world: &mut World) {
-    let mut query = world.query_filtered::<(
-        Entity,
-        &CameraInputContextGated,
-        Option<&ContextActivity<OrbitCamInputContext>>,
-    ), With<OrbitCamInputContext>>();
+pub(super) type OrbitContextGate = (
+    Entity,
+    &'static CameraInputContextGated,
+    Option<&'static ContextActivity<OrbitCamInputContext>>,
+);
+
+pub(super) fn apply_context_gating(
+    world: &mut World,
+    query: &mut QueryState<OrbitContextGate, With<OrbitCamInputContext>>,
+) {
     let updates = query
         .iter(world)
         .filter_map(|(camera, gated, current)| {

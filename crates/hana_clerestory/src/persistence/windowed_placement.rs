@@ -298,11 +298,11 @@ fn leave_native_full_screen(entity: Entity) {
 
 /// Runs on the main thread after the preceding frame applied the native mode request.
 /// The driver then measures windowed frame extents, and its completion retains native pixels.
-pub(super) fn advance_windowed_placement_restore(world: &mut World) {
-    let entities = world
-        .query_filtered::<Entity, With<WindowedPlacementRestore>>()
-        .iter(world)
-        .collect::<Vec<_>>();
+pub(super) fn advance_windowed_placement_restore(
+    world: &mut World,
+    restores: &mut QueryState<Entity, With<WindowedPlacementRestore>>,
+) {
+    let entities = restores.iter(world).collect::<Vec<_>>();
     for entity in entities {
         match world.get::<WindowedPlacementRestore>(entity) {
             Some(WindowedPlacementRestore::LeavingFullScreen(_))
@@ -1355,7 +1355,11 @@ mod tests {
             .resource_mut::<Bindings>()
             .retire(&role)
             .map_err(|error| error.to_string())?;
-        advance_windowed_placement_restore(fixture.app.world_mut());
+        fixture
+            .app
+            .world_mut()
+            .run_system_once(advance_windowed_placement_restore)
+            .map_err(|error| error.to_string())?;
         let new_position = IVec2::new(317, 209);
         let mut next = retained.placement;
         next.position = EstablishedWindowPosition::Restorable {

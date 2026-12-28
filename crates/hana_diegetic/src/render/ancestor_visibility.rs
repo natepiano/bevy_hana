@@ -10,6 +10,7 @@
 
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::entity::EntityHashSet;
 use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::query::Allow;
 use bevy::ecs::system::SystemChangeTick;
@@ -17,6 +18,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::Added;
 use bevy::prelude::Changed;
 use bevy::prelude::ChildOf;
+use bevy::prelude::Children;
 use bevy::prelude::Entity;
 use bevy::prelude::Has;
 use bevy::prelude::Local;
@@ -43,12 +45,28 @@ pub(super) struct BatchVisibilityChanges<'w, 's> {
     removed_visibility: RemovedComponents<'w, 's, Visibility>,
     removed_parents:    RemovedComponents<'w, 's, ChildOf>,
     live:               Query<'w, 's, (), Allow<Disabled>>,
+    children:           Query<'w, 's, &'static Children, Allow<Disabled>>,
 }
 
 impl BatchVisibilityChanges<'_, '_> {
     pub(super) fn has_changes(&mut self) -> bool { self.read().next().is_some() }
 
-    pub(super) fn read(&mut self) -> impl Iterator<Item = Entity> + '_ {
+    /// Each changed entity and every entity below it, which can inherit the change.
+    pub(super) fn read_subtrees(&mut self) -> EntityHashSet {
+        let mut pending: Vec<_> = self.read().collect();
+        let mut subtrees = EntityHashSet::default();
+        while let Some(entity) = pending.pop() {
+            if !subtrees.insert(entity) {
+                continue;
+            }
+            if let Ok(children) = self.children.get(entity) {
+                pending.extend(children.iter());
+            }
+        }
+        subtrees
+    }
+
+    fn read(&mut self) -> impl Iterator<Item = Entity> + '_ {
         self.changed
             .iter()
             .chain(self.removed_disabled.read())

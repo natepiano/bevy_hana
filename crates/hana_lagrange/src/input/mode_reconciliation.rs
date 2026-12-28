@@ -9,6 +9,7 @@ use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Or;
 use bevy::prelude::Plugin;
 use bevy::prelude::PreUpdate;
+use bevy::prelude::QueryState;
 use bevy::prelude::With;
 use bevy::prelude::Without;
 use bevy::prelude::World;
@@ -219,19 +220,25 @@ impl Plugin for CameraInputModesPlugin {
     }
 }
 
-fn reconcile_input_modes<K: RuntimeInputModeKind>(world: &mut World)
-where
+type InputModeChanges<K> = QueryState<
+    (
+        Entity,
+        &'static InputMode<K>,
+        Option<&'static LastValidInputMode<K>>,
+        Option<&'static CameraInputInstallation<K>>,
+    ),
+    (
+        With<<K as crate::CameraKind>::Camera>,
+        Or<(Changed<InputMode<K>>, Without<CameraInputInstallation<K>>)>,
+    ),
+>;
+
+fn reconcile_input_modes<K: RuntimeInputModeKind>(
+    world: &mut World,
+    query: &mut InputModeChanges<K>,
+) where
     InputMode<K>: Clone + PartialEq,
 {
-    let mut query = world.query_filtered::<(
-        Entity,
-        &InputMode<K>,
-        Option<&LastValidInputMode<K>>,
-        Option<&CameraInputInstallation<K>>,
-    ), (
-        With<K::Camera>,
-        Or<(Changed<InputMode<K>>, Without<CameraInputInstallation<K>>)>,
-    )>();
     let reconciliations = query
         .iter(world)
         .map(

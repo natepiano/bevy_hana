@@ -710,6 +710,19 @@ impl PanelLineBatchWakeInputs<'_, '_> {
             .iter()
             .filter_map(|(panel, frame)| self.changed_frames.contains(frame.0).then_some(panel))
     }
+
+    /// Marks panels that lost their readable back link or its frame transform.
+    fn extend_removed_back_panels(&mut self, dirty_panels: &mut HashSet<Entity>) {
+        dirty_panels.extend(self.removed_back_links.read());
+        let removed_frames: HashSet<_> = self.removed_frame_transforms.read().collect();
+        if !removed_frames.is_empty() {
+            dirty_panels.extend(
+                self.readable_backs.iter().filter_map(|(panel, frame)| {
+                    removed_frames.contains(&frame.0).then_some(panel)
+                }),
+            );
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -1026,14 +1039,14 @@ fn collect_dirty_panel_lines(
     changed_panels: impl Iterator<Item = Entity>,
     changed_sources: impl Iterator<Item = Entity>,
     removed: impl Iterator<Item = Entity>,
-    all_panels: impl Iterator<Item = Entity>,
+    visible_panels: impl Iterator<Item = Entity>,
     full_pass: bool,
 ) -> HashSet<Entity> {
     let mut dirty: HashSet<_> = changed_panels.collect();
     dirty.extend(changed_sources);
     dirty.extend(removed);
     if full_pass {
-        dirty.extend(all_panels);
+        dirty.extend(visible_panels);
     }
     dirty
 }
@@ -1080,13 +1093,17 @@ pub(super) fn reconcile_panel_line_batches(
         .read()
         .chain(wake.removed_panels.read())
         .collect();
+    // A disabled panel can still own records after it leaves the panel query.
     let visibility_changes: HashSet<_> = wake
         .changed_visibility
-        .read()
-        .filter(|entity| !removed.contains(entity))
+        .read_subtrees()
+        .into_iter()
+        .filter(|entity| {
+            !removed.contains(entity)
+                && (panels.contains(*entity) || outputs.store.panel_members.contains_key(entity))
+        })
         .collect();
-    let full_pass = !visibility_changes.is_empty()
-        || defaults.lighting.is_changed()
+    let full_pass = defaults.lighting.is_changed()
         || defaults.sidedness.is_changed()
         || defaults.anti_alias.is_changed()
         || defaults.hairline_fade.is_changed()
@@ -1110,7 +1127,11 @@ pub(super) fn reconcile_panel_line_batches(
             .chain(wake.panels_with_moved_readable_backs()),
         wake.changed_sources.iter().map(|owner| owner.0),
         removed.into_iter(),
-        panels.iter().map(|(entity, ..)| entity),
+        // A shown panel is in `visibility_changes`, so a hidden one can wait.
+        panels
+            .iter()
+            .map(|(entity, ..)| entity)
+            .filter(|&entity| !ancestor_visibility.is_hidden(entity)),
         full_pass,
     );
     extend_brightness_dirty_panels(
@@ -1119,15 +1140,7 @@ pub(super) fn reconcile_panel_line_batches(
         &panels,
         !full_pass && defaults.brightness.is_changed(),
     );
-    let removed_frames: HashSet<_> = wake.removed_frame_transforms.read().collect();
-    dirty_panels.extend(wake.removed_back_links.read());
-    if !removed_frames.is_empty() {
-        dirty_panels.extend(
-            wake.readable_backs
-                .iter()
-                .filter_map(|(panel, frame)| removed_frames.contains(&frame.0).then_some(panel)),
-        );
-    }
+    wake.extend_removed_back_panels(&mut dirty_panels);
     for panel_entity in dirty_panels {
         #[cfg(test)]
         if let Some(counts) = outputs.counts.as_deref_mut() {
@@ -3014,6 +3027,55 @@ mod tests {
             .insert(Visibility::Inherited);
         app.update();
         assert_eq!(routed(&app), 1);
+    }
+
+    #[test]
+    fn a_material_change_visits_only_visible_line_panels() {
+        const CHANGED_METALLIC: f32 = 0.77;
+        const HIDDEN_PANELS: usize = 30;
+
+        let mut app = line_batch_app();
+        let tool = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::Hidden))
+            .id();
+        for _ in 0..HIDDEN_PANELS {
+            let panel = spawn_line_panel(&mut app, DrawZIndex::default());
+            app.world_mut().entity_mut(panel).insert(ChildOf(tool));
+        }
+        spawn_line_panel(&mut app, DrawZIndex::default());
+        settle(&mut app);
+
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let ids: Vec<_> = materials.ids().collect();
+        for id in ids {
+            if let Some(mut material) = materials.get_mut(id) {
+                material.metallic = CHANGED_METALLIC;
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<PanelLineBatchRouteCounts>().visits,
+            1,
+            "a material change does no work for a hidden panel"
+        );
+
+        app.world_mut()
+            .entity_mut(tool)
+            .insert(Visibility::Inherited);
+        app.update();
+        assert_eq!(
+            app.world().resource::<PanelLineBatchRouteCounts>().visits,
+            HIDDEN_PANELS,
+            "only the shown tool's panels are visited"
+        );
+        let rows = first_line_batch_material_values(&app);
+        assert_eq!(rows.len(), HIDDEN_PANELS + 1);
+        assert!(
+            rows.iter()
+                .all(|row| row.metallic.to_bits() == CHANGED_METALLIC.to_bits()),
+            "a shown panel draws the material that changed while it was hidden"
+        );
     }
 
     #[test]

@@ -1060,30 +1060,6 @@ fn collect_dirty_text_runs(
     dirty
 }
 
-/// Batched draws live outside the panel hierarchy. Visit only text below an
-/// authored visibility or parent transition, or a removed layer override.
-fn collect_changed_subtree_text_runs(
-    changed: impl Iterator<Item = Entity>,
-    children: &Query<&Children, Allow<Disabled>>,
-    texts: &PanelTextEntities,
-) -> EntityHashSet {
-    let mut pending: Vec<_> = changed.collect();
-    let mut visited = EntityHashSet::default();
-    let mut dirty = EntityHashSet::default();
-    while let Some(entity) = pending.pop() {
-        if !visited.insert(entity) {
-            continue;
-        }
-        if texts.contains(entity) {
-            dirty.insert(entity);
-        }
-        if let Ok(descendants) = children.get(entity) {
-            pending.extend(descendants.iter());
-        }
-    }
-    dirty
-}
-
 fn collect_owned_text_runs(
     owners: impl Iterator<Item = Entity>,
     children: &Query<&Children, Allow<Disabled>>,
@@ -1219,11 +1195,12 @@ fn collect_routed_text_changes(
             .flat_map(RelationshipTarget::iter)
             .filter(|&entity| wake.text_entities.contains(entity)),
     );
-    dirty_runs.extend(collect_changed_subtree_text_runs(
-        wake.changed_visibility.read(),
-        &wake.subtree_children,
-        &wake.text_entities,
-    ));
+    dirty_runs.extend(
+        wake.changed_visibility
+            .read_subtrees()
+            .into_iter()
+            .filter(|&entity| wake.text_entities.contains(entity)),
+    );
     dirty_runs.extend(collect_owned_text_runs(
         wake.removed_panels.take_panels().into_iter(),
         &wake.subtree_children,

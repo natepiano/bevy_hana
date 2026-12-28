@@ -14,8 +14,6 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::NoAutoAabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::visibility::VisibilitySystems;
-use bevy::ecs::entity_disabling::Disabled;
-use bevy::ecs::query::Allow;
 use bevy::ecs::system::SystemParam;
 use bevy::image::Image;
 use bevy::light::NotShadowCaster;
@@ -25,7 +23,6 @@ use bevy::picking::Pickable;
 use bevy::prelude::App;
 use bevy::prelude::Assets;
 use bevy::prelude::Changed;
-use bevy::prelude::Children;
 use bevy::prelude::Color;
 use bevy::prelude::Commands;
 use bevy::prelude::Component;
@@ -710,7 +707,6 @@ fn route_image_batch_records(
     )>,
     changed_panels: Query<Entity, ChangedImageRouteInput>,
     mut changed_visibility: BatchVisibilityChanges,
-    children: Query<&Children, Allow<Disabled>>,
     mut ancestor_visibility: AncestorVisibility,
     mut appearance: ImageBatchAppearance,
     mut removed_panels: RemovedComponents<DiegeticPanel>,
@@ -737,16 +733,13 @@ fn route_image_batch_records(
             .read()
             .filter(|&entity| panels.contains(entity)),
     );
-    for root in changed_visibility.read() {
-        // A disabled panel can still own records after it leaves the panel query.
-        dirty_panels.extend(
-            std::iter::once(root)
-                .chain(children.iter_descendants(root))
-                .filter(|&entity| {
-                    panels.contains(entity) || store.panel_members.contains_key(&entity)
-                }),
-        );
-    }
+    // A disabled panel can still own records after it leaves the panel query.
+    dirty_panels.extend(
+        changed_visibility
+            .read_subtrees()
+            .into_iter()
+            .filter(|&entity| panels.contains(entity) || store.panel_members.contains_key(&entity)),
+    );
     if appearance.visual_overrides.is_changed() {
         dirty_panels.extend(panels.iter().map(|(entity, ..)| entity));
     } else if appearance.brightness_default.is_changed() {

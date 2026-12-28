@@ -11,6 +11,7 @@ use bevy::prelude::MouseButton;
 use bevy::prelude::Plugin;
 use bevy::prelude::PreUpdate;
 use bevy::prelude::Query;
+use bevy::prelude::QueryState;
 use bevy::prelude::Res;
 use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
@@ -138,9 +139,11 @@ pub(crate) struct FreeCamAdapterFrameState {
     trackpad_look: Vec2,
 }
 
-fn clear_replaced_or_manual_installations(world: &mut World) {
-    let mut query = world.query_filtered::<Entity, With<FreeCamInputContext>>();
-    let cameras = query.iter(world).collect::<Vec<_>>();
+fn clear_replaced_or_manual_installations(
+    world: &mut World,
+    contexts: &mut QueryState<Entity, With<FreeCamInputContext>>,
+) {
+    let cameras = contexts.iter(world).collect::<Vec<_>>();
 
     for camera in cameras {
         let installed_entities = input::installed_input_entities_for::<FreeCamKind>(world, camera);
@@ -172,8 +175,10 @@ const fn gamepad_device_for(bindings: &FreeCamBindings) -> GamepadDevice {
     }
 }
 
-fn install_enhanced_input_entities(world: &mut World) {
-    let mut query = world.query_filtered::<(Entity, &FreeCamResolvedBindings), With<FreeCam>>();
+fn install_enhanced_input_entities(
+    world: &mut World,
+    query: &mut QueryState<(Entity, &FreeCamResolvedBindings), With<FreeCam>>,
+) {
     let cameras = query
         .iter(world)
         .filter(|(camera, _)| {

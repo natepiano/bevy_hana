@@ -10,6 +10,7 @@ use bevy::prelude::On;
 use bevy::prelude::Plugin;
 use bevy::prelude::PreUpdate;
 use bevy::prelude::Query;
+use bevy::prelude::QueryState;
 use bevy::prelude::Real;
 use bevy::prelude::Reflect;
 use bevy::prelude::ReflectDefault;
@@ -563,21 +564,25 @@ fn clear_reported_state_on_mode_replaced<K: CameraInputLifecycleKind>(
     ));
 }
 
-fn finalize_camera_input<K: CameraInputLifecycleKind>(world: &mut World) {
+type CameraInputFrame<K> = (
+    Entity,
+    &'static InputIntent<K>,
+    Option<&'static <K as CameraInputLifecycleKind>::InteractionState>,
+    Option<&'static CameraReportedInteractionSettle<K>>,
+    Option<&'static CameraInputBlockers>,
+    Option<&'static CameraInputSurfaceMetrics>,
+);
+
+fn finalize_camera_input<K: CameraInputLifecycleKind>(
+    world: &mut World,
+    query: &mut QueryState<CameraInputFrame<K>>,
+) {
     let route = world.get_resource::<ResolvedCameraInputRoute>().cloned();
     let window = world
         .resource::<CameraInputReportingDebounce>()
         .0
         .as_secs_f32();
     let now = world.resource::<Time<Real>>().elapsed_secs();
-    let mut query = world.query::<(
-        Entity,
-        &InputIntent<K>,
-        Option<&K::InteractionState>,
-        Option<&CameraReportedInteractionSettle<K>>,
-        Option<&CameraInputBlockers>,
-        Option<&CameraInputSurfaceMetrics>,
-    )>();
     let finalized = query
         .iter(world)
         .map(|(camera, input, state, settle, blockers, metrics)| {
