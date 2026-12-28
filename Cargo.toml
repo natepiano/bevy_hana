@@ -158,6 +158,7 @@ opener = { version = "0.8.5", features = ["reveal"] }
 owned_ttf_parser = "0.25.1"
 parley = { version = "0.9.0", default-features = false, features = ["std"] }
 pipewire = "0.10.1"
+png = "0.18.1"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rand = "0.10.3"
