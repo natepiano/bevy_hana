@@ -360,7 +360,10 @@ fn update_face_labels(
             GamepadFaceLabel::Zoom => zoom.clone(),
         };
         if let Err(error) = commands.set_tree(entity, face_tree(*label, active, &guidance.0)) {
-            warn!("failed to replace gamepad panel {entity:?} tree: {error}");
+            warn!(
+                "failed to replace gamepad panel {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -386,7 +389,10 @@ fn spawn_face_panel(
             ));
         },
         Err(error) => {
-            error!("input_gamepad: failed to build cube face panel: {error}");
+            error!(
+                "input_gamepad: failed to build cube face panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

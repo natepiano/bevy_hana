@@ -167,13 +167,19 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
                 Transform::from_translation(WORLD_PANEL_POS),
             ));
         },
-        Err(error) => error!("diegetic_mutation: world panel build failed: {error}"),
+        Err(error) => error!(
+            "diegetic_mutation: world panel build failed: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
     match screen_panel(panel_material) {
         Ok(panel) => {
             commands.spawn((ScreenPanel, panel, Transform::default()));
         },
-        Err(error) => error!("diegetic_mutation: screen panel build failed: {error}"),
+        Err(error) => error!(
+            "diegetic_mutation: screen panel build failed: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 

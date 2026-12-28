@@ -730,7 +730,10 @@ fn spawn_status_overlay(mut commands: Commands, mut materials: ResMut<Assets<Sta
         Ok(built) => {
             commands.spawn((StatusPanel, built, Transform::default()));
         },
-        Err(error) => error!("diegetic_text_stress: failed to build status overlay: {error}"),
+        Err(error) => error!(
+            "diegetic_text_stress: failed to build status overlay: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -748,7 +751,10 @@ fn spawn_batch_stats_overlay(
         Ok(built) => {
             commands.spawn((BatchStatsPanel, built, Transform::default()));
         },
-        Err(error) => error!("diegetic_text_stress: failed to build batch stats overlay: {error}"),
+        Err(error) => error!(
+            "diegetic_text_stress: failed to build batch stats overlay: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1141,7 +1147,10 @@ fn update_status_panel(
         last_displayed.text.clone_from(&key);
         for entity in &panels {
             if let Err(error) = commands.set_tree(entity, build_overlay_tree(&now, &max)) {
-                error!("failed to replace text stress overlay tree: {error}");
+                error!(
+                    "failed to replace text stress overlay tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
         }
     }
@@ -1344,7 +1353,10 @@ fn update_batch_stats_panel(
                 entity,
                 diegetic_stats_tree_with_integral_advance(&rows, &fonts),
             ) {
-                error!("failed to replace diegetic stats tree: {error}");
+                error!(
+                    "failed to replace diegetic stats tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
         }
     }
@@ -1693,7 +1705,10 @@ fn spawn_gpu_pipeline_overlay(
         Ok(built) => {
             commands.spawn((GpuPipelinePanel, built, Transform::default()));
         },
-        Err(error) => error!("diegetic_text_stress: failed to build GPU pipeline overlay: {error}"),
+        Err(error) => error!(
+            "diegetic_text_stress: failed to build GPU pipeline overlay: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -2308,7 +2323,10 @@ fn update_gpu_pipeline_panel(
                 entity,
                 build_gpu_pipeline_tree(&displayed, track_width, widths),
             ) {
-                error!("failed to replace GPU pipeline panel tree: {error}");
+                error!(
+                    "failed to replace GPU pipeline panel tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             } else {
                 *previous = track_width;
             }

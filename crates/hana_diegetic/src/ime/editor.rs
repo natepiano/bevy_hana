@@ -222,7 +222,11 @@ impl ImeEditorState {
                     ..
                 } => {
                     if let Err(error) = commands.set_tree(panel, authoritative_tree) {
-                        warn!(target: DIAGNOSTIC_LOG_TARGET, "failed to restore the IME source panel: {error}");
+                        warn!(
+                            target: DIAGNOSTIC_LOG_TARGET,
+                            "failed to restore the IME source panel: {}",
+                            hana_kana::error_chain(&error)
+                        );
                     }
                 },
                 ImeEditorSurface::ScreenOverlay { panel } => {
@@ -250,7 +254,11 @@ impl ImeEditorState {
                         .set_field_display_text(target_field_id(&editor.target), display_text);
                 }
                 if let Err(error) = commands.set_tree(panel, authoritative_tree) {
-                    warn!(target: DIAGNOSTIC_LOG_TARGET, "failed to finish the app-owned IME source panel: {error}");
+                    warn!(
+                        target: DIAGNOSTIC_LOG_TARGET,
+                        "failed to finish the app-owned IME source panel: {}",
+                        hana_kana::error_chain(&error)
+                    );
                 }
             },
             ImeEditorSurface::ScreenOverlay { panel } => {
@@ -448,7 +456,11 @@ pub(super) fn replace_panel_tree(
     });
     if !edits_this_panel {
         if let Err(error) = commands.set_tree(event.panel, event.tree.clone()) {
-            warn!(target: DIAGNOSTIC_LOG_TARGET, "failed to replace an unedited panel's tree: {error}");
+            warn!(
+                target: DIAGNOSTIC_LOG_TARGET,
+                "failed to replace an unedited panel's tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
         return;
     }
@@ -805,7 +817,11 @@ fn sync_inline_validation(
             ));
         },
         Err(error) => {
-            warn!(target: DIAGNOSTIC_LOG_TARGET, "failed to build inline IME validation feedback: {error}");
+            warn!(
+                target: DIAGNOSTIC_LOG_TARGET,
+                "failed to build inline IME validation feedback: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -984,7 +1000,11 @@ fn update_editor_tree(editor: &ImeEditor, commands: &mut Commands) {
         ),
     };
     if let Err(error) = commands.set_tree(panel, tree) {
-        warn!(target: DIAGNOSTIC_LOG_TARGET, "failed to update IME editor content: {error}");
+        warn!(
+            target: DIAGNOSTIC_LOG_TARGET,
+            "failed to update IME editor content: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 
@@ -1061,7 +1081,8 @@ fn spawn_editor_panel(
         Err(error) => {
             bevy::log::error!(
                 target: DIAGNOSTIC_LOG_TARGET,
-                "failed to build IME editor panel: {error:?}"
+                "failed to build IME editor panel: {}",
+                hana_kana::error_chain(&error)
             );
             return None;
         },
@@ -1806,12 +1827,15 @@ mod tests {
     use crate::ImeOpenSession;
     use crate::ImePreedit;
     use crate::ImePreeditBoundary;
+    use crate::ImeRejection;
+    use crate::ImeReplacePanelTree;
     use crate::ImeRequestCancel;
     use crate::ImeRequestCommit;
     use crate::ImeSelectionSnapshot;
     use crate::ImeSessionId;
     use crate::ImeTarget;
     use crate::ImeTextChanged;
+    use crate::ImeValidationRejected;
     use crate::LayoutBuilder;
     use crate::LayoutTree;
     use crate::Mm;
@@ -1876,7 +1900,9 @@ mod tests {
         }
     }
 
-    fn editable_tree(text: &str) -> LayoutTree {
+    fn editable_tree(text: &str) -> LayoutTree { start_editable_tree(text).build() }
+
+    fn start_editable_tree(text: &str) -> LayoutBuilder {
         let field =
             ImeEditableFieldSpec::BuiltIn(ImeBuiltInFieldSpec::new(ImeBuiltInFieldKind::Text));
         let mut builder = LayoutBuilder::new(100.0, 40.0);
@@ -1886,7 +1912,7 @@ mod tests {
                 builder.text((text, TextStyle::new(10.0)));
             },
         );
-        builder.build()
+        builder
     }
 
     fn styled_editable_tree() -> LayoutTree {
@@ -2440,7 +2466,7 @@ mod tests {
                         commands.trigger(crate::ImeRejectCommit {
                             session_id: event.session_id,
                             attempt_id: event.attempt_id,
-                            reason:     crate::ImeRejection::AppOwned("Invalid value.".to_owned()),
+                            reason:     ImeRejection::AppOwned("Invalid value.".to_owned()),
                         });
                     },
                 );
@@ -2762,6 +2788,40 @@ mod tests {
             .tree();
         assert_eq!(committed.field_display_text(1), Some("after"));
         assert_eq!(committed.len(), authored_tree.len());
+    }
+
+    #[test]
+    fn built_in_inline_commit_reports_the_slider_error_in_the_replacement_tree() {
+        #[derive(Default, Resource)]
+        struct Rejections(Vec<ImeRejection>);
+
+        let (mut app, window, panel, _) = inline_editor_app("before");
+        app.init_resource::<Rejections>().add_observer(
+            |event: On<ImeValidationRejected>, mut rejections: ResMut<Rejections>| {
+                rejections.0.push(event.reason.clone());
+            },
+        );
+        open_inline_editor(&mut app, window, panel, "after");
+        let session_id = active_session_id(&app);
+        let mut builder = start_editable_tree("before");
+        builder.with(El::new().slider("volume", 1.0..=1.0), |_| {});
+        app.world_mut().trigger(ImeReplacePanelTree {
+            panel,
+            tree: builder.build(),
+        });
+        app.world_mut().flush();
+        app.world_mut().trigger(ImeRequestCommit {
+            session_id,
+            cause: ImeCommitCause::Request,
+        });
+        app.world_mut().flush();
+
+        assert_eq!(
+            app.world().resource::<Rejections>().0,
+            [ImeRejection::InvalidText(
+                "slider `volume`: slider range start must be less than its end".to_owned()
+            )]
+        );
     }
 
     #[test]

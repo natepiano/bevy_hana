@@ -386,9 +386,15 @@ fn setup(
         .font_unit(Unit::Millimeters)
         .with_tree(tree)
         .build();
-    let Ok(diegetic_panel) = diegetic_panel else {
-        error!("failed to build diegetic panel dimensions");
-        return;
+    let diegetic_panel = match diegetic_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build diegetic panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
 
     commands.spawn((
@@ -402,9 +408,15 @@ fn setup(
         .font_unit(Unit::Millimeters)
         .with_tree(build_controls_panel())
         .build();
-    let Ok(controls_panel) = controls_panel else {
-        error!("failed to build controls panel dimensions");
-        return;
+    let controls_panel = match controls_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build controls panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
 
     commands.spawn((
@@ -595,7 +607,10 @@ fn rebuild_diegetic_panel(
     for entity in &panels {
         if let Err(error) = commands.set_tree(entity, build_diegetic_tree(&rows, sizing.world_size))
         {
-            error!("failed to replace side-by-side panel tree: {error}");
+            error!(
+                "failed to replace side-by-side panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

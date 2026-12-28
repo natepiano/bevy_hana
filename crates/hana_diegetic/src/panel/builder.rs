@@ -89,7 +89,7 @@ pub enum PanelBuildError {
     #[error("widget part `{0}` state tint requires an image; add an image")]
     StateTintRequiresImage(PanelElementId),
     /// A slider's authored range, value, or step failed validation.
-    #[error("slider `{0}`: {1}")]
+    #[error("slider `{0}`")]
     SliderConfig(PanelElementId, #[source] SliderConfigError),
 }
 
@@ -1104,12 +1104,18 @@ mod tests {
                     PanelElementId::named("volume"),
                     SliderConfigError::UnorderedRange,
                 ),
-                "slider `volume`: slider range start must be less than its end",
+                "slider `volume`",
             ),
         ];
 
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
+            if matches!(error, PanelBuildError::SliderConfig(..)) {
+                assert_eq!(
+                    hana_kana::error_chain(&error).to_string(),
+                    "slider `volume`: slider range start must be less than its end"
+                );
+            }
         }
     }
 

@@ -832,7 +832,10 @@ fn spawn_validation_panels(
                     entity.insert(BatchValidationTextPanel);
                 }
             },
-            Err(error) => error!("batch_validation: failed to build {name}: {error}"),
+            Err(error) => error!(
+                "batch_validation: failed to build {name}: {}",
+                hana_kana::error_chain(&error)
+            ),
         }
     }
     commands.spawn((
@@ -1067,7 +1070,10 @@ fn apply_tonemapping_selection(
     }
     for entity in &selectors {
         if let Err(error) = commands.set_tree(entity, tonemapping_selector_tree(selection.index)) {
-            error!("failed to replace tonemapping selector tree: {error}");
+            error!(
+                "failed to replace tonemapping selector tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     for (entity, tonemapping) in &cameras {
@@ -1150,14 +1156,20 @@ fn apply_alpha_selection(
     }
     for entity in &selectors {
         if let Err(error) = commands.set_tree(entity, alpha_selector_tree(selection.index)) {
-            error!("failed to replace alpha selector tree: {error}");
+            error!(
+                "failed to replace alpha selector tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     for entity in &text_panels {
         if let Err(error) =
             commands.set_tree(entity, build_text_panel(&text_materials, selection.mode()))
         {
-            error!("failed to replace text panel tree: {error}");
+            error!(
+                "failed to replace text panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -1213,7 +1225,10 @@ fn spawn_stats_panel(
         Ok(panel) => {
             commands.spawn((BatchValidationStatsPanel, panel, Transform::default()));
         },
-        Err(error) => error!("batch_validation: failed to build stats panel: {error}"),
+        Err(error) => error!(
+            "batch_validation: failed to build stats panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1225,7 +1240,10 @@ fn spawn_expected_batches_panel(
         Ok(panel) => {
             commands.spawn((BatchValidationLedgerPanel, panel, Transform::default()));
         },
-        Err(error) => error!("batch_validation: failed to build expected-batches panel: {error}"),
+        Err(error) => error!(
+            "batch_validation: failed to build expected-batches panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1237,7 +1255,10 @@ fn spawn_alpha_selector_panel(
         Ok(panel) => {
             commands.spawn((AlphaSelectorPanel, panel, Transform::default()));
         },
-        Err(error) => error!("batch_validation: failed to build alpha selector panel: {error}"),
+        Err(error) => error!(
+            "batch_validation: failed to build alpha selector panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1251,7 +1272,10 @@ fn spawn_tonemapping_selector_panel(
             commands.spawn((TonemappingSelectorPanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("batch_validation: failed to build tonemapping selector panel: {error}");
+            error!(
+                "batch_validation: failed to build tonemapping selector panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -1538,7 +1562,10 @@ fn update_diagnostic_panels(
             panel,
             diegetic_stats_sections_tree_with_integral_advance(&stats_sections, &fonts),
         ) {
-            error!("failed to replace stats panel tree: {error}");
+            error!(
+                "failed to replace stats panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     for panel in &ledger_panels {
@@ -1546,7 +1573,10 @@ fn update_diagnostic_panels(
             panel,
             expected_batches_tree(Some(&diegetic_perf), &validation.state),
         ) {
-            error!("failed to replace batch ledger panel tree: {error}");
+            error!(
+                "failed to replace batch ledger panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

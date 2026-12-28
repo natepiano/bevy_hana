@@ -370,7 +370,10 @@ fn spawn_story_panel(
             ));
         },
         Err(error) => {
-            error!("focus_bounds: failed to build cube face panel: {error}");
+            error!(
+                "focus_bounds: failed to build cube face panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

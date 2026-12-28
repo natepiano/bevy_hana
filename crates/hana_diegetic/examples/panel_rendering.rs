@@ -461,9 +461,15 @@ fn spawn_panel_card(commands: &mut Commands, name: &'static str, x: f32, tree: L
         .anchor(Anchor::Center)
         .with_tree(tree)
         .build();
-    let Ok(panel) = panel else {
-        error!("failed to build panel dimensions");
-        return;
+    let panel = match panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
 
     commands
@@ -499,7 +505,10 @@ fn spawn_preset_panel(
             commands.spawn((PresetPanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("panel_rendering: failed to build preset panel: {error}");
+            error!(
+                "panel_rendering: failed to build preset panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -513,7 +522,10 @@ fn refresh_preset_panel(
         return;
     }
     if let Err(error) = commands.set_tree(*panel, build_preset_panel_tree(*preset)) {
-        error!("failed to replace rendering preset panel tree: {error}");
+        error!(
+            "failed to replace rendering preset panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

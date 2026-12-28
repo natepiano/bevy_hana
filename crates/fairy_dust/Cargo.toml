@@ -40,6 +40,7 @@ bevy_brp_extras = { workspace = true }
 bevy_enhanced_input = { workspace = true }
 hana_clerestory = { workspace = true }
 hana_diegetic = { workspace = true }
+hana_kana = { workspace = true }
 hana_lagrange = { workspace = true }
 hana_rubric = { workspace = true }
 hana_valence = { workspace = true }

@@ -410,7 +410,10 @@ fn build_status_panel() -> DiegeticPanel {
         .with_tree(builder.build())
         .build()
         .unwrap_or_else(|error| {
-            eprintln!("invalid benchmark status panel: {error}");
+            eprintln!(
+                "invalid benchmark status panel: {}",
+                hana_kana::error_chain(&error)
+            );
             process::exit(1);
         })
 }
@@ -702,7 +705,10 @@ fn build_footer_panel(scene: FooterBenchmarkScene) -> DiegeticPanel {
         .with_tree(builder.build())
         .build()
         .unwrap_or_else(|error| {
-            eprintln!("invalid benchmark footer panel: {error}");
+            eprintln!(
+                "invalid benchmark footer panel: {}",
+                hana_kana::error_chain(&error)
+            );
             process::exit(1);
         })
 }

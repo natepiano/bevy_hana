@@ -456,7 +456,10 @@ pub fn cube_face_panel_tree(
 /// Replaces a cube face panel's layout tree.
 pub fn set_cube_face_panel_tree(commands: &mut Commands, entity: Entity, tree: LayoutTree) {
     if let Err(error) = commands.set_tree(entity, tree) {
-        warn!("failed to replace cube-face panel {entity:?} tree: {error}");
+        warn!(
+            "failed to replace cube-face panel {entity:?} tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

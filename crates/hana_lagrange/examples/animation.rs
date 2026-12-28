@@ -830,7 +830,10 @@ fn spawn_face_label_panels(
                 parent.spawn((panel, cube_face_transform(face, CUBE_SIZE)));
             },
             Err(error) => {
-                error!("animation: failed to build cube face label panel: {error}");
+                error!(
+                    "animation: failed to build cube face label panel: {}",
+                    hana_kana::error_chain(&error)
+                );
             },
         }
     }
@@ -963,7 +966,10 @@ fn spawn_explainer_panel(mut commands: Commands, mut materials: ResMut<Assets<St
             commands.spawn((Name::new(EXPLAINER_PANEL_NAME), panel, Transform::default()));
         },
         Err(error) => {
-            error!("animation: failed to build explainer panel: {error}");
+            error!(
+                "animation: failed to build explainer panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

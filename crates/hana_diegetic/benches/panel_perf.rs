@@ -191,7 +191,10 @@ fn bench_visual_only_rebuild(group: &mut PanelBenchGroup<'_>, rows: &[StatusRow]
             };
             let tree = build_diegetic_status_tree_with_text_color(rows, color);
             if let Err(error) = app.world_mut().commands().set_tree(entity, tree) {
-                error!("failed to replace benchmark panel tree: {error}");
+                error!(
+                    "failed to replace benchmark panel tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
             app.update();
             black_box(app.world().get::<ComputedDiegeticPanel>(entity));
@@ -345,7 +348,10 @@ fn bench_footer_visual_only_rebuild(group: &mut PanelBenchGroup<'_>, rows: usize
             };
             let tree = build_diegetic_footer_sibling_tree_with_dim_color(rows, color);
             if let Err(error) = app.world_mut().commands().set_tree(entity, tree) {
-                error!("failed to replace benchmark footer tree: {error}");
+                error!(
+                    "failed to replace benchmark footer tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
             app.update();
             black_box(app.world().get::<ComputedDiegeticPanel>(entity));
@@ -499,7 +505,10 @@ fn bench_footer_rich_visual_only_rebuild(group: &mut PanelBenchGroup<'_>, rows: 
             };
             let tree = build_diegetic_footer_rich_tree_with_dim_color(rows, color);
             if let Err(error) = app.world_mut().commands().set_tree(entity, tree) {
-                error!("failed to replace benchmark footer tree: {error}");
+                error!(
+                    "failed to replace benchmark footer tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
             app.update();
             black_box(app.world().get::<ComputedDiegeticPanel>(entity));

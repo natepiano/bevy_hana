@@ -473,8 +473,9 @@ fn spawn_tile(
         Ok(panel) => panel,
         Err(error) => {
             error!(
-                "panel_anchoring: failed to build tile {}: {error}",
-                order + 1
+                "panel_anchoring: failed to build tile {}: {}",
+                order + 1,
+                hana_kana::error_chain(&error)
             );
             return None;
         },
@@ -1092,7 +1093,10 @@ pub(crate) fn reconcile_panels(
             )
         };
         if let Err(error) = commands.set_tree(entity, tree) {
-            error!("failed to replace anchor demo panel {entity:?} tree: {error}");
+            error!(
+                "failed to replace anchor demo panel {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

@@ -285,9 +285,15 @@ fn setup(
         PerspectiveProjection::default().fov,
         HOME_WINDOW_HEIGHT,
     );
-    let Ok(panel) = build_panel(*state, sweep.x, frame, initial_radius, &mut materials) else {
-        error!("panel_draw_order: failed to build demo panel");
-        return;
+    let panel = match build_panel(*state, sweep.x, frame, initial_radius, &mut materials) {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "panel_draw_order: failed to build demo panel: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.insert_resource(frame);
     commands
@@ -328,7 +334,10 @@ fn update_panel(
         *panel,
         draw_order_tree(*state, sweep.x, *frame, page_radius),
     ) {
-        error!("failed to replace draw-order panel tree: {error}");
+        error!(
+            "failed to replace draw-order panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

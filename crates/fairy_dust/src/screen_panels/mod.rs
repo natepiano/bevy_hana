@@ -289,7 +289,7 @@ mod border_pixel_tests {
             ))
             .with_tree(layout.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let panel = app.world_mut().spawn((panel, Transform::default())).id();
         app.world_mut()
             .commands()
@@ -641,7 +641,7 @@ mod tests {
             DiegeticPanel::screen()
                 .size(Sizing::FIT, Sizing::FIT)
                 .build()
-                .map_err(|error| error.to_string())
+                .map_err(|error| hana_kana::error_chain(&error).to_string())
         };
         let bar = TitleBar::new()
             .with_title("Widget Lab")
@@ -739,7 +739,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(builder.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())
@@ -854,7 +854,7 @@ mod tests {
         let panel = DiegeticPanel::screen()
             .size(Sizing::FIT, Sizing::FIT)
             .build()
-            .map_err(|error| format!("{error}"))?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let entity = app
             .world_mut()
             .spawn((panel, PanelPicking::INTERACTIVE))
@@ -916,7 +916,7 @@ mod tests {
         let panel = DiegeticPanel::screen()
             .size(Sizing::FIT, Sizing::FIT)
             .build()
-            .map_err(|error| format!("{error}"))?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         Ok(app.world_mut().spawn(panel).id())
     }
 }

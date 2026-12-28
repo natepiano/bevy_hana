@@ -327,7 +327,10 @@ fn spawn_story_panel(
             ));
         },
         Err(error) => {
-            error!("follow_target: failed to build cube face panel: {error}");
+            error!(
+                "follow_target: failed to build cube face panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

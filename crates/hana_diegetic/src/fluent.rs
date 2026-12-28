@@ -404,7 +404,11 @@ impl DiegeticTextBuilder {
         };
         let anchored = scaled.anchor(anchor);
         anchored.with_tree(tree).build().unwrap_or_else(|error| {
-            error!(target: DIAGNOSTIC_LOG_TARGET, "DiegeticText::world: {error}; falling back to a default panel");
+            error!(
+                target: DIAGNOSTIC_LOG_TARGET,
+                "DiegeticText::world: {}; falling back to a default panel",
+                hana_kana::error_chain(&error)
+            );
             DiegeticPanel::default()
         })
     }
@@ -431,7 +435,11 @@ impl DiegeticTextBuilder {
             None => ordered,
         };
         layered.with_tree(tree).build().unwrap_or_else(|error| {
-            error!(target: DIAGNOSTIC_LOG_TARGET, "DiegeticText::screen: {error}; falling back to a default panel");
+            error!(
+                target: DIAGNOSTIC_LOG_TARGET,
+                "DiegeticText::screen: {}; falling back to a default panel",
+                hana_kana::error_chain(&error)
+            );
             DiegeticPanel::default()
         })
     }

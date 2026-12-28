@@ -370,7 +370,7 @@ fn render_slider(direction: SliderDirection) -> Result<(Vec<u8>, Vec<u8>), Strin
         .anchor(Anchor::Center)
         .with_tree(rendered_slider_tree(direction))
         .build()
-        .map_err(|error| format!("invalid slider panel: {error}"))?;
+        .map_err(|error| format!("invalid slider panel: {}", hana_kana::error_chain(&error)))?;
     let panel = app.world_mut().spawn((panel, Transform::IDENTITY)).id();
     app.world_mut()
         .commands()

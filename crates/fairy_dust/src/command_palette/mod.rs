@@ -423,7 +423,10 @@ fn toggle_command_palette(
     let panel = match panel {
         Ok(panel) => panel,
         Err(error) => {
-            error!("fairy_dust: failed to build the command palette: {error}");
+            error!(
+                "fairy_dust: failed to build the command palette: {}",
+                hana_kana::error_chain(&error)
+            );
             return;
         },
     };

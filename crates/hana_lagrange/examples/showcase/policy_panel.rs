@@ -174,7 +174,10 @@ pub(crate) fn spawn_policy_panel(
             ));
         },
         Err(error) => {
-            error!("showcase: failed to build policy panel: {error}");
+            error!(
+                "showcase: failed to build policy panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -203,7 +206,10 @@ pub(crate) fn rebuild_policy_panel(
         return;
     };
     if let Err(error) = commands.set_tree(entity, build_policy_tree(&display, &flash, caps)) {
-        warn!("failed to replace policy panel tree: {error}");
+        warn!(
+            "failed to replace policy panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

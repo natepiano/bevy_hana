@@ -261,7 +261,10 @@ fn refresh_help_overlay_for_overflow(
             )
             .collect();
         if let Err(error) = commands.set_tree(entity, build_help_tree(rows, &fonts)) {
-            warn!("failed to replace keyboard shortcut help {entity:?} tree: {error}");
+            warn!(
+                "failed to replace keyboard shortcut help {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -332,7 +335,10 @@ fn spawn_help_overlay(
             ));
         },
         Err(error) => {
-            error!("fairy_dust: failed to build keyboard shortcut help: {error}");
+            error!(
+                "fairy_dust: failed to build keyboard shortcut help: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -673,7 +679,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(build_help_tree(rows, &fonts))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())
@@ -756,7 +762,7 @@ mod tests {
             DiegeticPanel::screen()
                 .size(Fit, Fit)
                 .build()
-                .map_err(|error| error.to_string())
+                .map_err(|error| hana_kana::error_chain(&error).to_string())
         };
         app.world_mut().spawn((
             TitleBar::new()

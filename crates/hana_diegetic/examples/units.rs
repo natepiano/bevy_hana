@@ -305,7 +305,10 @@ fn build_panel_or_log(
     match panel {
         Ok(panel) => Some(panel),
         Err(error) => {
-            error!("failed to build {label}: {error}");
+            error!(
+                "failed to build {label}: {}",
+                hana_kana::error_chain(&error)
+            );
             None
         },
     }
@@ -340,7 +343,10 @@ fn update_fade_panel(
     }
     for entity in &panels {
         if let Err(error) = commands.set_tree(entity, build_fade_panel_tree(hairline.fade)) {
-            error!("failed to replace fade panel tree: {error}");
+            error!(
+                "failed to replace fade panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -1011,17 +1017,26 @@ fn toggle_debug_outlines(
 
     for entity in &a4_panels {
         if let Err(error) = commands.set_tree(entity, build_a4_page(on)) {
-            error!("failed to replace A4 panel tree: {error}");
+            error!(
+                "failed to replace A4 panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     for entity in &card_panels {
         if let Err(error) = commands.set_tree(entity, build_card(on)) {
-            error!("failed to replace card panel tree: {error}");
+            error!(
+                "failed to replace card panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     for entity in &index_panels {
         if let Err(error) = commands.set_tree(entity, build_index_page(on)) {
-            error!("failed to replace index panel tree: {error}");
+            error!(
+                "failed to replace index panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

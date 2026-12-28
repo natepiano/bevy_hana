@@ -475,7 +475,7 @@ mod tests {
                     .size(crate::Mm(100.0), crate::Mm(100.0))
                     .with_tree(retained_rows_tree(0, 0.0, edge))
                     .build()
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| hana_kana::error_chain(&error).to_string())?,
             )
             .id();
         app.update();
@@ -525,7 +525,7 @@ mod tests {
         app.world_mut()
             .commands()
             .set_tree(panel, retained_rows_tree(first, origin, edge))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         app.update();
         Ok(())
     }
@@ -654,7 +654,7 @@ mod tests {
                     .size(Pt(100.0), Pt(100.0))
                     .with_tree(builder.build())
                     .build()
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| hana_kana::error_chain(&error).to_string())?,
             )
             .id();
         app.update();
@@ -735,7 +735,7 @@ mod tests {
             .size(Pt(100.0), Pt(100.0))
             .with_tree(builder.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let panel = app.world_mut().spawn(authored.clone()).id();
         app.update();
         let mut views = PanelScrollViews::default();

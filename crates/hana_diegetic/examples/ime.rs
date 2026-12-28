@@ -183,9 +183,15 @@ fn setup_editable_text(
         .screen_position(field.min.x, field.min.y)
         .layout(|builder| editable_text_tree(builder, &state))
         .build();
-    let Ok(panel) = panel else {
-        error!("failed to build IME text panel");
-        return;
+    let panel = match panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build IME text panel: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.spawn((EditableTextPanel, panel, Transform::default()));
 }
@@ -364,7 +370,10 @@ fn rebuild_editable_text_panel(
     let mut builder = LayoutBuilder::new(Px(FIELD_WIDTH), Px(FIELD_HEIGHT));
     editable_text_tree(&mut builder, state);
     if let Err(error) = commands.set_tree(panel, builder.build()) {
-        error!("failed to replace IME demo panel tree: {error}");
+        error!(
+            "failed to replace IME demo panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

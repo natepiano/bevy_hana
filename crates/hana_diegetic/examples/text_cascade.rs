@@ -433,10 +433,16 @@ fn setup(
             });
         },
         (Err(error), _) => {
-            error!("cascade: failed to build scene frame: {error}");
+            error!(
+                "cascade: failed to build scene frame: {}",
+                hana_kana::error_chain(&error)
+            );
         },
         (_, Err(error)) => {
-            error!("cascade: failed to build HUD panel: {error}");
+            error!(
+                "cascade: failed to build HUD panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

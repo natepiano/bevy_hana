@@ -184,7 +184,10 @@ fn spawn_comparison_panel(
             commands.spawn((panel, Transform::default()));
         },
         Err(error) => {
-            error!("integral_advance: failed to build comparison panel: {error}");
+            error!(
+                "integral_advance: failed to build comparison panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

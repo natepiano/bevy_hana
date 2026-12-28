@@ -498,9 +498,15 @@ fn spawn_hud_panels(
         .text_material(unlit)
         .with_tree(build_fonts_panel(font_registry, 0))
         .build();
-    let Ok(fonts_panel) = fonts_panel else {
-        error!("failed to build fonts HUD dimensions");
-        return;
+    let fonts_panel = match fonts_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build fonts HUD dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
 
     commands.spawn((FontsPanel, fonts_panel, Transform::default()));
@@ -735,7 +741,10 @@ fn on_font_registered(
         if let Err(error) =
             commands.set_tree(entity, build_fonts_panel(&font_registry, selected_font.0))
         {
-            error!("failed to replace typography panel tree: {error}");
+            error!(
+                "failed to replace typography panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -991,7 +1000,10 @@ fn switch_font(
         if let Err(error) =
             commands.set_tree(entity, build_fonts_panel(&font_registry, selected_font.0))
         {
-            error!("failed to replace typography panel tree: {error}");
+            error!(
+                "failed to replace typography panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

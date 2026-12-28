@@ -1063,6 +1063,34 @@ pub(super) fn live_window(
     Some(entity)
 }
 
+/// Builds the border of a tooltip frame. A view-aligned border keeps its drawn
+/// width in physical pixels.
+fn build_tooltip_border(
+    raster_grid: TooltipFrameRasterGrid,
+    frame_scale: TooltipFrameScale,
+    border_width: Dimension,
+) -> Border {
+    match raster_grid {
+        TooltipFrameRasterGrid::Unprojected => {
+            Border::all(border_width, ControlPalette::system_dark().tooltip_border)
+        },
+        TooltipFrameRasterGrid::ViewAligned {
+            border_physical_per_design_pixel,
+            ..
+        } => Border {
+            left:   frame_scale
+                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.x),
+            right:  frame_scale
+                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.x),
+            top:    frame_scale
+                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.y),
+            bottom: frame_scale
+                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.y),
+            color:  ControlPalette::system_dark().tooltip_border,
+        },
+    }
+}
+
 fn build_tooltip_panel(
     tooltip: &Tooltip,
     blueprint: &LayoutTree,
@@ -1088,25 +1116,7 @@ fn build_tooltip_panel(
     let frame_scale =
         TooltipFrameScale::for_presentation(context.presentation, tooltip.drawn_label_size);
     let (_, border_width, radius) = tooltip_frame(|pixels| frame_scale.dimension(pixels));
-    let border = match raster_grid {
-        TooltipFrameRasterGrid::Unprojected => {
-            Border::all(border_width, ControlPalette::system_dark().tooltip_border)
-        },
-        TooltipFrameRasterGrid::ViewAligned {
-            border_physical_per_design_pixel,
-            ..
-        } => Border {
-            left:   frame_scale
-                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.x),
-            right:  frame_scale
-                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.x),
-            top:    frame_scale
-                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.y),
-            bottom: frame_scale
-                .dimension(TOOLTIP_BORDER_PIXELS / border_physical_per_design_pixel.y),
-            color:  ControlPalette::system_dark().tooltip_border,
-        },
-    };
+    let border = build_tooltip_border(raster_grid, frame_scale, border_width);
     let padding = measured_tooltip_padding(
         &tree,
         text_measure,
@@ -1144,7 +1154,11 @@ fn build_tooltip_panel(
             .with_tree(tree)
             .build()
             .map_err(|error| {
-                error!(target: DIAGNOSTIC_LOG_TARGET, "failed to materialize world tooltip panel: {error}");
+                error!(
+                    target: DIAGNOSTIC_LOG_TARGET,
+                    "failed to materialize world tooltip panel: {}",
+                    hana_kana::error_chain(&error)
+                );
             })
             .ok(),
         TooltipPresentationSpace::Screen {
@@ -1166,7 +1180,11 @@ fn build_tooltip_panel(
                 .with_tree(tree)
                 .build()
                 .map_err(|error| {
-                    error!(target: DIAGNOSTIC_LOG_TARGET, "failed to materialize screen tooltip panel: {error}");
+                    error!(
+                        target: DIAGNOSTIC_LOG_TARGET,
+                        "failed to materialize screen tooltip panel: {}",
+                        hana_kana::error_chain(&error)
+                    );
                 })
                 .ok()
         },

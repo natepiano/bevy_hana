@@ -1089,12 +1089,15 @@ mod tests {
     use crate::HeadlessLayoutPlugin;
     use crate::LayoutBuilder;
     use crate::Mm;
+    use crate::PanelEntity;
     use crate::PanelEntityReader;
     use crate::PanelSpace;
     use crate::PanelSystems;
     use crate::PanelWidgetReader;
     use crate::Pt;
     use crate::Px;
+    use crate::Screen;
+    use crate::WidgetEntity;
     use crate::layout::Anchor;
     use crate::layout::Dimension;
     use crate::layout::TextDimensions;
@@ -1203,6 +1206,47 @@ mod tests {
         app.update();
 
         assert!(app.world().get_entity(source).is_err());
+    }
+
+    #[test]
+    fn queued_retarget_preserves_widget_relationship_when_the_new_panel_despawns() {
+        let mut app = App::new();
+        let owner = app.world_mut().spawn(screen_panel()).id();
+        let widget = spawn_indexed_widget(&mut app, owner, "original");
+        let source = app.world_mut().spawn(screen_panel()).id();
+        let target = app.world_mut().spawn(screen_panel()).id();
+        let source_handle: PanelEntity<Screen> =
+            PanelEntity::from_validated(source, PanelSpace::Screen);
+        let widget_handle: WidgetEntity<Screen> =
+            WidgetEntity::from_validated(widget, owner, PanelSpace::Screen);
+        let target_handle: PanelEntity<Screen> =
+            PanelEntity::from_validated(target, PanelSpace::Screen);
+
+        apply_attachment_commands(&mut app, |commands| {
+            commands.attach_to_widget(
+                source_handle,
+                widget_handle,
+                PanelAttachment::new(Anchor::Center, Anchor::Center),
+            );
+        });
+        apply_attachment_commands(&mut app, |commands| {
+            commands.entity(target).despawn();
+            commands.retarget_to_panel(source_handle, target_handle);
+        });
+
+        assert_eq!(
+            app.world()
+                .get::<PanelAttachmentAuthored>(source)
+                .map(PanelAttachmentAuthored::target),
+            Some(widget),
+        );
+        assert_eq!(
+            app.world()
+                .get::<ScreenWidgetAnchoredTo>(source)
+                .map(|relation| relation.target()),
+            Some(widget),
+        );
+        assert_eq!(screen_reverse_sources(app.world(), widget), vec![source]);
     }
 
     #[test]

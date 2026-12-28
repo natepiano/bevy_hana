@@ -295,9 +295,15 @@ fn setup(
 ) {
     let material = materials.add(depth_probe_material());
 
-    let Ok(rear_panel) = rear_panel(*state, material.clone()) else {
-        error!("depth_bias_stress: failed to build rear panel");
-        return;
+    let rear_panel = match rear_panel(*state, material.clone()) {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "depth_bias_stress: failed to build rear panel: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.spawn((
         Name::new("Rear depth-bias stress panel"),
@@ -307,9 +313,15 @@ fn setup(
         Transform::from_translation(Vec3::new(0.0, PANEL_CENTER_Y, REAR_PANEL_Z)),
     ));
 
-    let Ok(front_panel) = front_panel(material) else {
-        error!("depth_bias_stress: failed to build front panel");
-        return;
+    let front_panel = match front_panel(material) {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "depth_bias_stress: failed to build front panel: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.spawn((
         Name::new("Front physical-depth reference panel"),
@@ -335,13 +347,19 @@ fn refresh_scene(
     }
 
     if let Err(error) = commands.set_tree(*rear_panel, rear_tree(state.filler_count())) {
-        error!("failed to replace rear panel tree: {error}");
+        error!(
+            "failed to replace rear panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
     commands
         .entity(*front_panel)
         .insert(Transform::from_translation(front_panel_translation(*state)));
     if let Err(error) = commands.set_tree(*status_panel, status_tree(*state)) {
-        error!("failed to replace status panel tree: {error}");
+        error!(
+            "failed to replace status panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
     log_state("updated", *state);
 }
@@ -368,7 +386,10 @@ fn spawn_status_panel(
                 Transform::default(),
             ));
         },
-        Err(error) => error!("depth_bias_stress: failed to build status panel: {error}"),
+        Err(error) => error!(
+            "depth_bias_stress: failed to build status panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 

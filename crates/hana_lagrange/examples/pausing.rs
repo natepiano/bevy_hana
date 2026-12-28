@@ -260,7 +260,10 @@ fn update_game_panels(
 
     for panel in &panels {
         if let Err(error) = commands.set_tree(panel, tree.clone()) {
-            warn!("failed to replace pause panel {panel:?} tree: {error}");
+            warn!(
+                "failed to replace pause panel {panel:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

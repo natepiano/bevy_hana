@@ -151,9 +151,15 @@ fn setup(mut commands: Commands) {
         .screen_position(WINDOW_MARGIN, bottom - FOOTER_HEIGHT)
         .with_tree(stats_tree(0.0))
         .build();
-    let (Ok(lists), Ok(stats)) = (lists, stats) else {
-        error!("could not build scrolling example panels");
-        return;
+    let (lists, stats) = match (lists, stats) {
+        (Ok(lists), Ok(stats)) => (lists, stats),
+        (Err(error), _) | (_, Err(error)) => {
+            error!(
+                "could not build scrolling example panels: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     let lists = commands.spawn(lists).id();
     let stats = commands.spawn(stats).id();
@@ -177,12 +183,18 @@ fn update_example(
     if panels.append.tick(time.delta()).just_finished() {
         panels.rows += 1;
         if let Err(error) = commands.set_tree(panels.lists, list_tree(panels.rows)) {
-            error!("could not append log row: {error}");
+            error!(
+                "could not append log row: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
     if panels.readout.tick(time.delta()).just_finished() {
         if let Err(error) = commands.set_tree(panels.stats, stats_tree(panels.peak_compute_ms)) {
-            error!("could not update compute readout: {error}");
+            error!(
+                "could not update compute readout: {}",
+                hana_kana::error_chain(&error)
+            );
         }
         panels.peak_compute_ms = 0.0;
     }

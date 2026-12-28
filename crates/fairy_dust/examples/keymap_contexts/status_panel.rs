@@ -59,7 +59,8 @@ pub(super) fn spawn_context_status_panel(
         },
         Err(panel_build_error) => {
             error!(
-                "keymap_contexts: failed to build the context status panel: {panel_build_error}"
+                "keymap_contexts: failed to build the context status panel: {}",
+                hana_kana::error_chain(&panel_build_error)
             );
         },
     }
@@ -103,7 +104,8 @@ pub(super) fn refresh_context_status_panel(
         },
         Err(panel_build_error) => {
             error!(
-                "keymap_contexts: failed to refresh the context status panel: {panel_build_error}"
+                "keymap_contexts: failed to refresh the context status panel: {}",
+                hana_kana::error_chain(&panel_build_error)
             );
         },
     }

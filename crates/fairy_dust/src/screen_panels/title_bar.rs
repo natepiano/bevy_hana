@@ -729,7 +729,10 @@ fn spawn_title_bar(
             ));
         },
         Err(error) => {
-            error!("fairy_dust: failed to build title bar: {error}");
+            error!(
+                "fairy_dust: failed to build title bar: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -784,7 +787,10 @@ pub(super) fn refresh_changed_title_bar(
             && let Err(error) =
                 commands.set_tree(entity, build_title_bar_tree(&visible, &state, &fonts))
         {
-            warn!("failed to replace title-bar panel {entity:?} tree: {error}");
+            warn!(
+                "failed to replace title-bar panel {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
         if *overflow != next_overflow {
             commands.entity(entity).insert(next_overflow);
@@ -1468,7 +1474,7 @@ mod tests {
                 .size(Fit, Fit)
                 .with_tree(build_title_bar_tree(rung, state, fonts))
                 .build()
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| hana_kana::error_chain(&error).to_string())?;
             rung_entities.push(app.world_mut().spawn(panel).id());
         }
         app.update();
@@ -1560,7 +1566,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(build_title_bar_tree(&bar, &state, fonts))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         assert!(panel.set_screen_position(bevy::prelude::Vec2::splat(SCREEN_PANEL_WINDOW_INSET)));
         let entity = app
             .world_mut()
@@ -1725,7 +1731,7 @@ mod tests {
                 app.world().resource::<FontRegistry>(),
             ))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         assert!(panel.set_screen_position(Vec2::splat(SCREEN_PANEL_WINDOW_INSET)));
         let entity = app
             .world_mut()
@@ -1849,7 +1855,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(build_title_bar_tree(&bar, &state, &fonts))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let entity = app
             .world_mut()
             .spawn((
@@ -1922,7 +1928,7 @@ mod tests {
                 .size(Fit, Fit)
                 .with_tree(tree)
                 .build()
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| hana_kana::error_chain(&error).to_string())?;
             let mut app = crate::test_app();
             app.add_plugins(MinimalPlugins)
                 .insert_resource(DiegeticTextMeasurer::default())
@@ -2014,7 +2020,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(tree)
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(measurer)
@@ -2079,7 +2085,7 @@ mod tests {
                     .size(Fit, Fit)
                     .with_tree(tree)
                     .build()
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| hana_kana::error_chain(&error).to_string())?;
                 let entity = app.world_mut().spawn(panel).id();
                 let predicted_width = title_bar_size(&visible, &state, &fonts, &measurer).x;
                 cases.push((entity, width, visible.title, predicted_width));
@@ -2231,7 +2237,7 @@ mod tests {
                 .size(Fit, Fit)
                 .with_tree(build_title_bar_tree(&bar, &state, &fonts))
                 .build()
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| hana_kana::error_chain(&error).to_string())?;
             let entity = app.world_mut().spawn(panel).id();
             app.update();
             let solved = app

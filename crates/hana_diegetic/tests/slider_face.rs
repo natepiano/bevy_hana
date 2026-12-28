@@ -155,7 +155,7 @@ fn capture_face_with(
         .anchor(Anchor::Center)
         .with_tree(builder.build())
         .build()
-        .map_err(|error| format!("invalid slider panel: {error}"))?;
+        .map_err(|error| format!("invalid slider panel: {}", hana_kana::error_chain(&error)))?;
     let mut app = CaseApp::new();
     let size = UVec2::splat(SIDE);
     let region = CaptureRegion::new(size, UVec2::ZERO, size);
@@ -236,7 +236,12 @@ fn capture_value_field(panel_background: Color, case_name: &str) -> Result<Vec<u
         .anchor(Anchor::Center)
         .with_tree(builder.build())
         .build()
-        .map_err(|error| format!("invalid value field panel: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "invalid value field panel: {}",
+                hana_kana::error_chain(&error)
+            )
+        })?;
     let mut app = CaseApp::new();
     let size = UVec2::new(FIELD_IMAGE_WIDTH, FIELD_IMAGE_HEIGHT);
     let region = CaptureRegion::new(size, UVec2::ZERO, size);
@@ -398,7 +403,7 @@ fn capture_capsule(control: CapsuleControl) -> Result<Vec<u8>, String> {
         .anchor(Anchor::Center)
         .with_tree(builder.build())
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| hana_kana::error_chain(&error).to_string())?;
     let mut app = CaseApp::new();
     let region = CaptureRegion::new(UVec2::splat(SIDE), UVec2::ZERO, UVec2::splat(SIDE));
     let target = app.target(region);
@@ -652,7 +657,12 @@ fn capture_disabled_controls() -> Result<Vec<u8>, String> {
         .anchor(Anchor::Center)
         .with_tree(builder.build())
         .build()
-        .map_err(|error| format!("invalid disabled controls panel: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "invalid disabled controls panel: {}",
+                hana_kana::error_chain(&error)
+            )
+        })?;
     let mut app = CaseApp::new();
     let region = CaptureRegion::new(size, UVec2::ZERO, size);
     let target = app.target(region);
@@ -920,7 +930,12 @@ fn capture_pushed_slider_face(
         .anchor(Anchor::Center)
         .with_tree(builder.build())
         .build()
-        .map_err(|error| format!("invalid pushed slider panel: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "invalid pushed slider panel: {}",
+                hana_kana::error_chain(&error)
+            )
+        })?;
     let mut app = CaseApp::new();
     let region = CaptureRegion::new(UVec2::splat(SIDE), UVec2::ZERO, UVec2::splat(SIDE));
     let target = app.target(region);

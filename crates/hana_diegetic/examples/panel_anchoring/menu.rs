@@ -50,7 +50,10 @@ pub(crate) fn spawn_capability_menu(
         Ok(panel) => {
             commands.spawn((CapabilityMenuPanel, panel, Transform::default()));
         },
-        Err(error) => error!("panel_anchoring: failed to build capability menu: {error}"),
+        Err(error) => error!(
+            "panel_anchoring: failed to build capability menu: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -67,7 +70,10 @@ pub(crate) fn reconcile_menu(
     if let Ok(menu) = menus.single()
         && let Err(error) = commands.set_tree(menu, build_capability_menu_tree(*active))
     {
-        error!("failed to replace capability menu tree: {error}");
+        error!(
+            "failed to replace capability menu tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

@@ -305,7 +305,10 @@ fn spawn_status_overlay(commands: &mut Commands, materials: &mut Assets<Standard
         Ok(built) => {
             commands.spawn((StatusPanel, built, Transform::default()));
         },
-        Err(error) => error!("diegetic_panel_stress: failed to build status overlay: {error}"),
+        Err(error) => error!(
+            "diegetic_panel_stress: failed to build status overlay: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -561,7 +564,10 @@ fn update_status_panel(
                 entity,
                 build_status_overlay_tree(&now, &max, panels_count, rows),
             ) {
-                error!("failed to replace stress status panel tree: {error}");
+                error!(
+                    "failed to replace stress status panel tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
         }
     }
@@ -654,11 +660,16 @@ fn update_panels(
                     .text_material(materials.add(default_panel_material()))
                     .with_tree(tree)
                     .build();
-                let Ok(panel) = panel else {
-                    error!("failed to build stress panel dimensions");
-                    return;
-                };
-                panel
+                match panel {
+                    Ok(panel) => panel,
+                    Err(error) => {
+                        error!(
+                            "failed to build stress panel dimensions: {}",
+                            hana_kana::error_chain(&error)
+                        );
+                        return;
+                    },
+                }
             },
             panel_transform(idx, needed, wh),
         ));
@@ -679,7 +690,10 @@ fn update_panels(
                 if let Err(error) =
                     commands.set_tree(entity, build_panel_tree(&state, sp.0, rpp, &words))
                 {
-                    error!("failed to replace stress panel tree: {error}");
+                    error!(
+                        "failed to replace stress panel tree: {}",
+                        hana_kana::error_chain(&error)
+                    );
                 }
                 tree_build_ms = tree_start
                     .elapsed()
@@ -692,7 +706,10 @@ fn update_panels(
                 if let Err(error) =
                     commands.set_tree(entity, build_panel_tree(&state, sp.0, rpp, &words))
                 {
-                    error!("failed to replace frozen stress panel tree: {error}");
+                    error!(
+                        "failed to replace frozen stress panel tree: {}",
+                        hana_kana::error_chain(&error)
+                    );
                 }
             }
             *transform = panel_transform(sp.0, needed, wh);

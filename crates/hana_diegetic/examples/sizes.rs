@@ -487,9 +487,15 @@ fn spawn_panels(
             edges,
         ))
         .build();
-    let Ok(demo_panel) = demo_panel else {
-        error!("failed to build demo panel dimensions");
-        return;
+    let demo_panel = match demo_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build demo panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.spawn((demo_panel, Transform::from_xyz(left_x, content_top, 0.0)));
 
@@ -498,9 +504,15 @@ fn spawn_panels(
         .anchor(Anchor::TopLeft)
         .with_tree(build_commentary(layout.note_width, panel_radius, edges))
         .build();
-    let Ok(commentary_panel) = commentary_panel else {
-        error!("failed to build commentary panel dimensions");
-        return;
+    let commentary_panel = match commentary_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build commentary panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
     commands.spawn((
         commentary_panel,

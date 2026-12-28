@@ -434,14 +434,20 @@ fn spawn_panels(mut commands: Commands, mut materials: ResMut<Assets<StandardMat
     let world_panel = match build_world_panel(&mut materials) {
         Ok(panel) => panel,
         Err(error) => {
-            error!("screen_world_panel_conversion: world panel build failed: {error}");
+            error!(
+                "screen_world_panel_conversion: world panel build failed: {}",
+                hana_kana::error_chain(&error)
+            );
             return;
         },
     };
     let screen_panel = match build_screen_panel(&mut materials) {
         Ok(panel) => panel,
         Err(error) => {
-            error!("screen_world_panel_conversion: screen panel build failed: {error}");
+            error!(
+                "screen_world_panel_conversion: screen panel build failed: {}",
+                hana_kana::error_chain(&error)
+            );
             return;
         },
     };
@@ -1252,7 +1258,10 @@ fn update_panel_status_trees(
                 panels.world,
                 world_panel_tree(space, world_panel_metrics(panel), &enabled, &highlighted),
             ) {
-                error!("failed to replace world conversion panel tree: {error}");
+                error!(
+                    "failed to replace world conversion panel tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
             displayed.world = Some(space);
             displayed.world_enabled = enabled;
@@ -1275,7 +1284,10 @@ fn update_panel_status_trees(
                 panels.screen,
                 screen_panel_tree(space, &enabled, &highlighted),
             ) {
-                error!("failed to replace screen conversion panel tree: {error}");
+                error!(
+                    "failed to replace screen conversion panel tree: {}",
+                    hana_kana::error_chain(&error)
+                );
             }
             displayed.screen = Some(space);
             displayed.screen_enabled = enabled;

@@ -80,7 +80,7 @@ pub(super) fn apply_builtin_commit(
     if let Err(error) = commands.set_tree(panel_entity, tree) {
         reject(
             event,
-            ImeRejection::InvalidText(error.to_string()),
+            ImeRejection::InvalidText(hana_kana::error_chain(&error).to_string()),
             &mut commands,
         );
         return;

@@ -256,7 +256,10 @@ fn update_face_labels(
         };
         if let Err(error) = commands.set_tree(entity, cube_face_panel_tree(FACE_PANEL_STYLE, next))
         {
-            warn!("failed to replace input panel {entity:?} tree: {error}");
+            warn!(
+                "failed to replace input panel {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -360,7 +363,10 @@ fn spawn_face_panel(
             ));
         },
         Err(error) => {
-            error!("input_preset_blender_like: failed to build cube face panel: {error}");
+            error!(
+                "input_preset_blender_like: failed to build cube face panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

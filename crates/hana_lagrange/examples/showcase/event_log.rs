@@ -112,7 +112,10 @@ pub(crate) fn spawn_log_panel(commands: &mut Commands, materials: &mut Assets<St
             ));
         },
         Err(error) => {
-            error!("showcase: failed to build event log panel: {error}");
+            error!(
+                "showcase: failed to build event log panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -130,7 +133,10 @@ pub(crate) fn rebuild_log_panel(
         return;
     };
     if let Err(error) = commands.set_tree(entity, build_log_tree(&log)) {
-        warn!("failed to replace event-log panel tree: {error}");
+        warn!(
+            "failed to replace event-log panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

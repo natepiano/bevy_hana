@@ -155,7 +155,10 @@ pub(super) fn spawn_description_panel(
             ));
         },
         Err(error) => {
-            error!("fairy_dust: failed to build description panel: {error}");
+            error!(
+                "fairy_dust: failed to build description panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -177,7 +180,10 @@ pub(super) fn refresh_description_for_title_bar_overflow(
             LayoutBuilder::with_root(El::new().width(Sizing::FIT).height(Sizing::FIT));
         build_description_layout_with_overflow(&mut builder, panel, &fonts, &overflow);
         if let Err(error) = commands.set_tree(entity, builder.build()) {
-            warn!("failed to replace description panel {entity:?} tree: {error}");
+            warn!(
+                "failed to replace description panel {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }
@@ -327,7 +333,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(tree.clone())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())
@@ -395,7 +401,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(tree.clone())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())
@@ -488,7 +494,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(builder.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())
@@ -538,7 +544,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(builder.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())

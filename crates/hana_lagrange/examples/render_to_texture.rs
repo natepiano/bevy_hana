@@ -330,7 +330,10 @@ fn spawn_info_panel(mut commands: Commands, mut materials: ResMut<Assets<Standar
             commands.spawn((InfoPanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("render_to_texture: failed to build info panel: {error}");
+            error!(
+                "render_to_texture: failed to build info panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }

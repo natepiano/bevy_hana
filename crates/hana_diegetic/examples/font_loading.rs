@@ -204,9 +204,15 @@ fn setup(
         .font_unit(Unit::Millimeters)
         .with_tree(build_status_panel("Fonts: loading..."))
         .build();
-    let Ok(status_panel) = status_panel else {
-        error!("failed to build status panel dimensions");
-        return;
+    let status_panel = match status_panel {
+        Ok(panel) => panel,
+        Err(error) => {
+            error!(
+                "failed to build status panel dimensions: {}",
+                hana_kana::error_chain(&error)
+            );
+            return;
+        },
     };
 
     commands.spawn((
@@ -273,7 +279,10 @@ fn on_font_registered(
     let status = format!("Fonts registered: {}", font_count.0);
     for entity in &panels {
         if let Err(error) = commands.set_tree(entity, build_status_panel(&status)) {
-            error!("failed to replace font status panel tree: {error}");
+            error!(
+                "failed to replace font status panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 
@@ -294,7 +303,10 @@ fn on_font_load_failed(
     let status = format!("FAILED: {}", trigger.source);
     for entity in &panels {
         if let Err(error) = commands.set_tree(entity, build_status_panel(&status)) {
-            error!("failed to replace font failure panel tree: {error}");
+            error!(
+                "failed to replace font failure panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

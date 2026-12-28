@@ -580,7 +580,10 @@ fn spawn_engine_panel(
             commands.spawn((EnginePanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("swapped_axis: failed to build engine panel: {error}");
+            error!(
+                "swapped_axis: failed to build engine panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -596,7 +599,10 @@ fn refresh_engine_panel(
         return;
     }
     if let Err(error) = commands.set_tree(*panel, build_engine_tree(*engine)) {
-        warn!("failed to replace engine panel tree: {error}");
+        warn!(
+            "failed to replace engine panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

@@ -476,7 +476,13 @@ fn capture_label(kind: ControlKind) -> Result<LabelCapture, String> {
         .shadow_casting(ShadowCasting::Off)
         .with_tree(control_tree(kind)?)
         .build()
-        .map_err(|error| format!("invalid {} panel: {error}", kind.name()))?;
+        .map_err(|error| {
+            format!(
+                "invalid {} panel: {}",
+                kind.name(),
+                hana_kana::error_chain(&error)
+            )
+        })?;
     let panel = app
         .world_mut()
         .spawn((panel, Transform::IDENTITY, RenderLayers::layer(PANEL_LAYER)))

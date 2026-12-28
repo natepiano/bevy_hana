@@ -223,7 +223,10 @@ fn spawn_panel(
                 );
         },
         Err(error) => {
-            error!("fairy_dust: failed to build camera control panel: {error}");
+            error!(
+                "fairy_dust: failed to build camera control panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -310,7 +313,10 @@ fn rebind_panel_on_route_change(
                 &measurer,
             ),
         ) {
-            warn!("failed to reset camera control panel tree: {error}");
+            warn!(
+                "failed to reset camera control panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
         return;
     };
@@ -354,7 +360,10 @@ fn rebind_panel_on_route_change(
             &measurer,
         ),
     ) {
-        warn!("failed to replace camera control panel tree: {error}");
+        warn!(
+            "failed to replace camera control panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 
@@ -550,7 +559,10 @@ fn repaint_panel_display(
         panel_entity,
         build_guidance_tree(snapshot, display.display(), background.0, &fonts, &measurer),
     ) {
-        warn!("failed to replace camera control panel tree: {error}");
+        warn!(
+            "failed to replace camera control panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
     display.render_state = RenderState::Idle;
 }
@@ -640,7 +652,7 @@ mod tests {
             .size(Fit, Fit)
             .with_tree(help_builder.build())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let camera_snapshot = CameraGuidanceSnapshot {
             slow_mode_shortcut: ShortcutHint::NotAShortcut,
             camera_label:       "Camera".to_string(),
@@ -663,7 +675,7 @@ mod tests {
                 &DiegeticTextMeasurer::default(),
             ))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = crate::test_app();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())

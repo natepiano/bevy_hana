@@ -251,7 +251,11 @@ impl DiegeticIconBuilder {
         };
         let panel = panel.with_tree(builder.build());
         let panel = panel.build().unwrap_or_else(|error| {
-            warn!(target: DIAGNOSTIC_LOG_TARGET, "DiegeticIcon::screen: {error}; falling back to a default panel");
+            warn!(
+                target: DIAGNOSTIC_LOG_TARGET,
+                "DiegeticIcon::screen: {}; falling back to a default panel",
+                hana_kana::error_chain(&error)
+            );
             DiegeticPanel::default()
         });
         commands

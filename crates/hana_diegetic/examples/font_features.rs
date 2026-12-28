@@ -176,7 +176,10 @@ fn build_panel_or_log(
     match panel {
         Ok(panel) => Some(panel),
         Err(error) => {
-            error!("failed to build {label}: {error}");
+            error!(
+                "failed to build {label}: {}",
+                hana_kana::error_chain(&error)
+            );
             None
         },
     }

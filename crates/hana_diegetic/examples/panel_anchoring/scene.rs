@@ -229,7 +229,10 @@ fn arm_mode_morph(
             entity,
             anchor_demo::build_tile_tree(to_index, tile.order, count, selection, show_marker),
         ) {
-            error!("failed to replace anchor tile {entity:?} tree: {error}");
+            error!(
+                "failed to replace anchor tile {entity:?} tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
         if tile.order == 0 {
             continue;

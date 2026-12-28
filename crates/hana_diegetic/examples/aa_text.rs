@@ -460,7 +460,10 @@ fn spawn_cube_status_panels(
             }
         },
         Err(error) => {
-            error!("aa_text: failed to build cube status panel: {error}");
+            error!(
+                "aa_text: failed to build cube status panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -499,7 +502,10 @@ fn spawn_cube_compatibility_panels(
             ));
         },
         Err(error) => {
-            error!("aa_text: failed to build cube compatibility panel: {error}");
+            error!(
+                "aa_text: failed to build cube compatibility panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -737,7 +743,10 @@ fn spawn_aa_panel(
             commands.spawn((AaPanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("aa_text: failed to build AA panel: {error}");
+            error!(
+                "aa_text: failed to build AA panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -768,7 +777,10 @@ fn spawn_demo_panel(
             commands.spawn((DemoPanel, panel, Transform::default()));
         },
         Err(error) => {
-            error!("aa_text: failed to build demo panel: {error}");
+            error!(
+                "aa_text: failed to build demo panel: {}",
+                hana_kana::error_chain(&error)
+            );
         },
     }
 }
@@ -785,7 +797,10 @@ fn refresh_aa_panel(
         return;
     }
     if let Err(error) = commands.set_tree(*panel, build_aa_tree(*aa, *post)) {
-        error!("failed to replace anti-alias panel tree: {error}");
+        error!(
+            "failed to replace anti-alias panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 
@@ -801,7 +816,10 @@ fn refresh_demo_panel(
         return;
     }
     if let Err(error) = commands.set_tree(*panel, build_demo_panel_tree(oit.0, *post)) {
-        error!("failed to replace demo panel tree: {error}");
+        error!(
+            "failed to replace demo panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 
@@ -1197,7 +1215,10 @@ fn refresh_cube_compatibility_panels(
             entity,
             build_cube_compatibility_tree(cube_compatibility_message(oit.0, *post)),
         ) {
-            error!("failed to replace cube compatibility panel tree: {error}");
+            error!(
+                "failed to replace cube compatibility panel tree: {}",
+                hana_kana::error_chain(&error)
+            );
         }
     }
 }

@@ -148,7 +148,7 @@ fn slider_thumb_and_switch_knob_share_one_capsule() -> Result<(), String> {
             .size(Pt(600.0), Pt(200.0))
             .with_tree(tree.clone())
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| hana_kana::error_chain(&error).to_string())?;
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_resource(DiegeticTextMeasurer::default())

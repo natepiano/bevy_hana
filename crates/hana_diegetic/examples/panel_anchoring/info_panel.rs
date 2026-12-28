@@ -74,7 +74,10 @@ pub(crate) fn spawn_info_panel(
         Ok(panel) => {
             commands.spawn((AnchorInfoPanel, panel, Transform::default()));
         },
-        Err(error) => error!("panel_anchoring: failed to build anchor info panel: {error}"),
+        Err(error) => error!(
+            "panel_anchoring: failed to build anchor info panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -127,7 +130,10 @@ pub(crate) fn reconcile_info_panel(
             build_info_panel_tree(*selection, *selected, glow, active.index, chain),
         )
     {
-        error!("failed to replace anchor info panel tree: {error}");
+        error!(
+            "failed to replace anchor info panel tree: {}",
+            hana_kana::error_chain(&error)
+        );
     }
 }
 

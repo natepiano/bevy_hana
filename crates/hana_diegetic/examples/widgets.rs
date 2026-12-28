@@ -1000,11 +1000,17 @@ fn toggle_screen_widget_attachment(
     };
     let next = state.toggled();
     if let Err(error) = commands.set_tree(*panel, screen_widget_tree(next)) {
-        warn!("widgets: failed to update the Floating panel button: {error}");
+        warn!(
+            "widgets: failed to update the Floating panel button: {}",
+            hana_kana::error_chain(&error)
+        );
         return;
     }
     if let Err(error) = commands.set_tree(card, screen_attachment_status_tree(next)) {
-        warn!("widgets: failed to update screen attachment status: {error}");
+        warn!(
+            "widgets: failed to update screen attachment status: {}",
+            hana_kana::error_chain(&error)
+        );
         return;
     }
     match next {
@@ -1185,7 +1191,10 @@ fn spawn_widget_lab(
                 .override_sidedness(Sidedness::FrontOnly);
             });
         },
-        Err(error) => error!("widgets: failed to build widget panel: {error}"),
+        Err(error) => error!(
+            "widgets: failed to build widget panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 
     spawn_left_widget_lab(&mut commands, *cube, material.clone(), &text_measurer);
@@ -1271,7 +1280,10 @@ fn spawn_left_widget_lab(
                 .override_sidedness(Sidedness::FrontOnly);
             });
         },
-        Err(error) => error!("widgets: failed to build power and sliders panel: {error}"),
+        Err(error) => error!(
+            "widgets: failed to build power and sliders panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1322,7 +1334,10 @@ fn spawn_cascade_widget_lab(
                 .override_sidedness(Sidedness::FrontOnly);
             });
         },
-        Err(error) => error!("widgets: failed to build cascade panel: {error}"),
+        Err(error) => error!(
+            "widgets: failed to build cascade panel: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -1378,8 +1393,14 @@ fn spawn_screen_widget_lab(commands: &mut Commands, material: Handle<StandardMat
                 attachment_card,
             ));
         },
-        (Err(error), _) => error!("widgets: failed to build screen widget panel: {error}"),
-        (_, Err(error)) => error!("widgets: failed to build screen attachment card: {error}"),
+        (Err(error), _) => error!(
+            "widgets: failed to build screen widget panel: {}",
+            hana_kana::error_chain(&error)
+        ),
+        (_, Err(error)) => error!(
+            "widgets: failed to build screen attachment card: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
 
@@ -2691,6 +2712,9 @@ fn replace_primary_tooltip(
                 next_timing.delay().as_secs_f32()
             );
         },
-        Err(error) => warn!("widgets: failed to replace primary-button tooltip: {error}"),
+        Err(error) => warn!(
+            "widgets: failed to replace primary-button tooltip: {}",
+            hana_kana::error_chain(&error)
+        ),
     }
 }
