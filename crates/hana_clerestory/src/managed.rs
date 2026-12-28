@@ -66,6 +66,7 @@ use crate::WindowRevealDisposition;
 use crate::constants::FIRST_DUPLICATE_SUFFIX;
 use crate::constants::MANAGED_WINDOW_NAME_SEPARATOR;
 use crate::constants::PRIMARY_WINDOW_KEY;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::constants::SETTLE_STABILITY_SECS;
 use crate::driver::WindowDriverId;
 use crate::driver::WindowRoleDriverState;
@@ -184,10 +185,12 @@ pub(crate) fn warn_conflicting_recovery_markers(
     }
     if conflicts.contains(entity) {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "[warn_conflicting_recovery_markers] entity {entity} carries both RecoverOnReturn and RecoverOnRequest; treating it as RecoverOnRequest"
         );
     } else {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "[warn_conflicting_recovery_markers] entity {entity} has a recovery marker but is not a ManagedWindow"
         );
     }

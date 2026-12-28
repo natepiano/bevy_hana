@@ -62,6 +62,8 @@ use crate::constants::FRAME_EXTENT_COUNT;
 use crate::constants::FRAME_EXTENT_PROPERTY_OFFSET;
 use crate::constants::FRAME_EXTENT_TOP_INDEX;
 use crate::constants::FRAME_EXTENTS_ATOM_NAME;
+#[cfg(target_os = "linux")]
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::events::ExpectedPhysicalPosition;
 use crate::persistence::ReadbackWindowPosition;
 use crate::persistence::WindowPlacementConfiguration;
@@ -298,6 +300,7 @@ fn compensate_target_position(
                 .x11_frame_request(physical_frame_top)
                 .physical_pixels();
         info!(
+            target: RUN_LOG_ONLY_TARGET,
             "[W6] Compensating position: {physical_position:?} -> {physical_compensated:?} (physical_frame_top={physical_frame_top})"
         );
         target.compensate_physical_position(physical_frame_top);

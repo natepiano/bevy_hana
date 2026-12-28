@@ -29,6 +29,8 @@ mod brightness;
 #[cfg(feature = "bevy")]
 mod cascade;
 #[cfg(feature = "bevy")]
+mod constants;
+#[cfg(feature = "bevy")]
 mod easing;
 mod error_chain;
 mod math;

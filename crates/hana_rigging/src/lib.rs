@@ -5,6 +5,7 @@ mod attempt;
 mod binding;
 mod capabilities;
 mod claim;
+mod constants;
 mod contract;
 /// One driver-defined physical open shared across every participating role lifetime.
 mod device_opens;

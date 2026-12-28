@@ -82,6 +82,7 @@ use crate::capabilities::CapabilityProjectionDeclaration;
 use crate::capabilities::CapabilitySourceState;
 use crate::capabilities::ReporterCapabilityProjectionError;
 use crate::capabilities::reflect_component_for;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::devices;
 use crate::devices::ConfiguredDeviceConnectionChange;
 use crate::devices::DepartureGraceDeadlineStatus;
@@ -1753,11 +1754,17 @@ fn apply_device_unavailability(
                                 availability: unavailable.clone(),
                             },
                         ) {
-                            warn!("role `{role}`: unavailable session release failed: {error}");
+                            warn!(
+                                target: RUN_LOG_ONLY_TARGET,
+                                "role `{role}`: unavailable session release failed: {error}"
+                            );
                         }
                     });
                 } else {
-                    warn!("role `{role}`: unavailable session has no live role entity");
+                    warn!(
+                        target: RUN_LOG_ONLY_TARGET,
+                        "role `{role}`: unavailable session has no live role entity"
+                    );
                 }
             }
             let mut bindings = world.resource_mut::<Bindings>();
@@ -1977,6 +1984,7 @@ fn attach_device_capabilities(
                     },
                 };
                 warn!(
+                    target: RUN_LOG_ONLY_TARGET,
                     "device `{key:?}` has capability `{type_path}` from reporter {:?} but its \
                      reflected component metadata is unavailable during projection",
                     failure.reporter()
@@ -2305,6 +2313,7 @@ fn planned_configuration_mirrors<'a>(
                 Ok(reflect_component) => reflect_component,
                 Err(capability_attach_error) => {
                     warn!(
+                        target: RUN_LOG_ONLY_TARGET,
                         "role `{role:?}` driver configuration cannot be mirrored: \
                          {capability_attach_error}"
                     );
@@ -2325,7 +2334,10 @@ fn planned_configuration_mirrors<'a>(
         let configuration_value = match configuration.as_partial_reflect().to_dynamic() {
             Ok(configuration_value) => configuration_value,
             Err(clone_error) => {
-                warn!("role `{role:?}` driver configuration cannot be mirrored: {clone_error}");
+                warn!(
+                    target: RUN_LOG_ONLY_TARGET,
+                    "role `{role:?}` driver configuration cannot be mirrored: {clone_error}"
+                );
                 continue;
             },
         };
@@ -2410,11 +2422,13 @@ fn announce_disputes(
 
         if capabilities.is_empty() {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "device `{:?}` reporters no longer disagree about any capability",
                 reconciled_device_state.key
             );
         } else {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "device `{:?}` reporters disagree about capabilities {capabilities:?}",
                 reconciled_device_state.key
             );

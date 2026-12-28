@@ -61,6 +61,8 @@ pub(super) const HULL_OUTLINE_RENDER_ERROR: &str =
 pub(super) const LIMINAL_TRACING_TARGET: &str = "hana_liminal";
 pub(super) const NO_GLOBAL_DEPTH_TEXTURE_WARNING: &str = "No global depth texture found";
 pub(super) const NO_MESH_FOUND_WARNING: &str = "No mesh found for entity";
+/// Send these diagnostics only to the run log.
+pub(crate) const RUN_LOG_ONLY_TARGET: &str = "hana_liminal::run_log_only";
 
 // outline rendering constants
 /// Custom vertex attribute storing pre-computed smoothed outline normals.

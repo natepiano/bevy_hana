@@ -46,6 +46,7 @@ use crate::constants::FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS;
 use crate::constants::MILLIS_PER_SECOND;
 use crate::constants::RESTORE_STRATEGY_APPLY_UNCHANGED;
 use crate::constants::RESTORE_STRATEGY_LOWER_TO_HIGHER;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::constants::SCALE_CHANGE_WAIT_TIMEOUT_SECS;
 use crate::constants::SCALE_FACTOR_EPSILON;
 use crate::constants::SETTLE_STABILITY_SECS;
@@ -499,6 +500,7 @@ fn advance_native_windowed_wait(
     }
     if fullscreen_wait_expired(&mut deadline, delta) {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "Window {entity:?} did not reach native windowed state before the fullscreen restore deadline"
         );
         return (
@@ -559,6 +561,7 @@ fn advance_borderless_target_wait(
     }
     if fullscreen_wait_expired(&mut deadline, delta) {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "Window {entity:?} did not reach borderless fullscreen on monitor {} before the restore deadline",
             target_position.monitor_index
         );
@@ -595,6 +598,7 @@ fn advance_fullscreen_target_wait(
     if native_fullscreen != NativeFullscreenState::Fullscreen || !target_monitor_reached {
         if fullscreen_wait_expired(deadline, delta) {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "Window {entity:?} did not reach native fullscreen on target monitor {monitor_index} before the restore deadline"
             );
             return (
@@ -838,6 +842,7 @@ fn advance_scale_change_wait(
     }
     if !(scale_observed || arrived_at_target_scale) {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "[Restore] entity {entity:?} saw no scale change within {SCALE_CHANGE_WAIT_TIMEOUT_SECS}s \
              (target_scale={}); applying the final size so the window is not left hidden",
             target_position.target_scale

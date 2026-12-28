@@ -35,6 +35,8 @@ use bevy::prelude::World;
 use bevy::reflect::GetTypeRegistration;
 use bevy::reflect::Typed;
 
+use crate::constants::RUN_LOG_ONLY_TARGET;
+
 /// Maximum number of entities inspected while resolving one cascade value.
 pub const CASCADE_DEPTH_LIMIT: usize = 64;
 
@@ -645,6 +647,7 @@ fn resolve_from_queries<A: CascadeAttribute>(
     for _ in 0..CASCADE_DEPTH_LIMIT {
         if !visited.insert(current) {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "cascade relationship cycle reached from {entity:?}; resolving accumulated overrides with the root default"
             );
             return resolve_accumulated(accumulated, root, combine);
@@ -660,6 +663,7 @@ fn resolve_from_queries<A: CascadeAttribute>(
     }
 
     warn!(
+        target: RUN_LOG_ONLY_TARGET,
         "cascade depth limit reached from {entity:?}; resolving accumulated overrides with the root default"
     );
     resolve_accumulated(accumulated, root, combine)
@@ -705,6 +709,7 @@ fn resolve_from_world_layers<A: CascadeAttribute>(
     for _ in 0..CASCADE_DEPTH_LIMIT {
         if !visited.insert(current) {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "cascade relationship cycle reached from {entity:?}; resolving accumulated overrides with the root default"
             );
             return resolve_accumulated(accumulated, root, combine);
@@ -723,6 +728,7 @@ fn resolve_from_world_layers<A: CascadeAttribute>(
     }
 
     warn!(
+        target: RUN_LOG_ONLY_TARGET,
         "cascade depth limit reached from {entity:?}; resolving accumulated overrides with the root default"
     );
     resolve_accumulated(accumulated, root, combine)

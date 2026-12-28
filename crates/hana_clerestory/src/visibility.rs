@@ -39,6 +39,7 @@ use hana_rigging::prelude::WaitingStatusView;
 use crate::Platform;
 use crate::WindowRevealDisposition;
 use crate::constants::EXACT_DISPLAY_WAIT_TIMEOUT_SECS;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::deadline::OperatingSystemWorkDeadline;
 use crate::deadline::OperatingSystemWorkDeadlineStatus;
 use crate::driver::WindowDriverId;
@@ -614,6 +615,7 @@ pub(crate) fn abandon_placement_after_deadline(
             Ok(role) => role,
             Err(error) => {
                 warn!(
+                    target: RUN_LOG_ONLY_TARGET,
                     "[abandon_placement_after_deadline] managed window {entity} has an invalid role: {error}"
                 );
                 commands.entity(entity).remove::<SavedDisplayRevealWait>();

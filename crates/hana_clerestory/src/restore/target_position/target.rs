@@ -12,6 +12,7 @@ use hana_kana::ToU32;
 use super::strategy::FullscreenRestoreState;
 use super::strategy::MonitorScaleStrategy;
 use crate::Platform;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::deadline::OperatingSystemWorkDeadline;
 use crate::events::ExpectedLogicalPosition;
 use crate::events::ExpectedPhysicalPosition;
@@ -202,6 +203,7 @@ pub(crate) fn rebase_legacy_position(
 
     if !monitor_contains_physical_point(target_info, reconstructed_center) {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "[rebase_legacy_position] Discarding saved position {saved_logical} \
              (monitor_scale {captured_scale}): its center reconstructs to \
              {reconstructed_center}, outside monitor {} at {} size {}. The desktop layout \

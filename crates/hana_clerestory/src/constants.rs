@@ -16,6 +16,10 @@ pub(crate) const FULLSCREEN_MONITOR_MOVE_TIMEOUT_SECS: f32 = SETTLE_TIMEOUT_SECS
 /// Maximum duration of each macOS native-state or borderless-target wait.
 pub(crate) const FULLSCREEN_NATIVE_STATE_TIMEOUT_SECS: f32 = SETTLE_TIMEOUT_SECS;
 
+// logging
+/// Send these diagnostics only to the run log.
+pub(crate) const RUN_LOG_ONLY_TARGET: &str = "hana_clerestory::run_log_only";
+
 // macos core graphics
 #[cfg(target_os = "macos")]
 pub(crate) const CORE_GRAPHICS_SUCCESS: i32 = 0;

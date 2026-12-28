@@ -52,6 +52,7 @@ use super::constants::MISSING_BATCH_SET_INDEX;
 use super::constants::OUTLINE_INSTANCE_BATCH_SIZE_SHADER_DEF;
 use super::constants::OUTLINE_INSTANCE_BIND_GROUP_LAYOUT_LABEL;
 use super::constants::OUTLINE_PIPELINE_LABEL;
+use super::constants::RUN_LOG_ONLY_TARGET;
 use super::indexing_mode::IndexingMode;
 use super::uniforms::OutlineUniform;
 
@@ -192,7 +193,10 @@ impl GetBatchData for MeshMaskPipeline {
         Option<(Self::BatchSetCompareData, Self::BatchCompareData)>,
     )> {
         let RenderMeshInstances::CpuBuilding(ref mesh_instances) = **mesh_instances else {
-            error!("{GET_BATCH_DATA_GPU_MODE_ERROR}");
+            error!(
+                target: RUN_LOG_ONLY_TARGET,
+                "{GET_BATCH_DATA_GPU_MODE_ERROR}"
+            );
             return None;
         };
         let mesh_instance = mesh_instances.get(&main_entity)?;
@@ -232,7 +236,10 @@ impl GetFullBatchData for MeshMaskPipeline {
         // `MeshMaskPipeline::get_index_and_compare_data` requires
         // `RenderMeshInstances::GpuBuilding`.
         let RenderMeshInstances::GpuBuilding(ref mesh_instances) = **mesh_instances else {
-            error!("{GET_INDEX_AND_COMPARE_DATA_CPU_MODE_ERROR}");
+            error!(
+                target: RUN_LOG_ONLY_TARGET,
+                "{GET_INDEX_AND_COMPARE_DATA_CPU_MODE_ERROR}"
+            );
             return None;
         };
 
@@ -249,7 +256,10 @@ impl GetFullBatchData for MeshMaskPipeline {
         main_entity: MainEntity,
     ) -> Option<Self::BufferData> {
         let RenderMeshInstances::CpuBuilding(ref mesh_instances) = **mesh_instances else {
-            error!("{GET_BINNED_BATCH_DATA_GPU_MODE_ERROR}");
+            error!(
+                target: RUN_LOG_ONLY_TARGET,
+                "{GET_BINNED_BATCH_DATA_GPU_MODE_ERROR}"
+            );
             return None;
         };
         let mesh_instance = mesh_instances.get(&main_entity)?;
@@ -277,7 +287,10 @@ impl GetFullBatchData for MeshMaskPipeline {
     ) -> Option<NonMaxU32> {
         // `MeshMaskPipeline::get_binned_index` requires `RenderMeshInstances::GpuBuilding`.
         let RenderMeshInstances::GpuBuilding(ref mesh_instances) = **mesh_instances else {
-            error!("{GET_BINNED_INDEX_CPU_MODE_ERROR}");
+            error!(
+                target: RUN_LOG_ONLY_TARGET,
+                "{GET_BINNED_INDEX_CPU_MODE_ERROR}"
+            );
             return None;
         };
 

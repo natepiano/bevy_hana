@@ -60,6 +60,7 @@ use crate::binding::EndpointAvailability;
 use crate::binding::NonEmptyReporterIds;
 use crate::binding::ReporterWait;
 use crate::binding::WaitingCondition;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::contract::DriverReports;
 use crate::contract::ErasedApplied;
 use crate::contract::ErasedDriverCompletion;
@@ -381,7 +382,10 @@ pub(crate) fn cleanup_binding_transition_driver_state(world: &mut World) {
                         attempt,
                         invalidation,
                     ) {
-                        warn!("role `{role}`: driver cleanup failed: {error}");
+                        warn!(
+                            target: RUN_LOG_ONLY_TARGET,
+                            "role `{role}`: driver cleanup failed: {error}"
+                        );
                     }
                     world
                         .resource_mut::<PendingAttemptEndingPublications>()
@@ -406,7 +410,10 @@ pub(crate) fn cleanup_binding_transition_driver_state(world: &mut World) {
                         session,
                         release_cause,
                     ) {
-                        warn!("role `{role}`: driver cleanup failed: {error}");
+                        warn!(
+                            target: RUN_LOG_ONLY_TARGET,
+                            "role `{role}`: driver cleanup failed: {error}"
+                        );
                     }
                 },
             }
@@ -515,6 +522,7 @@ pub(crate) fn judge_continuous_flow(world: &mut World) {
                         );
                     } else {
                         warn!(
+                            target: RUN_LOG_ONLY_TARGET,
                             "role `{}`: stalled session has no live role entity",
                             established.role
                         );
@@ -665,6 +673,7 @@ impl AttemptLifecycleResources<'_> {
 fn record_refused_completions(refused: Vec<QueuedCompletion>) {
     for queued in refused {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "role `{}`: refused completion for inactive attempt {}",
             queued.role,
             queued.attempt.get()
@@ -732,6 +741,7 @@ fn cancel_attempt(
 ) {
     let Ok(role_entity) = bindings.role_entity(&retained.role) else {
         warn!(
+            target: RUN_LOG_ONLY_TARGET,
             "role `{}`: canceled attempt has no live role entity",
             retained.role
         );
@@ -791,6 +801,7 @@ fn accept_completion(
             let session = bindings.issue_session();
             let Ok(role_entity) = bindings.role_entity(&retained.role) else {
                 warn!(
+                    target: RUN_LOG_ONLY_TARGET,
                     "role `{}`: successful attempt has no live role entity",
                     retained.role
                 );
@@ -935,6 +946,7 @@ fn process_session_reports(
                 };
                 let Ok(role_entity) = bindings.role_entity(&established.role) else {
                     warn!(
+                        target: RUN_LOG_ONLY_TARGET,
                         "role `{}`: released session has no live role entity",
                         established.role
                     );
@@ -1264,7 +1276,10 @@ fn record_prestart_rejection(
 ) {
     match rejection {
         ApplyDispatchRejection::Binding(error) => {
-            warn!("role `{role}`: binding refused apply: {error}");
+            warn!(
+                target: RUN_LOG_ONLY_TARGET,
+                "role `{role}`: binding refused apply: {error}"
+            );
             bindings.record_dispatch_refused(
                 role,
                 DeviceRevisionLookup::Retained(device_revision),
@@ -1451,6 +1466,7 @@ fn retire_registration_for_pending_attempt_ending(
         },
         Err(error @ BindingError::PendingTransitionCapacityReached) => {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "role `{}`: registration retirement after entity recovery failed: {error}",
                 publication.role
             );
@@ -1461,6 +1477,7 @@ fn retire_registration_for_pending_attempt_ending(
         },
         Err(error @ BindingError::TransitionSequenceExhausted) => {
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "role `{}`: registration retirement after entity recovery failed permanently: \
                  {error}",
                 publication.role
@@ -1476,6 +1493,7 @@ fn retire_registration_for_pending_attempt_ending(
             // call, `Bindings::reserve_transition`, which returns only the two variants above. The
             // shared `BindingError` return type requires this unreachable arm.
             warn!(
+                target: RUN_LOG_ONLY_TARGET,
                 "role `{}`: registration retirement after entity recovery failed unexpectedly: \
                  {error}",
                 publication.role

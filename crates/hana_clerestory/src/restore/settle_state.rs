@@ -32,6 +32,7 @@ use super::winit_info::X11FrameCompensated;
 use crate::Platform;
 use crate::constants::MILLIS_PER_SECOND;
 use crate::constants::PRIMARY_MONITOR_INDEX;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::constants::SETTLE_STABILITY_SECS;
 use crate::constants::SETTLE_TIMEOUT_SECS;
 use crate::deadline::OperatingSystemWorkDeadline;
@@ -606,6 +607,7 @@ fn emit_settle_mismatch(
     };
     let total_elapsed_ms = timing.elapsed_ms;
     warn!(
+        target: RUN_LOG_ONLY_TARGET,
         "[check_restore_settling] [{role}] {outcome} after {total_elapsed_ms:.0}ms — \
         mismatch remains: \
          position: {:?} vs {:?}, \

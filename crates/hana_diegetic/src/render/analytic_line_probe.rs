@@ -62,6 +62,7 @@ use super::material_table::MaterialSlotInput;
 use super::material_table::MaterialTableAppendReady;
 use super::material_table::MaterialTableBufferPrepared;
 use super::material_table::MaterialTableUpdatedToCurrent;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::layout::Lighting;
 use crate::layout::Sidedness;
 
@@ -178,6 +179,7 @@ fn build_analytic_lines(
         )
         .inspect_err(|error| {
             bevy::log::error!(
+                target: RUN_LOG_ONLY_TARGET,
                 "cannot build analytic line {entity:?}: {}",
                 hana_kana::error_chain(error)
             );

@@ -38,6 +38,7 @@ use crate::RoleStatus;
 use crate::StartupDiscoveryChanged;
 use crate::WaitingWork;
 use crate::apply;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::devices::DeviceChangeAnnouncements;
 use crate::devices::PriorKeyAvailability;
 use crate::discovery::DiscoveryTransition;
@@ -205,6 +206,7 @@ pub(crate) fn announce_reconciled_facts(
     for change in device_change_announcements.availability.drain(..) {
         if let KeyAvailability::Absent { established_by, .. } = &change.to {
             info!(
+                target: RUN_LOG_ONLY_TARGET,
                 "device `{:?}` entered Absent; established by reporter {} batch {}",
                 change.key,
                 established_by.reporter.get(),

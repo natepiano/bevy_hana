@@ -31,6 +31,7 @@ use crate::binding::BindingTransitionBatch;
 use crate::binding::LostRegisteredRoleEntities;
 use crate::binding::LostRoleRelationships;
 use crate::binding::RiggingRoleRelationshipRepairs;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::contract::DriverReports;
 use crate::devices::DepartureGraceDeadlineStatus;
 use crate::devices::DeviceChangeAnnouncements;
@@ -267,7 +268,7 @@ fn cross_role_wait_bounds(world: &mut World) {
     }
     let crossed = world.resource_mut::<Bindings>().cross_wait_bounds(now);
     for role in crossed {
-        warn!("role `{role}` exceeded its waiting bound");
+        warn!(target: RUN_LOG_ONLY_TARGET, "role `{role}` exceeded its waiting bound");
     }
     emit::publish_role_status_changes(world);
     emit::publish_role_presentation_changes(world);

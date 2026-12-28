@@ -4,8 +4,11 @@ use bevy::asset::uuid_handle;
 use bevy::prelude::Handle;
 use bevy::shader::Shader;
 
+// logging
 /// Tracing target for developer diagnostics, never for an app's user-facing log.
 pub const DIAGNOSTIC_LOG_TARGET: &str = "hana_diegetic::diagnostic";
+/// Send these diagnostics only to the run log.
+pub(crate) const RUN_LOG_ONLY_TARGET: &str = "hana_diegetic::run_log_only";
 
 // shader assets
 /// Stable handle to `sdf_panel.wesl`, every panel fill pass's shader. Loaded

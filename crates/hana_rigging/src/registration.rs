@@ -58,6 +58,7 @@ use crate::StartupRequirement;
 use crate::WaitTiming;
 use crate::binding::RiggingRoleRelationshipRepairs;
 use crate::capabilities::CapabilitySource;
+use crate::constants::RUN_LOG_ONLY_TARGET;
 use crate::contract::DiscoveryProgressReceiver;
 use crate::contract::DriverEntry;
 use crate::contract::DriverReports;
@@ -1609,6 +1610,7 @@ impl ReporterEntry {
         if let ReporterRunState::Unsupported { error, since } = &self.state {
             if matches!(requested, DiscoveryRequest::Requested) {
                 info!(
+                    target: RUN_LOG_ONLY_TARGET,
                     "[hana_rigging] explicitly retrying reporter {:?}, stopped at {:?} after \
                      {error:?}",
                     self.reporter_id,

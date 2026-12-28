@@ -48,6 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
 
 use super::ManagedWindow;
 use super::constants::DPI_CHANGE_HANDLED_RESULT;
+#[cfg(target_os = "windows")]
+use super::constants::RUN_LOG_ONLY_TARGET;
 use super::constants::SUBCLASS_ID;
 use super::constants::SUBCLASS_REFERENCE_DATA;
 
@@ -144,7 +146,10 @@ fn handle_dpi_changed(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     };
 
     if result.is_err() {
-        warn!("[windows_dpi_fix] SetWindowPos failed: {result:?}");
+        warn!(
+            target: RUN_LOG_ONLY_TARGET,
+            "[windows_dpi_fix] SetWindowPos failed: {result:?}"
+        );
     }
 
     LRESULT(DPI_CHANGE_HANDLED_RESULT)
@@ -236,7 +241,10 @@ fn install_dpi_fix_on_managed(
 ) {
     for entity in &new_windows {
         let Some(hwnd) = get_hwnd(entity) else {
-            warn!("[windows_dpi_fix] Could not get HWND for managed window {entity:?}");
+            warn!(
+                target: RUN_LOG_ONLY_TARGET,
+                "[windows_dpi_fix] Could not get HWND for managed window {entity:?}"
+            );
             continue;
         };
 
@@ -255,7 +263,10 @@ fn install_dpi_fix_on_managed(
                 "[windows_dpi_fix] Installed DPI change workaround on managed window {entity:?}"
             );
         } else {
-            warn!("[windows_dpi_fix] Failed to install subclass on managed window {entity:?}");
+            warn!(
+                target: RUN_LOG_ONLY_TARGET,
+                "[windows_dpi_fix] Failed to install subclass on managed window {entity:?}"
+            );
         }
     }
 }
