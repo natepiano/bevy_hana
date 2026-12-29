@@ -1018,6 +1018,7 @@ pub(super) fn emit_tooltip_shown(
 #[cfg(test)]
 mod tests {
     use bevy::asset::Assets;
+    use bevy::ecs::schedule::common_conditions::run_once;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::mesh::Mesh;
     use bevy::picking::backend::HitData;
@@ -1037,12 +1038,14 @@ mod tests {
     use crate::LayoutBuilder;
     use crate::Mm;
     use crate::PanelElementId;
+    use crate::PanelSystems;
     use crate::PanelWidgetReader;
     use crate::layout::El;
     use crate::screen_space::ScreenSpacePlugin;
     use crate::test_support::test_pointer as real_pointer;
     use crate::test_support::tooltip_hover as real_hover;
     use crate::text::DiegeticTextMeasurer;
+    use crate::widgets::TooltipSystems;
     use crate::widgets::WidgetFocusAuthority;
     use crate::widgets::WidgetsPlugin;
     use crate::widgets::tooltip::controller::TooltipCommandsExt;
@@ -1158,6 +1161,66 @@ mod tests {
         assert!(world.get::<MaterializedTooltip>(prior_entity).is_none());
         assert!(world.get::<Tooltip>(prior_entity).is_some());
         assert!(world.get::<DiegeticPanel>(active).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn retired_tooltip_shows_the_late_edit_on_the_next_hover() -> Result<(), String> {
+        let mut app = materialization_app();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let camera = spawn_presentation_camera(&mut app, window, RenderLayers::layer(0));
+        let target = mesh_target(&mut app, Vec3A::splat(0.5));
+        let controller = standalone_world_tooltip(
+            &mut app,
+            target,
+            fixed_size_tooltip(Vec2::new(0.03, 0.01))
+                .show_after(Duration::ZERO)
+                .hide_after(Duration::ZERO),
+        );
+        app.update();
+        real_hover::hover_with(&mut app, camera, target);
+        update_materialization(&mut app);
+        let original_height = app
+            .world()
+            .get::<DiegeticPanel>(controller)
+            .ok_or("missing original tooltip")?
+            .height();
+        real_hover::leave(&mut app);
+        let exclusive = app.world_mut().spawn_empty().id();
+        app.add_systems(
+            Update,
+            (move |mut commands: Commands| {
+                commands.update_tooltip(
+                    controller,
+                    fixed_size_tooltip(Vec2::new(0.03, 0.08)).show_after(Duration::ZERO),
+                );
+                commands.entity(exclusive).insert((
+                    Tooltip::new(El::new()).one_help_at_a_time(),
+                    TooltipPhase::Visible,
+                ));
+            })
+            .after(PanelSystems::ResolveWorldFit)
+            .before(TooltipSystems::Eligibility)
+            .run_if(run_once),
+        );
+        app.update();
+        assert!(app.world().get::<MaterializedTooltip>(controller).is_none());
+        app.world_mut().despawn(exclusive);
+        real_hover::hover_with(&mut app, camera, target);
+        update_materialization(&mut app);
+        assert_eq!(
+            app.world().get::<Visibility>(controller),
+            Some(&Visibility::Inherited),
+            "the retired tooltip must return on hover",
+        );
+        assert!(
+            app.world()
+                .get::<DiegeticPanel>(controller)
+                .is_some_and(|panel| panel.height() > original_height)
+        );
         Ok(())
     }
 

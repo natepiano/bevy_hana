@@ -6,7 +6,7 @@ import bevy_pbr::render::{
     morph::{morph_position, morph_normal, morph_tangent},
     forward_io::{Vertex},
     mesh_view_bindings::view,
-    view_transformations::{position_world_to_clip, position_world_to_view, frag_coord_to_uv},
+    view_transformations::{position_world_to_clip, position_world_to_view},
 };
 
 struct Instance {
@@ -96,13 +96,12 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
 @fragment
 fn fragment(vertex: VertexOutput) -> FragmentOutput {
-    let uv = frag_coord_to_uv(vertex.position.xy);
     let depth = vertex.position.z;
     let outline = outline_instances[vertex.instance_index];
 
     var output: FragmentOutput;
-    // RT0: seed_uv.xy, outline_width, depth
-    output.flood_data = vec4<f32>(uv, outline.width, depth);
+    // RT0 stores the seed pixel center in the full target, outline width and depth.
+    output.flood_data = vec4<f32>(vertex.position.xy, outline.width, depth);
     // RT1: color.rgb, priority
     output.appearance_data = vec4<f32>(outline.color.rgb * outline.intensity, outline.priority);
     // RT2: owner ID (x) and overlap factor (y). Hull fragments compare x against

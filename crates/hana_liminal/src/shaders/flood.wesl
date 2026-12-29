@@ -32,7 +32,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // If current pixel has valid seed data, calculate its priority
     if (current.x >= 0.0) {
         let current_depth = current.w;
-        let current_appearance = textureSample(appearance_texture, texture_sampler, current.xy);
+        let current_appearance = textureSample(appearance_texture, texture_sampler, current.xy / dims);
         let current_mesh_priority = floor(current_appearance.w);  // Extract integer priority from packed float
         best_priority = calculate_priority(current_depth, current_mesh_priority);
     }
@@ -58,8 +58,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             let outline_width = neighbor.z;
             let seed_depth = neighbor.w;
             
-            // Calculate distance from current pixel to seed
-            let dist = distance(in.uv * dims, seed_pos * dims);
+            // Both positions are pixel centers in the full target.
+            let dist = distance(in.position.xy, seed_pos);
             
             // Only consider pixels within outline range
             if (dist >= outline_width) {
@@ -67,7 +67,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             }
 
             // Get appearance data for this seed
-            let appearance = textureSample(appearance_texture, texture_sampler, seed_pos);
+            let appearance = textureSample(appearance_texture, texture_sampler, seed_pos / dims);
             let mesh_priority = floor(appearance.w);  // Extract integer priority from packed float
             
             // Calculate priority for this candidate

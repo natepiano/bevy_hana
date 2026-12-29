@@ -3257,6 +3257,8 @@ mod tests {
     use bevy::pbr::ShadowsDrawFunction;
     use bevy::pbr::SpecializedMaterialPipelineCache;
     use bevy::pbr::Transmissive3d;
+    use bevy::picking::hover::HoverMap;
+    use bevy::picking::pointer::PointerId;
     use bevy::prelude::AlphaMode;
     use bevy::prelude::AssetApp;
     use bevy::prelude::ChildOf;
@@ -3291,6 +3293,7 @@ mod tests {
     use crate::Mm;
     use crate::Padding;
     use crate::PanelElementId;
+    use crate::PanelPicking;
     use crate::PanelWidget;
     use crate::PanelWidgetReader;
     use crate::Px;
@@ -3341,6 +3344,7 @@ mod tests {
     use crate::render::panel_geometry::ResolvedSdfSurface;
     use crate::render::panel_geometry::SdfRoleAuthorship;
     use crate::screen_space::ScreenSpacePlugin;
+    use crate::test_support::tooltip_hover::hover_with;
     use crate::text::DiegeticTextMeasurer;
     use crate::widgets::ComputedWidgetRecord;
     use crate::widgets::TooltipPaintInsideBorder;
@@ -5573,8 +5577,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn first_tooltip_reveal_preserves_peer_rows_and_material_table_allocation() {
+    fn build_first_tooltip_scene() -> (App, Entity, Entity, Entity) {
         let mut app = sdf_pipeline_app();
         app.add_plugins(WidgetsPlugin);
         let camera = add_tooltip_presentation(&mut app);
@@ -5598,6 +5601,96 @@ mod tests {
             .and_then(|tooltips| tooltips.iter().next())
             .expect("tooltip controller should reify");
 
+        (app, camera, widget, controller)
+    }
+
+    fn check_tooltip_raster_replacement(camera_step: f32, before_replacement: Visibility) {
+        let (mut app, camera, widget, controller) = build_first_tooltip_scene();
+        hover_with(&mut app, camera, widget);
+        app.update();
+        let initial_revision = app
+            .world()
+            .get::<DiegeticPanel>(controller)
+            .expect("materialized tooltip")
+            .tree_revision();
+        let revisions: Vec<_> = (2..=TOOLTIP_REVEAL_SETTLE_FRAMES)
+            .map(|frame| {
+                // Two equal observations request a rebuild before the next layout.
+                if frame <= 3 {
+                    app.world_mut()
+                        .get_mut::<Transform>(camera)
+                        .expect("camera pose")
+                        .translation
+                        .z += camera_step;
+                }
+                let visibility = app.world().get::<Visibility>(controller).copied();
+                app.update();
+                let panel = app
+                    .world()
+                    .get::<DiegeticPanel>(controller)
+                    .expect("fitted tooltip");
+                assert!(
+                    panel.width() > 0.0 && panel.height() > 0.0,
+                    "frame {frame} lost the fitted size {}x{} after {visibility:?}",
+                    panel.width(),
+                    panel.height(),
+                );
+                if visibility == Some(Visibility::Inherited) {
+                    assert_eq!(
+                        app.world().get::<Visibility>(controller).copied(),
+                        visibility
+                    );
+                }
+                assert_tooltip_surface_is_retained(&app, controller);
+                (panel.tree_revision(), visibility)
+            })
+            .collect();
+        let (_, visibility) = revisions
+            .into_iter()
+            .find(|(revision, _)| *revision != initial_revision)
+            .expect("the raster grid must change");
+        assert_eq!(visibility, Some(before_replacement));
+        assert_eq!(
+            app.world().get::<Visibility>(controller),
+            Some(&Visibility::Inherited),
+        );
+    }
+
+    #[test]
+    fn tooltip_reveals_when_the_camera_moves_every_second_update() {
+        let (mut app, camera, widget, controller) = build_first_tooltip_scene();
+        hover_with(&mut app, camera, widget);
+        app.update();
+        for distance in [5.1, 5.2, 5.1] {
+            app.world_mut()
+                .get_mut::<Transform>(camera)
+                .expect("camera pose")
+                .translation
+                .z = distance;
+            app.update();
+            app.update();
+        }
+        assert_eq!(
+            app.world().get::<Visibility>(controller),
+            Some(&Visibility::Inherited),
+            "two observations per grid must permit reveal during motion",
+        );
+        assert_tooltip_surface_is_retained(&app, controller);
+    }
+
+    #[test]
+    fn hidden_tooltip_raster_replacement_retains_fitted_surfaces() {
+        check_tooltip_raster_replacement(0.0, Visibility::Hidden);
+    }
+
+    #[test]
+    fn visible_tooltip_raster_replacement_retains_fitted_surfaces() {
+        check_tooltip_raster_replacement(0.1, Visibility::Inherited);
+    }
+
+    #[test]
+    fn first_tooltip_reveal_preserves_peer_rows_and_material_table_allocation() {
+        let (mut app, camera, widget, controller) = build_first_tooltip_scene();
         let initial_capacity = app.world().resource::<MaterialTableBuffer>().capacity;
         let initial_rows = app
             .world()
@@ -5611,7 +5704,10 @@ mod tests {
             .saturating_sub(1);
         let filler_count = rows_before_old_growth_boundary.saturating_sub(initial_rows.to_u32());
         for _ in 0..filler_count {
-            spawn_sdf_panel(&mut app, one_surface_tree(), StandardMaterial::default());
+            let filler = spawn_sdf_panel(&mut app, one_surface_tree(), StandardMaterial::default());
+            app.world_mut()
+                .entity_mut(filler)
+                .insert(PanelPicking::PASS_THROUGH);
         }
         settle_sdf_pipeline(&mut app);
 
@@ -5631,9 +5727,16 @@ mod tests {
             "tooltip render records should remain deferred until first reveal",
         );
 
-        crate::test_support::tooltip_hover::hover_with(&mut app, camera, widget);
-        for _ in 0..TOOLTIP_REVEAL_SETTLE_FRAMES {
+        hover_with(&mut app, camera, widget);
+        for frame in 1..=TOOLTIP_REVEAL_SETTLE_FRAMES {
             app.update();
+            assert!(
+                app.world()
+                    .resource::<HoverMap>()
+                    .get(&PointerId::Mouse)
+                    .is_some_and(|hits| hits.contains_key(&widget)),
+                "the target widget lost hover on frame {frame}",
+            );
             assert_eq!(
                 sdf_material_assignments_except(&app, controller),
                 peer_materials,
@@ -5646,6 +5749,11 @@ mod tests {
                 table_allocations,
             );
         }
+        assert_eq!(
+            app.world().get::<Visibility>(controller),
+            Some(&Visibility::Inherited),
+            "the first tooltip must be visible",
+        );
         assert_tooltip_surface_is_retained(&app, controller);
     }
 

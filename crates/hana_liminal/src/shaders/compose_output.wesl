@@ -46,7 +46,7 @@ fn foreground_gap(scene_depth: f32, outline_depth: f32, seed_surface: vec4<f32>)
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = textureSample(screen_texture, texture_sampler, in.uv);
     let flood_data = textureSample(flood_texture, texture_sampler, in.uv);
-    let seed_uv = flood_data.xy;
+    let seed_uv = flood_data.xy / vec2<f32>(textureDimensions(flood_texture));
 
     // Early return if no outline data
     if seed_uv.x <= 0.0 || seed_uv.y <= 0.0 {

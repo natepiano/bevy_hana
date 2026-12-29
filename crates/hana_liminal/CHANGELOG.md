@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Requires Bevy 0.20.1.
+- `OutlineDepthTexture::strokes` stores each seed as its pixel center in the full render target, not as a UV.
+
+### Fixed
+
+- Jump-flood outlines have an even width at every angle and in partial viewports.
 
 ## [0.2.0] - 2026-11-06
 

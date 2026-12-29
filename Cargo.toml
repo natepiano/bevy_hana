@@ -4,6 +4,7 @@ exclude = [
   "vendor/bevy_render",
   "vendor/bevy_winit",
   "vendor/clay-layout",
+  "vendor/rapier3d",
   "vendor/wesl",
 ]
 members  = [

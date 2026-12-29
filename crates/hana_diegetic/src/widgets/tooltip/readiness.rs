@@ -7,6 +7,7 @@ use hana_valence::AnchorResolveDiagnostics;
 use hana_valence::AnchoredTo;
 use hana_valence::ResolvedAnchorGeometry;
 
+use super::controller::TooltipContentChanged;
 use super::controller::TooltipFor;
 use super::declaration::TooltipPhase;
 use super::materialization;
@@ -43,6 +44,7 @@ pub(super) struct TooltipReadinessInputChanges<'w, 's> {
             With<MaterializedTooltip>,
             Or<(
                 Added<MaterializedTooltip>,
+                Added<TooltipContentChanged>,
                 Changed<TooltipFor>,
                 Changed<DiegeticPanel>,
                 Changed<ComputedDiegeticPanel>,
@@ -176,6 +178,7 @@ pub(super) fn finalize_tooltip_readiness(
         &TooltipPlacementState,
         &GlobalTransform,
         &TooltipPhase,
+        Has<TooltipContentChanged>,
         &mut TooltipReadiness,
         Option<&TooltipPresentationCamera>,
         Option<&ResolvedScreenPanelPosition>,
@@ -204,6 +207,7 @@ pub(super) fn finalize_tooltip_readiness(
         placement,
         global_transform,
         phase,
+        content_changed,
         mut readiness,
         presentation_camera,
         screen_position,
@@ -215,7 +219,9 @@ pub(super) fn finalize_tooltip_readiness(
         let target_matches = authored_attachment
             .is_some_and(|attachment| attachment.target() == materialized.target)
             && tooltip_for.target() == materialized.target;
-        let layout_ready = computed.is_solved();
+        // A late edit leaves the old layout in place until the next update.
+        let waiting_for_edit = content_changed && matches!(phase, TooltipPhase::WaitingToShow(_));
+        let layout_ready = computed.is_solved() && !waiting_for_edit;
         let resolved = match materialized.space() {
             PanelSpace::World => world_attachment.is_some_and(|attachment| {
                 let Some(world_diagnostics) = world_diagnostics.as_deref() else {
@@ -302,13 +308,17 @@ fn materialized_panel_presentation_matches(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use bevy::camera::PerspectiveProjection;
     use bevy::camera::Projection;
     use bevy::camera::RenderTarget;
     use bevy::camera::RenderTargetInfo;
     use bevy::camera::primitives::Aabb;
     use bevy::camera::visibility::RenderLayers;
+    use bevy::ecs::schedule::common_conditions::run_once;
     use bevy::mesh::Mesh3d;
+    use bevy::picking::hover::PickingInteraction;
     use bevy::prelude::App;
     use bevy::prelude::Camera;
     use bevy::prelude::Entity;
@@ -320,6 +330,7 @@ mod tests {
     use bevy::prelude::Vec3A;
     use bevy::prelude::Visibility;
     use bevy::prelude::Window;
+    use bevy::time::TimeUpdateStrategy;
     use bevy::transform::TransformPlugin;
     use bevy::window::PrimaryWindow;
     use bevy::window::WindowRef;
@@ -333,6 +344,7 @@ mod tests {
     use crate::HeadlessLayoutPlugin;
     use crate::PanelDefaults;
     use crate::PanelPicking;
+    use crate::PanelSystems;
     use crate::layout::Anchor;
     use crate::layout::El;
     use crate::layout::Px;
@@ -342,8 +354,10 @@ mod tests {
     use crate::panel::PanelAnchorOffset;
     use crate::panel::PanelScreenBounds;
     use crate::panel::World;
+    use crate::screen_space::ScreenPanelRect;
     use crate::screen_space::ScreenSpacePlugin;
     use crate::text::DiegeticTextMeasurer;
+    use crate::widgets::TooltipSystems;
     use crate::widgets::WidgetsPlugin;
     use crate::widgets::tooltip::declaration::PrepareTooltip;
     use crate::widgets::tooltip::placement::TooltipPlacementRunCount;
@@ -625,6 +639,95 @@ mod tests {
             app.world().get::<TooltipReadiness>(controller),
             Some(&TooltipReadiness::Ready)
         );
+    }
+
+    #[test]
+    fn waiting_screen_tooltip_places_a_late_edit_before_reveal() -> Result<(), String> {
+        let mut app = materialization_app();
+        let step = Duration::from_millis(10);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(step));
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: TEST_VIEWPORT.as_uvec2().into(),
+                    ..Default::default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let target = app.world_mut().spawn_empty().id();
+        let bounds = PanelScreenBounds::new(Vec2::new(350.0, 470.0), Vec2::new(100.0, 20.0))
+            .map_err(|error| format!("screen target bounds: {error:?}"))?;
+        let handle = app.world_mut().commands().screen_anchor_target(
+            target,
+            ScreenAnchorTarget::new(bounds, window, 5, RenderLayers::layer(0), Unit::Pixels),
+        );
+        let controller = app
+            .world_mut()
+            .commands()
+            .spawn_tooltip(handle, fixed_size_tooltip(Vec2::new(120.0, 30.0)));
+        app.update();
+        prepare_tooltip(&mut app, controller);
+        update_materialization(&mut app);
+        assert_eq!(
+            app.world().get::<TooltipReadiness>(controller),
+            Some(&TooltipReadiness::Ready),
+        );
+        app.world_mut()
+            .entity_mut(target)
+            .insert(PickingInteraction::Hovered);
+        app.world_mut()
+            .entity_mut(controller)
+            .insert(TooltipPhase::WaitingToShow(Timer::new(
+                step,
+                TimerMode::Once,
+            )));
+        app.add_systems(
+            Update,
+            (move |mut commands: Commands| {
+                commands.update_tooltip(controller, fixed_size_tooltip(Vec2::new(120.0, 200.0)));
+            })
+            .after(PanelSystems::ResolveWorldFit)
+            .before(TooltipSystems::Eligibility)
+            .run_if(run_once),
+        );
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(controller),
+            Some(&Visibility::Hidden),
+            "the previous content must stay hidden when the timer ends",
+        );
+        for _ in 0..MATERIALIZATION_UPDATES {
+            app.update();
+            if app.world().get::<Visibility>(controller) == Some(&Visibility::Inherited) {
+                break;
+            }
+        }
+        let world = app.world();
+        assert_eq!(
+            world.get::<Visibility>(controller),
+            Some(&Visibility::Inherited)
+        );
+        let panel = world
+            .get::<DiegeticPanel>(controller)
+            .ok_or("missing edited panel")?;
+        let bounds = screen_space::screen_panel_rect(
+            panel,
+            world.get::<ResolvedScreenPanelPosition>(controller),
+            world.get::<Transform>(controller),
+            TEST_VIEWPORT,
+        )
+        .and_then(ScreenPanelRect::projected_bounds)
+        .ok_or("missing screen bounds")?;
+        assert!(bounds.size().y >= 200.0);
+        assert!(bounds.top_left().cmpge(Vec2::ZERO).all());
+        assert!(
+            (bounds.top_left() + bounds.size())
+                .cmple(TEST_VIEWPORT)
+                .all()
+        );
+        Ok(())
     }
 
     #[test]

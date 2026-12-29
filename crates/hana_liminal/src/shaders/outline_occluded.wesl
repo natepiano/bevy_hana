@@ -17,9 +17,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         discard;
     }
     let seed = textureLoad(outline_strokes, vec2<i32>(in.position.xy), 0);
-    let dimensions = vec2<f32>(textureDimensions(outline_strokes));
     if seed.x >= 0.0 && seed.z > 0.0
-        && distance(in.position.xy, seed.xy * dimensions) < seed.z
+        && distance(in.position.xy, seed.xy) < seed.z
         && seed.w > in.position.z {
         discard;
     }

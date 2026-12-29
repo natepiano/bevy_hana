@@ -22,7 +22,7 @@ pub struct OutlineDepthTexture {
     pub surface:     Handle<Image>,
     /// Full transmissive surface depth, independent of outline ownership.
     pub translucent: Handle<Image>,
-    /// Expanded outline seeds: source UV, stroke width and source depth.
+    /// Each seed stores its pixel center in the full target, stroke width and source depth.
     pub strokes:     Handle<Image>,
 }
 

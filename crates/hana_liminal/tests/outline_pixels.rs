@@ -1,9 +1,10 @@
-//! Rendered occlusion checks for a selected body's outline.
+//! Rendered checks for outline thickness and occlusion.
 
 use std::sync::mpsc;
 
 use bevy::camera::Hdr;
 use bevy::camera::RenderTarget;
+use bevy::camera::Viewport;
 use bevy::gizmos::GizmoAsset;
 use bevy::gizmos::config::GizmoLineConfig;
 use bevy::gizmos::retained::Gizmo as RetainedGizmo;
@@ -18,12 +19,16 @@ use bevy::render::view::screenshot::Screenshot;
 use bevy::render::view::screenshot::ScreenshotCaptured;
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
+use hana_kana::ToUsize;
 use hana_liminal::LiminalPlugin;
 use hana_liminal::Outline;
 use hana_liminal::OutlineCamera;
 use hana_liminal::OverlapMode;
 
 const IMAGE_SIDE: u32 = 256;
+const EDITOR_SIZE: UVec2 = UVec2::new(1280, 720);
+const OUTLINE_WIDTHS: [u8; 4] = [3, 4, 5, 6];
+const WRONG_POSITION_LIMIT: usize = 5;
 
 fn capture(app: &mut App, target: Handle<Image>) -> Result<Vec<u8>, String> {
     let (sender, receiver) = mpsc::channel();
@@ -55,7 +60,7 @@ const fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 3] {
     [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
 }
 
-fn outline_scene() -> (App, Handle<Image>, Entity) {
+fn outline_scene(size: UVec2) -> (App, Handle<Image>, Entity) {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -76,8 +81,8 @@ fn outline_scene() -> (App, Handle<Image>, Entity) {
         .world_mut()
         .resource_mut::<Assets<Image>>()
         .add(Image::new_target_texture(
-            IMAGE_SIDE,
-            IMAGE_SIDE,
+            size.x,
+            size.y,
             TextureFormat::Rgba8UnormSrgb,
             None,
         ));
@@ -134,7 +139,7 @@ fn outline_scene() -> (App, Handle<Image>, Entity) {
 
 #[test]
 fn a_selected_outline_hides_behind_a_card_in_front() -> Result<(), String> {
-    let (mut app, target, selected) = outline_scene();
+    let (mut app, target, selected) = outline_scene(UVec2::splat(IMAGE_SIDE));
     app.finish();
     app.cleanup();
     for _ in 0..8 {
@@ -170,8 +175,8 @@ fn a_selected_outline_hides_behind_a_card_in_front() -> Result<(), String> {
     Ok(())
 }
 
-fn floor_outline_scene() -> Result<(App, Handle<Image>, Entity), String> {
-    let (mut app, target, selected) = outline_scene();
+fn build_plate_scene(size: UVec2) -> Result<(App, Handle<Image>, Entity, Entity), String> {
+    let (mut app, target, selected) = outline_scene(size);
     let plate = app
         .world_mut()
         .resource_mut::<Assets<Mesh>>()
@@ -191,6 +196,130 @@ fn floor_outline_scene() -> Result<(App, Handle<Image>, Entity), String> {
         cameras.iter(world).next()
     }
     .ok_or("outline scene has no camera")?;
+    Ok((app, target, selected, camera))
+}
+
+fn compute_expected_outline(plate: &[bool], width: usize) -> Vec<bool> {
+    let stride = EDITOR_SIZE.x.to_usize();
+    let mut expected = vec![false; plate.len()];
+    for (index, &inside) in plate.iter().enumerate() {
+        if !inside {
+            continue;
+        }
+        let x = index % stride;
+        let y = index / stride;
+        assert!(
+            x >= width && x + width < stride && y >= width && y + width < EDITOR_SIZE.y.to_usize(),
+            "the image must contain the complete outline at {x}, {y}"
+        );
+        // An interior pixel always has a neighbor closer to any exterior pixel.
+        if plate[index - 1] && plate[index + 1] && plate[index - stride] && plate[index + stride] {
+            continue;
+        }
+        for row in y - width..=y + width {
+            for column in x - width..=x + width {
+                let dx = column.abs_diff(x);
+                let dy = row.abs_diff(y);
+                let target = row * stride + column;
+                if dx * dx + dy * dy < width * width && !plate[target] {
+                    expected[target] = true;
+                }
+            }
+        }
+    }
+    expected
+}
+
+#[test]
+fn outline_pixels_match_the_complete_mask_of_a_turned_plate() -> Result<(), String> {
+    assert_plate_outline(Camera::default())
+}
+
+#[test]
+fn outline_pixels_match_the_complete_mask_in_an_offset_viewport() -> Result<(), String> {
+    assert_plate_outline(Camera {
+        viewport: Some(Viewport {
+            physical_position: UVec2::new(192, 64),
+            physical_size: UVec2::new(960, 540),
+            ..default()
+        }),
+        ..default()
+    })
+}
+
+fn assert_plate_outline(camera: Camera) -> Result<(), String> {
+    let (mut app, target, plate, camera_entity) = build_plate_scene(EDITOR_SIZE)?;
+    app.world_mut()
+        .entity_mut(camera_entity)
+        .insert((camera, Tonemapping::None));
+    let rotation = Quat::from_rotation_z(0.11) * Quat::from_rotation_y(-0.32);
+    app.world_mut()
+        .entity_mut(plate)
+        .remove::<Outline>()
+        .insert(Transform::from_rotation(rotation).with_scale(Vec3::new(1.5, 1.45, 1.0)));
+    app.finish();
+    app.cleanup();
+    for _ in 0..8 {
+        app.update();
+    }
+    let plain = capture(&mut app, target.clone())?;
+    let mask = plain
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|rgb| rgb[2] > rgb[0])
+        .collect::<Vec<_>>();
+    assert_eq!(mask.len(), (EDITOR_SIZE.x * EDITOR_SIZE.y).to_usize());
+    assert!(
+        mask[mask.len() / 2 + EDITOR_SIZE.x.to_usize() / 2],
+        "the plate must cover the center"
+    );
+    let mut measurements = Vec::new();
+    for width in OUTLINE_WIDTHS {
+        app.world_mut().entity_mut(plate).insert(
+            Outline::jump_flood(f32::from(width))
+                .with_color(Color::srgb(1.0, 0.0, 0.0))
+                .with_intensity(0.45)
+                .with_overlap(OverlapMode::Merged)
+                .build(),
+        );
+        for _ in 0..8 {
+            app.update();
+        }
+        let pixels = capture(&mut app, target.clone())?;
+        assert_eq!(pixels.len(), plain.len());
+        let expected = compute_expected_outline(&mask, usize::from(width));
+        let mut extra = 0;
+        let mut missing = 0;
+        let mut positions = Vec::new();
+        for (index, (rgb, wanted)) in pixels.as_chunks::<4>().0.iter().zip(expected).enumerate() {
+            let drawn = rgb[0] > rgb[2];
+            if drawn == wanted {
+                continue;
+            }
+            if drawn {
+                extra += 1;
+            } else {
+                missing += 1;
+            }
+            if positions.len() < WRONG_POSITION_LIMIT {
+                let stride = EDITOR_SIZE.x.to_usize();
+                positions.push((index % stride, index / stride));
+            }
+        }
+        measurements.push((width, extra, missing, positions));
+    }
+    assert!(
+        measurements
+            .iter()
+            .all(|(_, extra, missing, _)| *extra == 0 && *missing == 0),
+        "outline pixels (width, extra, missing, first positions): {measurements:?}"
+    );
+    Ok(())
+}
+
+fn floor_outline_scene() -> Result<(App, Handle<Image>, Entity), String> {
+    let (mut app, target, selected, camera) = build_plate_scene(UVec2::splat(IMAGE_SIDE))?;
     app.world_mut().entity_mut(camera).insert((
         Hdr,
         Bloom::default(),

@@ -11,6 +11,7 @@ use bevy::ecs::schedule::ApplyDeferred;
 use bevy::prelude::App;
 use bevy::prelude::Has;
 use bevy::prelude::IntoScheduleConfigs;
+use bevy::prelude::Or;
 use bevy::prelude::Plugin;
 use bevy::prelude::PostUpdate;
 use bevy::prelude::PreUpdate;
@@ -18,6 +19,7 @@ use bevy::prelude::Query;
 use bevy::prelude::SystemCondition;
 use bevy::prelude::SystemSet;
 use bevy::prelude::Update;
+use bevy::prelude::Without;
 use bevy::transform::TransformSystems;
 use declaration::TooltipPhase;
 use hana_valence::AnchorSystems;
@@ -29,6 +31,7 @@ use self::attachment::clear_screen_tooltip_attachment_corrections;
 use self::attachment::screen_tooltip_attachment_correction_requested;
 pub(crate) use self::controller::ComputedTooltipRecord;
 pub use self::controller::TooltipCommandsExt;
+use self::controller::TooltipContentChanged;
 pub(crate) use self::controller::TooltipControllerIndex;
 pub use self::controller::TooltipFor;
 pub use self::controller::Tooltips;
@@ -49,11 +52,12 @@ use self::materialization::TooltipWidthConstraint;
 use self::materialization::TooltipWidthConstraintRequest;
 use self::materialization::apply_tooltip_width_constraints;
 use self::materialization::invalidate_stale_materialized_tooltips;
-use self::materialization::invalidate_stale_world_tooltip_frames;
 use self::materialization::live_window;
 use self::materialization::materialize_requested_tooltips;
 use self::materialization::materialized_tooltip_content_changed;
+use self::materialization::observe_world_tooltip_grids;
 use self::materialization::rebuild_resized_tooltips;
+use self::materialization::rebuild_world_tooltip_frames;
 use self::materialization::zero_origin_viewport;
 pub use self::placement::TooltipCardOccupiedRegions;
 use self::placement::resolve_screen_tooltip_placements;
@@ -152,6 +156,9 @@ fn register_tooltip_observers(app: &mut App) {
         .add_observer(finalize_tooltip_panel_role);
 }
 
+// Only an existing panel with an edit needs the next pre-layout pass.
+type LateMaterialization = Or<(Without<MaterializedTooltip>, Without<TooltipContentChanged>)>;
+
 impl Plugin for TooltipPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TooltipSurfaceMaterial>();
@@ -188,7 +195,7 @@ impl Plugin for TooltipPlugin {
             (
                 // Refresh existing content before layout. Replacing its tree
                 // after widget reification leaves animation one revision behind.
-                (materialize_requested_tooltips, ApplyDeferred)
+                (materialize_requested_tooltips::<()>, ApplyDeferred)
                     .chain()
                     .run_if(materialized_tooltip_content_changed)
                     .after(PanelSystems::ApplyTreeChanges)
@@ -197,10 +204,16 @@ impl Plugin for TooltipPlugin {
                     .chain()
                     .in_set(TooltipSystems::Eligibility),
                 ApplyDeferred.in_set(TooltipSystems::EligibilityCommandsApplied),
-                apply_tooltip_width_constraints.before(PanelSystems::ComputeLayout),
                 (
-                    invalidate_stale_world_tooltip_frames,
-                    materialize_requested_tooltips,
+                    rebuild_world_tooltip_frames,
+                    apply_tooltip_width_constraints,
+                )
+                    .chain()
+                    .after(CascadeSet::Propagate)
+                    .before(PanelSystems::ComputeLayout),
+                (
+                    observe_world_tooltip_grids,
+                    materialize_requested_tooltips::<LateMaterialization>,
                 )
                     .chain()
                     .in_set(TooltipSystems::Materialize),

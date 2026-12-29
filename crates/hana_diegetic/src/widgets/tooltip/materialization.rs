@@ -1,4 +1,5 @@
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::query::QueryFilter;
 use bevy::prelude::*;
 use bevy::transform::helper::TransformHelper;
 use bevy::window::PrimaryWindow;
@@ -22,6 +23,7 @@ use super::resize::TooltipResizePending;
 use super::resize::WorldTooltipResizeFitPending;
 use super::target::MeshAnchorTarget;
 use crate::cascade::CascadeEntityCommandsExt;
+use crate::cascade::PanelDefaults;
 use crate::constants::DIAGNOSTIC_LOG_TARGET;
 use crate::layout;
 use crate::layout::Border;
@@ -178,6 +180,15 @@ enum TooltipFrameRasterGrid {
     },
 }
 
+impl TooltipFrameRasterGrid {
+    const fn world_border(self) -> TooltipPaintInsideBorder {
+        match self {
+            Self::ViewAligned { .. } => TooltipPaintInsideBorder::ViewAlignedWorldPixelGrid,
+            Self::Unprojected => TooltipPaintInsideBorder::AntialiasedWorldPlane,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TooltipProjectionCameraPose {
     LastPropagated,
@@ -206,6 +217,7 @@ enum WorldTooltipRasterCalibration {
     Current,
     AwaitingSecondObservation,
     MovingGrid,
+    ReadyToRebuild,
 }
 
 /// A help revealed during motion has fitted its final raster grid but still
@@ -222,27 +234,28 @@ impl WorldTooltipFrameProjection {
         !matches!(
             self.calibration,
             WorldTooltipRasterCalibration::AwaitingSecondObservation
+                | WorldTooltipRasterCalibration::ReadyToRebuild
         )
     }
 
-    fn needs_rebuild(&mut self, grid: TooltipFrameRasterGrid) -> bool {
+    fn observe_grid(&mut self, grid: TooltipFrameRasterGrid) {
         if grid != self.observed_grid {
             self.observed_grid = grid;
             self.calibration = match self.calibration {
                 WorldTooltipRasterCalibration::Current => {
                     WorldTooltipRasterCalibration::AwaitingSecondObservation
                 },
-                _ => WorldTooltipRasterCalibration::MovingGrid,
+                WorldTooltipRasterCalibration::AwaitingSecondObservation
+                | WorldTooltipRasterCalibration::MovingGrid
+                | WorldTooltipRasterCalibration::ReadyToRebuild => {
+                    WorldTooltipRasterCalibration::MovingGrid
+                },
             };
-            return false;
+        } else if grid == self.grid {
+            self.calibration = WorldTooltipRasterCalibration::Current;
+        } else {
+            self.calibration = WorldTooltipRasterCalibration::ReadyToRebuild;
         }
-        if grid == self.grid {
-            if !matches!(self.calibration, WorldTooltipRasterCalibration::Current) {
-                self.calibration = WorldTooltipRasterCalibration::Current;
-            }
-            return false;
-        }
-        true
     }
 }
 
@@ -266,7 +279,7 @@ pub(super) fn rebuild_resized_tooltips(
     anchor_geometry: Query<&ResolvedAnchorGeometry>,
     panels: Query<&DiegeticPanel>,
     windows: Query<&Window>,
-    defaults: Res<crate::cascade::PanelDefaults>,
+    defaults: Res<PanelDefaults>,
     surface_material: Res<TooltipSurfaceMaterial>,
     text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
     mut commands: Commands,
@@ -321,6 +334,7 @@ pub(super) fn rebuild_resized_tooltips(
                 pose,
                 GlobalTransform::from(pose),
                 WorldTooltipResizeFitPending,
+                grid.world_border(),
                 WorldTooltipFrameProjection {
                     grid,
                     observed_grid: grid,
@@ -331,7 +345,7 @@ pub(super) fn rebuild_resized_tooltips(
     }
 }
 
-pub(super) fn materialize_requested_tooltips(
+pub(super) fn materialize_requested_tooltips<F: QueryFilter>(
     help_controllers: Query<(Entity, &Tooltip, &TooltipPhase)>,
     controllers: Query<
         (
@@ -346,7 +360,7 @@ pub(super) fn materialize_requested_tooltips(
             Option<&Visibility>,
             Option<&TooltipPresentationCamera>,
         ),
-        With<PrepareTooltip>,
+        (With<PrepareTooltip>, F),
     >,
     panels: Query<&DiegeticPanel>,
     widgets: Query<&WidgetOf, With<PanelWidget>>,
@@ -358,7 +372,7 @@ pub(super) fn materialize_requested_tooltips(
     target_layers: Query<&RenderLayers>,
     windows: Query<&Window>,
     primary_window: Query<Entity, With<PrimaryWindow>>,
-    defaults: Res<crate::cascade::PanelDefaults>,
+    defaults: Res<PanelDefaults>,
     surface_material: Res<TooltipSurfaceMaterial>,
     text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
     mut commands: Commands,
@@ -478,12 +492,15 @@ fn refresh_materialized_tooltip(
     let mut entity = commands.entity(controller);
     entity.remove::<(PrepareTooltip, TooltipContentChanged)>();
     if matches!(context.presentation, TooltipPresentationSpace::World) {
-        entity.insert(WorldTooltipFrameProjection {
-            grid: frame_grid,
-            observed_grid: frame_grid,
-            world_scale,
-            calibration: WorldTooltipRasterCalibration::Current,
-        });
+        entity.insert((
+            frame_grid.world_border(),
+            WorldTooltipFrameProjection {
+                grid: frame_grid,
+                observed_grid: frame_grid,
+                world_scale,
+                calibration: WorldTooltipRasterCalibration::Current,
+            },
+        ));
         if let Some(pose) = previous_transform {
             entity.insert((*pose).with_scale(world_scale));
         }
@@ -526,12 +543,7 @@ fn finish_tooltip_materialization(
                 TooltipPresentationSpace::Screen { .. } => {
                     TooltipPaintInsideBorder::ScreenPixelGrid
                 },
-                TooltipPresentationSpace::World
-                    if matches!(frame_grid, TooltipFrameRasterGrid::ViewAligned { .. }) =>
-                {
-                    TooltipPaintInsideBorder::ViewAlignedWorldPixelGrid
-                },
-                TooltipPresentationSpace::World => TooltipPaintInsideBorder::AntialiasedWorldPlane,
+                TooltipPresentationSpace::World => frame_grid.world_border(),
             },
         ));
     if matches!(context.presentation, TooltipPresentationSpace::World) {
@@ -961,7 +973,7 @@ fn tooltip_materialization_context(
     target_layers: &Query<&RenderLayers>,
     windows: &Query<&Window>,
     primary_window: &Query<Entity, With<PrimaryWindow>>,
-    defaults: &crate::cascade::PanelDefaults,
+    defaults: &PanelDefaults,
 ) -> Option<TooltipMaterializationContext> {
     if let Ok(panel) = panels.get(target) {
         return panel_tooltip_context(
@@ -1432,33 +1444,22 @@ pub(super) const fn zero_origin_viewport(size: Vec2) -> Rect {
     Rect::from_corners(Vec2::ZERO, size)
 }
 
-/// Keep fitted layout while its projection moves. Refresh a waiting or visible
-/// frame once two consecutive observations agree on a different raster grid.
-pub(super) fn invalidate_stale_world_tooltip_frames(
+/// Observe the camera after eligibility selects the view for this reveal.
+pub(super) fn observe_world_tooltip_grids(
     mut controllers: Query<(
-        Entity,
         &Tooltip,
         &TooltipPhase,
         &DiegeticPanel,
         &MaterializedTooltip,
         &TooltipPresentationCamera,
         &mut WorldTooltipFrameProjection,
-        Option<&TooltipWidthConstraint>,
     )>,
     projection_entities: Query<(&GlobalTransform, Option<&Camera>)>,
     anchor_geometry: Query<&ResolvedAnchorGeometry>,
     target_panels: Query<&DiegeticPanel>,
     transforms: TransformHelper,
-    windows: Query<&Window>,
-    defaults: Res<crate::cascade::PanelDefaults>,
-    surface_material: Res<TooltipSurfaceMaterial>,
-    text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
-    mut commands: Commands,
 ) {
-    let text_measure = TooltipTextMeasure::from_resources(text.as_ref());
-    for (entity, tooltip, phase, panel, materialized, camera, mut last, width_constraint) in
-        &mut controllers
-    {
+    for (tooltip, phase, panel, materialized, camera, mut last) in &mut controllers {
         if materialized.space() != PanelSpace::World
             || !matches!(
                 phase,
@@ -1488,9 +1489,36 @@ pub(super) fn invalidate_stale_world_tooltip_frames(
             &target_panels,
             TooltipProjectionCameraPose::Current(current_camera_pose),
         );
-        if !last.needs_rebuild(grid) {
+        last.observe_grid(grid);
+    }
+}
+
+/// Keep the previous tree and its fitted viewport together until layout can
+/// solve the replacement before placement and geometry run.
+pub(super) fn rebuild_world_tooltip_frames(
+    controllers: Query<(
+        Entity,
+        &Tooltip,
+        &TooltipPhase,
+        &MaterializedTooltip,
+        &WorldTooltipFrameProjection,
+        Option<&TooltipWidthConstraint>,
+    )>,
+    windows: Query<&Window>,
+    defaults: Res<PanelDefaults>,
+    surface_material: Res<TooltipSurfaceMaterial>,
+    text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
+    mut commands: Commands,
+) {
+    let text_measure = TooltipTextMeasure::from_resources(text.as_ref());
+    for (entity, tooltip, phase, materialized, last, width_constraint) in &controllers {
+        if !matches!(
+            last.calibration,
+            WorldTooltipRasterCalibration::ReadyToRebuild
+        ) {
             continue;
         }
+        let grid = last.observed_grid;
         let context = TooltipMaterializationContext {
             target:        materialized.target,
             presentation:  materialized.presentation,
@@ -1523,16 +1551,10 @@ pub(super) fn invalidate_stale_world_tooltip_frames(
                 grid,
                 observed_grid: grid,
                 world_scale: last.world_scale,
-                calibration: WorldTooltipRasterCalibration::Current,
+                // Only a matching observation after layout ends motion.
+                calibration: WorldTooltipRasterCalibration::MovingGrid,
             },
-            match grid {
-                TooltipFrameRasterGrid::ViewAligned { .. } => {
-                    TooltipPaintInsideBorder::ViewAlignedWorldPixelGrid
-                },
-                TooltipFrameRasterGrid::Unprojected => {
-                    TooltipPaintInsideBorder::AntialiasedWorldPlane
-                },
-            },
+            grid.world_border(),
         ));
     }
 }
@@ -1591,7 +1613,7 @@ pub(super) fn apply_tooltip_width_constraints(
         )>,
     >,
     windows: Query<&Window>,
-    defaults: Res<crate::cascade::PanelDefaults>,
+    defaults: Res<PanelDefaults>,
     surface_material: Res<TooltipSurfaceMaterial>,
     text: Option<(Res<FontRegistry>, Res<DiegeticTextMeasurer>)>,
     mut commands: Commands,
@@ -1762,6 +1784,65 @@ mod tests {
     struct ResizeVisibilityLog {
         shown:  Vec<Entity>,
         hidden: Vec<Entity>,
+    }
+
+    #[test]
+    fn tooltip_resize_applies_the_pending_view_aligned_border() -> Result<(), String> {
+        let mut app = materialization_app();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let camera = spawn_presentation_camera(&mut app, window, RenderLayers::layer(0));
+        let aligned = Transform::from_xyz(0.0, 0.0, TEST_CAMERA_DISTANCE);
+        let tilted = aligned.with_rotation(Quat::from_rotation_x(0.1));
+        app.world_mut()
+            .entity_mut(camera)
+            .insert((tilted, GlobalTransform::from(tilted)));
+        let target = mesh_target(&mut app, Vec3A::new(0.04, 0.025, 0.005));
+        let mut tooltip = Tooltip::new(El::column())
+            .with_label_size(Mm(20.0))
+            .font_unit(Unit::Meters)
+            .show_after(Duration::from_secs(10));
+        tooltip.text(("Help", TextStyle::new(Mm(20.0))));
+        let controller = standalone_world_tooltip(&mut app, target, tooltip);
+        app.update();
+        app.init_resource::<HoverMap>()
+            .world_mut()
+            .resource_mut::<HoverMap>()
+            .entry(PointerId::Mouse)
+            .or_default()
+            .insert(target, HitData::new(camera, 1.0, None, None));
+        update_materialization(&mut app);
+        assert_eq!(
+            app.world().get::<TooltipPaintInsideBorder>(controller),
+            Some(&TooltipPaintInsideBorder::AntialiasedWorldPlane),
+        );
+        app.world_mut().entity_mut(camera).insert(aligned);
+        app.update();
+        app.update();
+        assert!(matches!(
+            app.world()
+                .get::<WorldTooltipFrameProjection>(controller)
+                .ok_or("missing raster projection")?
+                .calibration,
+            WorldTooltipRasterCalibration::ReadyToRebuild
+        ));
+        app.world_mut()
+            .commands()
+            .resize_tooltip(controller, Mm(30.0));
+        app.world_mut().flush();
+        assert!(
+            app.world()
+                .get::<TooltipResizePending>(controller)
+                .is_some()
+        );
+        app.update();
+        assert_eq!(
+            app.world().get::<TooltipPaintInsideBorder>(controller),
+            Some(&TooltipPaintInsideBorder::ViewAlignedWorldPixelGrid),
+        );
+        Ok(())
     }
 
     #[test]
@@ -2234,7 +2315,7 @@ mod tests {
                   target_layers: Query<&RenderLayers>,
                   windows: Query<&Window>,
                   primary_window: Query<Entity, With<PrimaryWindow>>,
-                  defaults: Res<crate::cascade::PanelDefaults>| {
+                  defaults: Res<PanelDefaults>| {
                 [
                     (world_target, PanelSpace::World),
                     (screen_target, PanelSpace::Screen),

@@ -122,7 +122,7 @@ impl SpecializedMeshPipeline for MeshMaskPipeline {
 
         let targets = vec![
             // RT0 maps to `FloodTextures::output` and mask `flood_data`:
-            // seed uv, outline width, and surface depth.
+            // seed pixel center in the full target, outline width and surface depth.
             Some(ColorTargetState {
                 format:     TextureFormat::Rgba32Float,
                 blend:      None,
