@@ -108,6 +108,7 @@ use super::constants::DEFAULT_FAMILY;
 use super::constants::EMBEDDED_BOLD_FONT;
 use super::constants::EMBEDDED_REGULAR_FONT;
 use super::measurer;
+use super::measurer::InkMeasurements;
 use super::outline;
 use super::outline::TextOutlineError;
 use super::outline::TextOutlineMeasurement;
@@ -208,6 +209,7 @@ struct SupplementalFace {
 pub struct FontRegistry {
     /// Shared font context — also held by the measurement closure.
     font_cx:    Arc<Mutex<FontContext>>,
+    ink:        Mutex<InkMeasurements>,
     /// Parsed fonts indexed by [`FontId`].
     fonts:      Vec<Font>,
     font_faces: HashMap<u64, RegisteredFace>,
@@ -259,6 +261,7 @@ impl FontRegistry {
 
         Ok(Self {
             font_cx: Arc::new(Mutex::new(font_cx)),
+            ink: Mutex::default(),
             fonts: vec![regular_font],
             font_faces,
         })
@@ -394,6 +397,7 @@ impl FontRegistry {
         let family_name = self.family_name(FontId(measure.font_id))?;
         Ok(measurer::measure_ink(
             &self.font_cx,
+            &self.ink,
             family_name,
             text,
             measure,

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -301,17 +302,17 @@ impl From<&TextMeasure> for FontMeasurementStyle {
 }
 
 /// Measurements whose glyphs all came from this immutable family version.
-struct FamilyTextMeasurements {
+struct FamilyTextMeasurements<T> {
     family: FamilyInfo,
-    text:   HashMap<String, TextDimensions>,
+    text:   HashMap<String, T>,
 }
 
 /// Reuses layout buffers and measurements across native construction and layout.
 #[derive(Default)]
-struct FontLayoutMeasurements {
+struct FontLayoutMeasurements<T = TextDimensions> {
     layout_cx:     LayoutContext<()>,
     layout:        Layout<()>,
-    styles:        HashMap<FontMeasurementStyle, FamilyTextMeasurements>,
+    styles:        HashMap<FontMeasurementStyle, FamilyTextMeasurements<T>>,
     entries:       usize,
     text_bytes:    usize,
     #[cfg(test)]
@@ -329,6 +330,98 @@ impl FontLayoutMeasurements {
         text: &str,
         measure: &TextMeasure,
     ) -> TextDimensions {
+        if matches!(
+            MeasurementStrategy::for_text(text),
+            MeasurementStrategy::IndependentLines
+        ) {
+            let mut dimensions = TextDimensions::default();
+            let mut height = 0.0_f64;
+            for (index, line) in text.split('\n').enumerate() {
+                let FamilyMeasurement::Verified(metrics) =
+                    self.cached(font_cx, family_name, line, measure, layout_dimensions)
+                else {
+                    return self
+                        .cached(font_cx, family_name, text, measure, layout_dimensions)
+                        .value();
+                };
+                if index == 0 {
+                    dimensions.line_height = metrics.line_height;
+                }
+                dimensions.width = dimensions.width.max(metrics.width);
+                height += f64::from(metrics.line_height);
+            }
+            dimensions.height = height.to_f32();
+            return dimensions;
+        }
+        self.cached(font_cx, family_name, text, measure, layout_dimensions)
+            .value()
+    }
+}
+
+enum MeasurementStrategy {
+    CompleteLayout,
+    IndependentLines,
+}
+
+impl MeasurementStrategy {
+    fn for_text(text: &str) -> Self {
+        // Parley uses the line end to determine the height of an empty line.
+        if text.contains('\n')
+            && text
+                .split('\n')
+                .all(|line| !line.is_empty() && line.chars().all(is_latin_column_character))
+        {
+            Self::IndependentLines
+        } else {
+            Self::CompleteLayout
+        }
+    }
+}
+
+fn is_latin_column_character(ch: char) -> bool {
+    const LATIN_SUPPLEMENT_AND_EXTENSIONS: RangeInclusive<char> = '\u{00a0}'..='\u{024f}';
+    const SOFT_HYPHEN: char = '\u{00ad}';
+    const COLUMN_PUNCTUATION: &str = " –—…";
+    ch.is_ascii_graphic()
+        || COLUMN_PUNCTUATION.contains(ch)
+        || (LATIN_SUPPLEMENT_AND_EXTENSIONS.contains(&ch) && ch != SOFT_HYPHEN)
+}
+
+// A fallback run can have a different height from the font of the line end.
+// Only a measurement from the requested family can stand alone in a column.
+enum FamilyMeasurement<T> {
+    Verified(T),
+    Unverified(T),
+}
+
+impl<T> FamilyMeasurement<T> {
+    fn value(self) -> T {
+        match self {
+            Self::Verified(value) | Self::Unverified(value) => value,
+        }
+    }
+}
+
+fn layout_dimensions(layout: &Layout<()>, measure: &TextMeasure) -> TextDimensions {
+    TextDimensions {
+        width:       layout.full_width(),
+        height:      layout.height(),
+        line_height: layout
+            .lines()
+            .next()
+            .map_or(measure.size, |line| line.metrics().line_height),
+    }
+}
+
+impl<T: Clone> FontLayoutMeasurements<T> {
+    fn cached(
+        &mut self,
+        font_cx: &mut FontContext,
+        family_name: &str,
+        text: &str,
+        measure: &TextMeasure,
+        extract: fn(&Layout<()>, &TextMeasure) -> T,
+    ) -> FamilyMeasurement<T> {
         let style = FontMeasurementStyle::from(measure);
         let family = font_cx.collection.family_by_name(family_name);
         if let Some(family) = &family
@@ -336,9 +429,9 @@ impl FontLayoutMeasurements {
             // FamilyInfo keeps the old slice alive; replacing any face creates
             // a new slice, so even same-name font registration invalidates it.
             && std::ptr::eq(previous.family.fonts(), family.fonts())
-            && let Some(dimensions) = previous.text.get(text)
+            && let Some(value) = previous.text.get(text)
         {
-            return *dimensions;
+            return FamilyMeasurement::Verified(value.clone());
         }
 
         build_layout(
@@ -353,46 +446,48 @@ impl FontLayoutMeasurements {
         {
             self.layout_builds += 1;
         }
-        let dimensions = TextDimensions {
-            width:       self.layout.full_width(),
-            height:      self.layout.height(),
-            line_height: self
-                .layout
-                .lines()
-                .next()
-                .map_or(measure.size, |line| line.metrics().line_height),
-        };
+        let value = extract(&self.layout, measure);
         if let Some(family) = family
-            && text.len() <= MAX_MEASUREMENT_TEXT_BYTES
             && self.uses_only_family(&family)
         {
-            self.remember(style, family, text, dimensions);
+            if text.len() <= MAX_MEASUREMENT_TEXT_BYTES {
+                self.remember(style, family, text, value.clone());
+            }
+            FamilyMeasurement::Verified(value)
+        } else {
+            FamilyMeasurement::Unverified(value)
         }
-        dimensions
     }
 
     fn uses_only_family(&self, family: &FamilyInfo) -> bool {
-        // Fallbacks and missing glyphs can change independently of the requested
-        // family. Keep measuring them rather than returning stale dimensions.
-        !family.fonts().is_empty()
-            && family.fonts().iter().all(|face| matches!(face.source().kind(), SourceKind::Memory(_)))
-            && self.layout.lines().flat_map(|line| line.items()).all(|item| {
-            let PositionedLayoutItem::GlyphRun(run) = item else { return true; };
-            let font = run.run().font();
-            family.fonts().iter().any(|face| {
+        if !family
+            .fonts()
+            .iter()
+            .all(|face| matches!(face.source().kind(), SourceKind::Memory(_)))
+        {
+            return false;
+        }
+        // Check the face of every run, including line ends without visible ink.
+        let mut has_glyph = false;
+        for run in self.layout.lines().flat_map(|line| line.runs()) {
+            let font = run.font();
+            if !family.fonts().iter().any(|face| {
                 face.index() == font.index
                     && matches!(face.source().kind(), SourceKind::Memory(blob) if blob.id() == font.data.id())
-            }) && run.run().clusters().flat_map(|cluster| cluster.glyphs()).all(|glyph| glyph.id != 0)
-        })
+            }) {
+                return false;
+            }
+            for glyph in run.clusters().flat_map(|cluster| cluster.glyphs()) {
+                if glyph.id == 0 {
+                    return false;
+                }
+                has_glyph = true;
+            }
+        }
+        has_glyph
     }
 
-    fn remember(
-        &mut self,
-        style: FontMeasurementStyle,
-        family: FamilyInfo,
-        text: &str,
-        dimensions: TextDimensions,
-    ) {
+    fn remember(&mut self, style: FontMeasurementStyle, family: FamilyInfo, text: &str, value: T) {
         // Tool labels repeat, but arbitrary edits must not grow this cache forever.
         if self.entries >= MAX_FONT_MEASUREMENTS
             || self.text_bytes + text.len() > MAX_MEASUREMENT_TEXT_BYTES
@@ -414,71 +509,160 @@ impl FontLayoutMeasurements {
             previous.family = family;
             previous.text.clear();
         }
-        previous.text.insert(text.to_owned(), dimensions);
+        previous.text.insert(text.to_owned(), value);
         self.entries += 1;
         self.text_bytes += text.len();
     }
 }
 
-/// Lays out `text` in `measure`'s style and measures the ink its glyphs draw.
+/// The registry owns the ink buffers. Ink and dimensions use the same cache rules.
+#[derive(Default)]
+pub(super) struct InkMeasurements(FontLayoutMeasurements<LineInk>);
+
+#[derive(Clone, Default)]
+struct LineInk {
+    height: f32,
+    spans:  Arc<[InkSpan]>,
+}
+
+// Keep the vertical operands until we know the rounded origin of this line.
+// Adding the origin to an already rounded ink box can lose one bit.
+struct InkSpan {
+    left:     f32,
+    right:    f32,
+    baseline: f32,
+    offset:   f32,
+    scale:    f32,
+    min_y:    f32,
+    max_y:    f32,
+}
+
+impl InkSpan {
+    // Glyphs with the same vertical transform share one pair of extrema.
+    fn append_to(self, spans: &mut Vec<Self>) {
+        if let Some(last) = spans.last_mut()
+            && last.baseline.to_bits() == self.baseline.to_bits()
+            && last.offset.to_bits() == self.offset.to_bits()
+            && last.scale.to_bits() == self.scale.to_bits()
+        {
+            last.left = last.left.min(self.left);
+            last.right = last.right.max(self.right);
+            last.min_y = last.min_y.min(self.min_y);
+            last.max_y = last.max_y.max(self.max_y);
+        } else {
+            spans.push(self);
+        }
+    }
+}
+
+impl LineInk {
+    fn include_at(&self, origin: f32, ink: &mut TextInkMeasurement) {
+        for span in self.spans.iter() {
+            let baseline = (span.baseline + origin) + span.offset;
+            let bounds = TextInk {
+                left:   span.left,
+                right:  span.right,
+                top:    span.max_y.mul_add(-span.scale, baseline),
+                bottom: span.min_y.mul_add(-span.scale, baseline),
+            };
+            *ink = TextInkMeasurement::Visible(match *ink {
+                TextInkMeasurement::NoVisibleInk => bounds,
+                TextInkMeasurement::Visible(previous) => TextInk {
+                    left:   previous.left.min(bounds.left),
+                    top:    previous.top.min(bounds.top),
+                    right:  previous.right.max(bounds.right),
+                    bottom: previous.bottom.max(bounds.bottom),
+                },
+            });
+        }
+    }
+}
+
+fn layout_ink(layout: &Layout<()>, measure: &TextMeasure) -> LineInk {
+    let mut spans = Vec::new();
+    let first = layout.lines().flat_map(|line| line.runs()).next();
+    let primary = first.as_ref().and_then(|run| {
+        let font = run.font();
+        Face::parse(font.data.data(), font.index)
+            .ok()
+            .map(|face| (font.data.id(), font.index, face))
+    });
+    for item in layout.lines().flat_map(|line| line.items()) {
+        let PositionedLayoutItem::GlyphRun(run) = item else {
+            continue;
+        };
+        let font = run.run().font();
+        let fallback;
+        let face = match &primary {
+            Some((id, index, face)) if *id == font.data.id() && *index == font.index => face,
+            _ => {
+                let Ok(face) = Face::parse(font.data.data(), font.index) else {
+                    continue;
+                };
+                fallback = face;
+                &fallback
+            },
+        };
+        let mut advance_x = 0.0;
+        for glyph in run.run().clusters().flat_map(|cluster| cluster.glyphs()) {
+            if let Some(extents) = glyph_ink_extents(face, glyph.id.to_u16()) {
+                let scale = run.run().font_size() / extents.units_per_em;
+                let x = run.offset() + advance_x + glyph.x;
+                InkSpan {
+                    left: extents.min_x.mul_add(scale, x),
+                    right: extents.max_x.mul_add(scale, x),
+                    baseline: run.baseline(),
+                    offset: glyph.y,
+                    scale,
+                    min_y: extents.min_y,
+                    max_y: extents.max_y,
+                }
+                .append_to(&mut spans);
+            }
+            advance_x += glyph.advance;
+        }
+    }
+    LineInk {
+        height: layout
+            .lines()
+            .next()
+            .map_or(measure.size, |line| line.metrics().line_height),
+        spans:  spans.into(),
+    }
+}
+
+/// Measures the ink at the same line origins as Parley's quantized layout.
 pub(super) fn measure_ink(
     font_cx: &Mutex<FontContext>,
+    measurements: &Mutex<InkMeasurements>,
     family_name: &str,
     text: &str,
     measure: &TextMeasure,
 ) -> TextInkMeasurement {
-    let mut layout: Layout<()> = Layout::new();
-    let mut font_cx = font_cx.lock().unwrap_or_else(PoisonError::into_inner);
-    build_layout(
-        &mut font_cx,
-        &mut LayoutContext::default(),
-        &mut layout,
-        family_name,
-        text,
-        measure,
-    );
-    drop(font_cx);
-
+    let mut context = font_cx.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut measurements = measurements.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut measure_part = |part: &str| {
+        measurements
+            .0
+            .cached(&mut context, family_name, part, measure, layout_ink)
+    };
     let mut ink = TextInkMeasurement::NoVisibleInk;
-    for line in layout.lines() {
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else {
-                continue;
+    if matches!(
+        MeasurementStrategy::for_text(text),
+        MeasurementStrategy::IndependentLines
+    ) {
+        let mut origin = 0.0_f64;
+        for line in text.split('\n') {
+            let FamilyMeasurement::Verified(line) = measure_part(line) else {
+                ink = TextInkMeasurement::NoVisibleInk;
+                measure_part(text).value().include_at(0.0, &mut ink);
+                return ink;
             };
-            let font = run.run().font();
-            let Ok(face) = Face::parse(font.data.data(), font.index) else {
-                continue;
-            };
-            let font_size = run.run().font_size();
-            let mut advance_x = 0.0;
-            for cluster in run.run().clusters() {
-                for glyph in cluster.glyphs() {
-                    let Some(extents) = glyph_ink_extents(&face, glyph.id.to_u16()) else {
-                        advance_x += glyph.advance;
-                        continue;
-                    };
-                    let scale = font_size / extents.units_per_em;
-                    let x = run.offset() + advance_x + glyph.x;
-                    let baseline = run.baseline() + glyph.y;
-                    let glyph_ink = TextInk {
-                        left:   extents.min_x.mul_add(scale, x),
-                        top:    extents.max_y.mul_add(-scale, baseline),
-                        right:  extents.max_x.mul_add(scale, x),
-                        bottom: extents.min_y.mul_add(-scale, baseline),
-                    };
-                    ink = TextInkMeasurement::Visible(match ink {
-                        TextInkMeasurement::NoVisibleInk => glyph_ink,
-                        TextInkMeasurement::Visible(ink) => TextInk {
-                            left:   ink.left.min(glyph_ink.left),
-                            top:    ink.top.min(glyph_ink.top),
-                            right:  ink.right.max(glyph_ink.right),
-                            bottom: ink.bottom.max(glyph_ink.bottom),
-                        },
-                    });
-                    advance_x += glyph.advance;
-                }
-            }
+            line.include_at(origin.round().to_f32(), &mut ink);
+            origin += f64::from(line.height);
         }
+    } else {
+        measure_part(text).value().include_at(0.0, &mut ink);
     }
     ink
 }
@@ -548,12 +732,18 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use hana_kana::ToU16;
+    use parley::Layout;
+    use parley::layout::PositionedLayoutItem;
+    use ttf_parser::Face;
+
     use super::CapHeightMeasurement;
     use super::DiegeticTextMeasurer;
     use super::FontLayoutMeasurements;
     use super::MAX_FONT_MEASUREMENTS;
     use super::create_cap_height_measurer;
     use super::create_parley_measurer;
+    use super::glyph_ink_extents;
     use crate::FontFeatureFlags;
     use crate::FontSlant;
     use crate::MeasureTextFn;
@@ -715,16 +905,18 @@ mod tests {
         let registry = FontRegistry::new().unwrap();
         let context = registry.font_context();
         let mut context = context.lock().unwrap();
-        let mut measurements = FontLayoutMeasurements::default();
         let measure = default_measure(16.0);
-        let first = measurements.measure(&mut context, DEFAULT_FAMILY, "\u{10ffff}", &measure);
-        assert_eq!(
-            first,
-            measurements.measure(&mut context, DEFAULT_FAMILY, "\u{10ffff}", &measure)
-        );
+        for text in ["\u{10ffff}", ""] {
+            let mut measurements = FontLayoutMeasurements::default();
+            let first = measurements.measure(&mut context, DEFAULT_FAMILY, text, &measure);
+            assert_eq!(
+                first,
+                measurements.measure(&mut context, DEFAULT_FAMILY, text, &measure)
+            );
+            assert_eq!(measurements.layout_builds, 2);
+            assert_eq!(measurements.entries, 0);
+        }
         drop(context);
-        assert_eq!(measurements.layout_builds, 2);
-        assert_eq!(measurements.entries, 0);
     }
 
     #[test]
@@ -936,6 +1128,134 @@ mod tests {
             plain.bottom
         );
         assert!(descending.bottom <= line_box.height);
+    }
+
+    // Preserve the original glyph calculation as an independent reference.
+    fn complete_layout_ink(layout: &Layout<()>) -> TextInkMeasurement {
+        let mut ink = TextInkMeasurement::NoVisibleInk;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let font = run.run().font();
+                let Ok(face) = Face::parse(font.data.data(), font.index) else {
+                    continue;
+                };
+                let font_size = run.run().font_size();
+                let mut advance_x = 0.0;
+                for cluster in run.run().clusters() {
+                    for glyph in cluster.glyphs() {
+                        let Some(extents) = glyph_ink_extents(&face, glyph.id.to_u16()) else {
+                            advance_x += glyph.advance;
+                            continue;
+                        };
+                        let scale = font_size / extents.units_per_em;
+                        let x = run.offset() + advance_x + glyph.x;
+                        let baseline = run.baseline() + glyph.y;
+                        let glyph_ink = TextInk {
+                            left:   extents.min_x.mul_add(scale, x),
+                            top:    extents.max_y.mul_add(-scale, baseline),
+                            right:  extents.max_x.mul_add(scale, x),
+                            bottom: extents.min_y.mul_add(-scale, baseline),
+                        };
+                        ink = TextInkMeasurement::Visible(match ink {
+                            TextInkMeasurement::NoVisibleInk => glyph_ink,
+                            TextInkMeasurement::Visible(ink) => TextInk {
+                                left:   ink.left.min(glyph_ink.left),
+                                top:    ink.top.min(glyph_ink.top),
+                                right:  ink.right.max(glyph_ink.right),
+                                bottom: ink.bottom.max(glyph_ink.bottom),
+                            },
+                        });
+                        advance_x += glyph.advance;
+                    }
+                }
+            }
+        }
+        ink
+    }
+
+    #[test]
+    fn cached_lines_match_the_complete_layout() {
+        let mut registry = FontRegistry::new().unwrap();
+        registry
+            .register_font(
+                "Liberation Sans",
+                include_bytes!("../../../assets/fonts/LiberationSans-Regular.ttf"),
+            )
+            .unwrap();
+        let context = registry.font_context();
+        {
+            let mut fonts = context.lock().unwrap();
+            let sans = fonts.collection.family_id("Liberation Sans").unwrap();
+            fonts.collection.set_fallbacks(
+                parley::fontique::Script::from_bytes(*b"Latn"),
+                std::iter::once(sans),
+            );
+        }
+        let dimensions = create_parley_measurer(Arc::clone(&context), registry.family_names());
+        let mut layout = parley::Layout::new();
+        let mut layout_context = parley::LayoutContext::default();
+        for (size, pitch) in [(16.0, 0.0), (11.25, 0.0), (13.7, 17.625), (9.75, 8.5)] {
+            let style = TextStyle::new(size).with_line_height(pitch).as_measure();
+            for text in [
+                "gy",
+                "ƀ\nA",
+                "±0.00\n1.23",
+                "0.00\n12.34\n—",
+                "H\n\ngy",
+                "  \n ",
+                "\nAB\n",
+                "ffi \nT\ng\nW\n42.1",
+            ] {
+                super::build_layout(
+                    &mut context.lock().unwrap(),
+                    &mut layout_context,
+                    &mut layout,
+                    DEFAULT_FAMILY,
+                    text,
+                    &style,
+                );
+                let expected = complete_layout_ink(&layout);
+                assert_eq!(
+                    registry.measure_ink(text, &style).unwrap(),
+                    expected,
+                    "{text:?} at {pitch}"
+                );
+                assert_eq!(
+                    dimensions(text, &style),
+                    super::layout_dimensions(&layout, &style),
+                    "{text:?} at {pitch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn changing_one_reading_shapes_only_the_new_line() {
+        let registry = FontRegistry::new().unwrap();
+        let context = registry.font_context();
+        let style = default_measure(13.75);
+        for (initial, edited, distinct) in [
+            ("0.00\n1.23\n0.00\n—", "0.00\n4.56\n0.00\n—", 3),
+            ("±0.00\n1.23", "±0.00\n4.56", 2),
+        ] {
+            let cache = std::sync::Mutex::new(super::InkMeasurements::default());
+            let measure = |text| super::measure_ink(&context, &cache, DEFAULT_FAMILY, text, &style);
+            let builds = || cache.lock().unwrap().0.layout_builds;
+            measure(initial);
+            assert_eq!(builds(), distinct, "each distinct reading shapes once");
+            let before = builds();
+            measure(edited);
+            assert_eq!(builds() - before, 1);
+            measure("4.56");
+            assert_eq!(
+                builds() - before,
+                1,
+                "the column and individual lines share the cache"
+            );
+        }
     }
 
     #[test]
