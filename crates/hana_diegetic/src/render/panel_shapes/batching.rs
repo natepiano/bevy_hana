@@ -2082,10 +2082,12 @@ mod tests {
 
     use bevy::asset::Asset;
     use bevy::asset::AssetEvent;
+    use bevy::asset::AssetEventSystems;
     use bevy::asset::AssetPlugin;
     use bevy::color::Color;
     use bevy::ecs::entity_disabling::Disabled;
     use bevy::ecs::message::Messages;
+    use bevy::ecs::schedule::common_conditions;
     use bevy::image::Image;
     use bevy::math::Vec4;
     use bevy::picking::hover::PickingInteraction;
@@ -3277,8 +3279,10 @@ mod tests {
             1,
             "a material change does no work for a hidden panel"
         );
-        // Bevy marks the assets changed again when it sends the asset events.
-        app.update();
+        assert_eq!(app.world().resource::<PanelLineBatchRouteCounts>().runs, 1);
+        let rows = first_line_batch_material_values(&app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metallic.to_bits(), CHANGED_METALLIC.to_bits());
 
         app.world_mut()
             .entity_mut(tool)
@@ -3296,6 +3300,84 @@ mod tests {
                 .all(|row| row.metallic.to_bits() == CHANGED_METALLIC.to_bits()),
             "a shown panel draws the material that changed while it was hidden"
         );
+    }
+
+    #[test]
+    fn line_batches_read_a_late_material_edit_on_the_next_frame() {
+        let mut app = line_batch_app();
+        spawn_line_panel(&mut app, DrawZIndex::default());
+        settle(&mut app);
+
+        for metallic in [0.24_f32, 0.42] {
+            for (_, material) in app
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>()
+                .iter_mut()
+            {
+                material.metallic = metallic;
+            }
+            app.update();
+            let counts = app.world().resource::<PanelLineBatchRouteCounts>();
+            assert_eq!(counts.runs, 1);
+            assert_eq!(counts.visits, 1);
+            let rows = first_line_batch_material_values(&app);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].metallic.to_bits(), metallic.to_bits());
+        }
+        app.update();
+        assert_eq!(app.world().resource::<PanelLineBatchRouteCounts>().runs, 0);
+
+        let edit = |metallic| {
+            move |mut materials: ResMut<Assets<StandardMaterial>>| {
+                for (_, material) in materials.iter_mut() {
+                    material.metallic = metallic;
+                }
+            }
+        };
+        app.add_systems(
+            PostUpdate,
+            edit(0.61)
+                .after(BatchAssetWrites)
+                .before(AssetEventSystems)
+                .run_if(common_conditions::run_once),
+        );
+        app.update();
+        assert_eq!(app.world().resource::<PanelLineBatchRouteCounts>().runs, 0);
+        assert_one_late_line_edit(&mut app, 0.61);
+
+        app.add_systems(
+            PostUpdate,
+            edit(0.78)
+                .after(AssetEventSystems)
+                .run_if(common_conditions::run_once),
+        );
+        // Queue an event so the flush runs before the late edit.
+        for (_, material) in app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .iter_mut()
+        {
+            material.metallic = 0.72;
+        }
+        app.update();
+        assert_eq!(app.world().resource::<PanelLineBatchRouteCounts>().runs, 1);
+        assert_eq!(
+            first_line_batch_material_values(&app)[0].metallic.to_bits(),
+            0.72_f32.to_bits()
+        );
+        assert_one_late_line_edit(&mut app, 0.78);
+    }
+
+    fn assert_one_late_line_edit(app: &mut App, metallic: f32) {
+        app.update();
+        let counts = app.world().resource::<PanelLineBatchRouteCounts>();
+        assert_eq!(counts.runs, 1);
+        assert_eq!(counts.visits, 1);
+        let rows = first_line_batch_material_values(app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metallic.to_bits(), metallic.to_bits());
+        app.update();
+        assert_eq!(app.world().resource::<PanelLineBatchRouteCounts>().runs, 0);
     }
 
     #[test]

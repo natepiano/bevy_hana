@@ -9111,6 +9111,10 @@ mod tests {
             assert_same_f32(fill_row_metallic(&app, record), CHANGED_METALLIC);
         }
 
+        assert_eq!(app.world().resource::<SdfBatchRouteCounts>().runs, 1);
+        app.update();
+        assert_eq!(app.world().resource::<SdfBatchRouteCounts>().runs, 0);
+
         app.world_mut()
             .entity_mut(tool)
             .insert(Visibility::Inherited);

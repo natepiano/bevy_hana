@@ -1,19 +1,30 @@
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::change_detection::Tick;
+use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::entity::EntityHashSet;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::Camera;
+use bevy::prelude::Changed;
 use bevy::prelude::ChildOf;
 use bevy::prelude::Commands;
 use bevy::prelude::Component;
+use bevy::prelude::DetectChanges;
 use bevy::prelude::Entity;
 use bevy::prelude::GlobalTransform;
+use bevy::prelude::Mat4;
+use bevy::prelude::Or;
 use bevy::prelude::Query;
+use bevy::prelude::Rect;
+use bevy::prelude::Ref;
 use bevy::prelude::Reflect;
 use bevy::prelude::ReflectResource;
 use bevy::prelude::Res;
+use bevy::prelude::ResMut;
 use bevy::prelude::Resource;
 use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
 use bevy::prelude::With;
+use bevy::prelude::Without;
 
 use crate::BoundingBox;
 use crate::ComputedDiegeticPanel;
@@ -21,6 +32,7 @@ use crate::ComputedScrollRecord;
 use crate::DiegeticPanel;
 use crate::layout::VisibleScrollRegion;
 use crate::widgets::PanelWidget;
+use crate::widgets::PanelWidgets;
 use crate::widgets::WidgetHitArea;
 use crate::widgets::WidgetOf;
 use crate::widgets::anchor::WidgetAnchorRect;
@@ -31,8 +43,8 @@ pub struct SizeGateExempt;
 
 /// Gates pointer picking by the smallest width of a projected hit rectangle.
 ///
-/// Sizes are logical screen points in the picking camera's viewport. Each
-/// frame evaluates the current projected size once for both picking and presentation.
+/// Sizes are logical screen points in the picking camera's viewport. Picking
+/// and presentation share the decision until a projection input changes.
 /// The zero default disables the gate.
 #[derive(Clone, Copy, Debug, Default, Reflect, Resource)]
 #[reflect(Resource)]
@@ -66,6 +78,12 @@ impl WidgetScreenSizeGate {
             || (logical_smaller_side.is_finite() && logical_smaller_side >= self.inert_below)
     }
 
+    fn accepts_visible(self, exemption: Exemption, project: impl FnOnce() -> Option<f32>) -> bool {
+        self.disabled()
+            || exemption == Exemption::Exempt
+            || project().is_some_and(|size| self.accepts(size))
+    }
+
     fn disabled(self) -> bool { self.inert_below == 0.0 }
 }
 
@@ -93,51 +111,199 @@ impl WidgetSizeEligibility {
     }
 }
 
-pub(in crate::widgets) fn update_size_eligibility(
-    size_picking: WidgetSizePicking,
-    cameras: Query<(Entity, &Camera, Option<&RenderLayers>)>,
-    panels: Query<(
-        &DiegeticPanel,
-        &ComputedDiegeticPanel,
-        &GlobalTransform,
-        Option<&RenderLayers>,
-    )>,
-    widgets: Query<(
+#[derive(PartialEq)]
+enum ViewProjection {
+    Unavailable,
+    Ready(GlobalTransform, Rect, Mat4),
+}
+
+#[derive(PartialEq)]
+struct ActiveView {
+    layers:     RenderLayers,
+    projection: ViewProjection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exemption {
+    Exempt,
+    SubjectToGate,
+}
+
+#[derive(PartialEq)]
+struct PanelProjection {
+    layout:    Tick,
+    pose:      GlobalTransform,
+    layers:    RenderLayers,
+    scale:     f32,
+    offsets:   (f32, f32),
+    exemption: Exemption,
+}
+
+// Both schedules compare inputs with the last run of either schedule.
+#[derive(Default, Resource)]
+pub(in crate::widgets) struct SizeGateHistory {
+    threshold: f32,
+    views:     EntityHashMap<ActiveView>,
+    panels:    EntityHashMap<PanelProjection>,
+}
+
+type GateCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
         Entity,
-        &PanelWidget,
-        &WidgetOf,
-        Option<&WidgetSizeEligibility>,
-    )>,
-    mut commands: Commands,
-) {
-    for (entity, widget, owner, previous) in &widgets {
-        let Ok((panel, computed, pose, layers)) = panels.get(owner.panel()) else {
-            continue;
-        };
-        let Some(record) = computed
-            .widget_records()
-            .iter()
-            .find(|record| record.id() == widget.id())
-        else {
-            continue;
-        };
-        let layers = layers.cloned().unwrap_or_default();
+        &'static Camera,
+        Option<&'static GlobalTransform>,
+        Option<&'static RenderLayers>,
+    ),
+>;
+
+impl PanelProjection {
+    fn evaluate_widget(
+        &self,
+        cameras: &GateCameras,
+        gate: WidgetScreenSizeGate,
+        panel: &DiegeticPanel,
+        area: WidgetHitArea,
+    ) -> WidgetSizeEligibility {
         let mut decision = WidgetSizeEligibility::default();
-        for (view, camera, view_layers) in &cameras {
-            if !camera.is_active || !layers.intersects(&view_layers.cloned().unwrap_or_default()) {
+        for (view, camera, pose, layers) in cameras {
+            if !camera.is_active || !self.layers.intersects(layers.unwrap_or_default()) {
                 continue;
             }
-            let accepts = match record.hit_area() {
-                WidgetHitArea::Visible(rect) => {
-                    size_picking.accepts(owner.panel(), rect, panel, pose, view)
-                },
+            let accepts = match area {
                 WidgetHitArea::FullyClipped => false,
+                WidgetHitArea::Visible(rect) => gate.accepts_visible(self.exemption, || {
+                    pose.and_then(|pose| {
+                        projected_smaller_side(rect, panel, &self.pose, camera, pose)
+                    })
+                }),
             };
             decision.cameras.push((view, accepts));
         }
-        if previous != Some(&decision) {
-            commands.entity(entity).insert(decision);
+        decision
+    }
+}
+
+impl SizeGateHistory {
+    fn refresh_views(&mut self, cameras: &GateCameras) -> RenderLayers {
+        let mut changed = RenderLayers::none();
+        self.views.retain(|entity, view| {
+            let active = cameras
+                .get(*entity)
+                .is_ok_and(|(_, camera, ..)| camera.is_active);
+            if !active {
+                changed = changed.union(&view.layers);
+            }
+            active
+        });
+        for (entity, camera, pose, layers) in cameras {
+            if !camera.is_active {
+                continue;
+            }
+            let projection = match (pose, camera.logical_viewport_rect()) {
+                (Some(pose), Some(rect)) => {
+                    ViewProjection::Ready(*pose, rect, camera.clip_from_view())
+                },
+                _ => ViewProjection::Unavailable,
+            };
+            let next = ActiveView {
+                layers: layers.cloned().unwrap_or_default(),
+                projection,
+            };
+            if self.views.get(&entity) == Some(&next) {
+                continue;
+            }
+            changed = changed.union(&next.layers);
+            if let Some(old) = self.views.insert(entity, next) {
+                changed = changed.union(&old.layers);
+            }
         }
+        changed
+    }
+}
+
+#[cfg(test)]
+#[derive(Resource, Default)]
+pub(in crate::widgets) struct EvaluatedWidgets(pub(super) Vec<Entity>);
+
+pub(in crate::widgets) fn update_size_eligibility(
+    size_picking: WidgetSizePicking,
+    cameras: GateCameras,
+    panels: Query<(
+        Entity,
+        &DiegeticPanel,
+        Ref<ComputedDiegeticPanel>,
+        &GlobalTransform,
+        Option<&RenderLayers>,
+        &PanelWidgets,
+    )>,
+    widgets: Query<(&PanelWidget, &WidgetOf, Option<&WidgetSizeEligibility>)>,
+    changed_widgets: Query<
+        &WidgetOf,
+        (
+            With<PanelWidget>,
+            Or<(
+                Without<WidgetSizeEligibility>,
+                Changed<PanelWidget>,
+                Changed<WidgetOf>,
+            )>,
+        ),
+    >,
+    mut history: ResMut<SizeGateHistory>,
+    mut commands: Commands,
+    #[cfg(test)] mut evaluated: Option<ResMut<EvaluatedWidgets>>,
+) {
+    let gate = size_picking.gate();
+    let gate_changed = gate.inert_below.to_bits() != history.threshold.to_bits();
+    history.threshold = gate.inert_below;
+    let changed_layers = history.refresh_views(&cameras);
+    history.panels.retain(|owner, _| panels.contains(*owner));
+    let affected: EntityHashSet = changed_widgets.iter().map(WidgetOf::panel).collect();
+    for (owner, panel, computed, pose, layers, members) in &panels {
+        let previous = history.panels.get(&owner);
+        let next = PanelProjection {
+            layout:    computed.last_changed(),
+            pose:      *pose,
+            layers:    layers.cloned().unwrap_or_default(),
+            scale:     panel.points_to_world(),
+            offsets:   panel.anchor_offsets(),
+            exemption: size_picking.exemption(owner),
+        };
+        let refresh =
+            gate_changed || changed_layers.intersects(&next.layers) || previous != Some(&next);
+        if !refresh && !affected.contains(&owner) {
+            continue;
+        }
+        let records = computed.widget_records();
+        for (index, &entity) in members.iter().enumerate() {
+            if !refresh && !changed_widgets.contains(entity) {
+                continue;
+            }
+            let Ok((widget, relation, previous)) = widgets.get(entity) else {
+                continue;
+            };
+            if relation.panel() != owner {
+                continue;
+            }
+            // Reification spawns widgets in record order. A later layout can reorder them.
+            let Some(record) = records
+                .get(index)
+                .filter(|record| record.id() == widget.id())
+                .or_else(|| records.iter().find(|record| record.id() == widget.id()))
+            else {
+                continue;
+            };
+            #[cfg(test)]
+            if let Some(counter) = evaluated.as_mut() {
+                counter.0.push(entity);
+            }
+            let decision = next.evaluate_widget(&cameras, gate, panel, record.hit_area());
+            if previous != Some(&decision) {
+                commands.entity(entity).insert(decision);
+            }
+        }
+        history.panels.insert(owner, next);
     }
 }
 
@@ -150,6 +316,11 @@ pub(in crate::widgets) struct WidgetSizePicking<'w, 's> {
 }
 
 impl WidgetSizePicking<'_, '_> {
+    fn gate(&self) -> WidgetScreenSizeGate {
+        // HoveredScrollTargets can be used without installing WidgetsPlugin.
+        self.settings.as_deref().copied().unwrap_or_default()
+    }
+
     pub(super) fn accepts(
         &self,
         panel_entity: Entity,
@@ -158,13 +329,10 @@ impl WidgetSizePicking<'_, '_> {
         panel_transform: &GlobalTransform,
         camera: Entity,
     ) -> bool {
-        // HoveredScrollTargets can be used without installing WidgetsPlugin.
-        let gate = self.settings.as_deref().copied().unwrap_or_default();
-        if gate.disabled() || self.is_exempt(panel_entity) {
-            return true;
-        }
-        self.projected_size(rect, panel, panel_transform, camera)
-            .is_some_and(|size| gate.accepts(size))
+        self.gate()
+            .accepts_visible(self.exemption(panel_entity), || {
+                self.projected_size(rect, panel, panel_transform, camera)
+            })
     }
 
     pub(super) fn accepts_scroll(
@@ -181,12 +349,17 @@ impl WidgetSizePicking<'_, '_> {
         self.accepts(panel_entity, rect, panel, panel_transform, camera)
     }
 
-    fn is_exempt(&self, panel: Entity) -> bool {
-        self.exempt.contains(panel)
+    fn exemption(&self, panel: Entity) -> Exemption {
+        if self.exempt.contains(panel)
             || self
                 .parents
                 .iter_ancestors(panel)
                 .any(|ancestor| self.exempt.contains(ancestor))
+        {
+            Exemption::Exempt
+        } else {
+            Exemption::SubjectToGate
+        }
     }
 
     fn projected_size(

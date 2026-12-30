@@ -1,5 +1,8 @@
+use std::mem::swap;
+
 use bevy::camera::RenderTarget;
 use bevy::camera::RenderTargetInfo;
+use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::system::RunSystemOnce;
 use bevy::input::mouse::MouseScrollUnit;
 use bevy::input::touch::TouchPhase;
@@ -35,6 +38,7 @@ use super::pointer_location;
 use super::record_center_world;
 use super::resolve_hover;
 use super::resolve_widget;
+use super::spawn_picking_panel;
 use super::widget_record;
 use crate::DiegeticPanel;
 use crate::El;
@@ -42,12 +46,17 @@ use crate::HoveredScrollTargets;
 use crate::LayoutBuilder;
 use crate::Mm;
 use crate::PanelScrolled;
+use crate::PanelWidget;
+use crate::PanelWidgets;
 use crate::PointerScrollTarget;
+use crate::SizeGateExempt;
 use crate::Slider;
 use crate::SliderState;
 use crate::WidgetScreenSizeGate;
+use crate::WidgetSizeEligibility;
 use crate::widgets::WidgetCaptures;
 use crate::widgets::WidgetHitArea;
+use crate::widgets::interaction::pointer::size_gate::EvaluatedWidgets;
 
 const INERT_BELOW: f32 = 12.0;
 const ABOVE: f32 = 13.0;
@@ -105,6 +114,144 @@ fn set_screen_size(scene: &mut PickingScene, size: f32) {
     );
     camera.insert(Transform::from_xyz(0.0, 0.0, 1.0));
     scene.app.update();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Still,
+    Layout,
+    ExchangeIds,
+    RemoveDecision,
+    MoveCamera,
+    DisableGate,
+    EnableGate,
+    Exempt,
+    RemoveExemption,
+    Deactivate,
+    Reactivate,
+    Reparent,
+}
+
+fn gate_panel(target_height: f32) -> DiegeticPanel {
+    let mut layout = LayoutBuilder::new(100.0, 50.0);
+    layout.with(El::new().size(20.0, 10.0).button("back"), |_| {});
+    layout.with(El::new().size(20.0, target_height).button("target"), |_| {});
+    DiegeticPanel::world()
+        .size(Mm(100.0), Mm(50.0))
+        .with_tree(layout.build())
+        .build()
+        .expect("gate panel")
+}
+
+impl Change {
+    fn apply(self, scene: &mut PickingScene, parent: Entity, exempt: Entity) {
+        let world = scene.app.world_mut();
+        match self {
+            Self::Still => {},
+            Self::Layout => {
+                world.entity_mut(scene.panel).insert(gate_panel(5.0));
+            },
+            Self::ExchangeIds => {
+                let mut widgets = world.query::<&mut PanelWidget>();
+                let [mut target, mut back] = widgets
+                    .get_many_mut(world, [scene.widget, scene.back])
+                    .expect("two live widgets");
+                swap(&mut *target, &mut *back);
+            },
+            Self::RemoveDecision => {
+                world
+                    .entity_mut(scene.widget)
+                    .remove::<WidgetSizeEligibility>();
+            },
+            Self::MoveCamera => {
+                let behind = Transform::from_xyz(0.0, 0.0, -1.0);
+                world
+                    .entity_mut(scene.camera)
+                    .insert((behind, GlobalTransform::from(behind)));
+            },
+            Self::DisableGate => world.insert_resource(WidgetScreenSizeGate::default()),
+            Self::EnableGate => world.insert_resource(WidgetScreenSizeGate::new(INERT_BELOW)),
+            Self::Exempt => {
+                world.entity_mut(parent).insert(SizeGateExempt);
+            },
+            Self::RemoveExemption => {
+                world.entity_mut(parent).remove::<SizeGateExempt>();
+            },
+            Self::Deactivate | Self::Reactivate => {
+                world
+                    .get_mut::<Camera>(scene.camera)
+                    .expect("camera")
+                    .is_active = matches!(self, Self::Reactivate);
+            },
+            Self::Reparent => {
+                world.entity_mut(scene.panel).insert(ChildOf(exempt));
+            },
+        }
+    }
+}
+
+#[test]
+fn size_gate_evaluates_only_affected_widgets() {
+    let mut scene = size_scene();
+    let other = spawn_picking_panel(&mut scene.app);
+    let world = scene.app.world_mut();
+    world.entity_mut(other).insert(RenderLayers::layer(1));
+    world.entity_mut(scene.panel).insert(gate_panel(10.0));
+    let parent = world.get::<ChildOf>(scene.panel).expect("owner").parent();
+    let exempt = world.spawn((Transform::default(), SizeGateExempt)).id();
+    scene.app.update();
+    scene.app.update();
+    scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
+    scene.back = resolve_widget(&mut scene.app, scene.panel, "back");
+    set_screen_size(&mut scene, ABOVE);
+    scene.app.update();
+    let mut first = [scene.widget, scene.back];
+    first.sort_unstable();
+    let mut both = scene
+        .app
+        .world()
+        .get::<PanelWidgets>(other)
+        .expect("widgets")
+        .to_vec();
+    both.extend(first);
+    both.sort_unstable();
+    // Each registration observes the same in-place exchange through Changed<PanelWidget>.
+    let exchanged = [first[0], first[0], first[1], first[1]];
+    scene.app.init_resource::<EvaluatedWidgets>();
+
+    for (change, expected, accepts, inert) in [
+        (Change::Still, &[][..], true, false),
+        (Change::Layout, &first, false, true),
+        (Change::ExchangeIds, &exchanged, true, false),
+        (Change::RemoveDecision, &[scene.widget], true, false),
+        (Change::MoveCamera, &first, false, true),
+        (Change::DisableGate, &both, true, false),
+        (Change::EnableGate, &both, false, true),
+        (Change::Exempt, &first, true, false),
+        (Change::RemoveExemption, &first, false, true),
+        (Change::Deactivate, &first, false, false),
+        (Change::Reactivate, &first, false, true),
+        (Change::Reparent, &first, true, false),
+    ] {
+        change.apply(&mut scene, parent, exempt);
+        scene.app.update();
+        let world = scene.app.world_mut();
+        let mut evaluated = world.resource_mut::<EvaluatedWidgets>();
+        evaluated.0.sort_unstable();
+        assert_eq!(evaluated.0, expected, "{change:?}");
+        evaluated.0.clear();
+        let decision = world
+            .get::<WidgetSizeEligibility>(scene.widget)
+            .expect("decision");
+        assert_eq!(decision.accepts(scene.camera), accepts, "{change:?}");
+        assert_eq!(decision.inert(), inert, "{change:?}");
+        if matches!(change, Change::ExchangeIds) {
+            let back = world
+                .get::<WidgetSizeEligibility>(scene.back)
+                .expect("second decision");
+            assert!(back.inert());
+        }
+    }
 }
 
 fn press(scene: &mut PickingScene) {

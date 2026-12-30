@@ -15,7 +15,6 @@ pub(crate) use anchor::on_screen_widget_demand_added;
 pub(crate) use anchor::on_screen_widget_demand_removed;
 pub(crate) use anchor::update_screen_anchor_geometry;
 use bevy::ecs::schedule::ApplyDeferred;
-use bevy::ecs::schedule::common_conditions::any_match_filter;
 use bevy::ecs::schedule::common_conditions::resource_exists;
 use bevy::input::InputSystems;
 use bevy::picking::PickingSettings;
@@ -27,7 +26,6 @@ use bevy::picking::mesh_picking::MeshPickingSettings;
 use bevy::picking::pointer::PointerInput;
 use bevy::prelude::App;
 use bevy::prelude::Assets;
-use bevy::prelude::Changed;
 use bevy::prelude::Component;
 use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::Mesh;
@@ -123,6 +121,7 @@ pub use interaction::RequestPanelFocus;
 pub use interaction::RequestWidgetFocus;
 pub(crate) use interaction::SemanticWidgetIntent;
 pub use interaction::SizeGateExempt;
+use interaction::SizeGateHistory;
 use interaction::WidgetCaptures;
 pub use interaction::WidgetControlSummary;
 pub use interaction::WidgetDisabled;
@@ -202,7 +201,6 @@ pub use tooltip::Tooltips;
 pub(crate) use tooltip::remove_materialized_state as remove_materialized_tooltip_state;
 pub(crate) use tooltip::select_window_presentation_camera;
 
-use crate::ComputedDiegeticPanel;
 use crate::PanelSystems;
 use crate::cascade;
 use crate::cascade::CascadeSet;
@@ -341,6 +339,7 @@ fn configure_widget_system_sets(app: &mut App) {
 }
 
 fn add_widget_picking_systems(app: &mut App) {
+    app.init_resource::<SizeGateHistory>();
     app.add_systems(
         PreUpdate,
         (
@@ -354,16 +353,11 @@ fn add_widget_picking_systems(app: &mut App) {
     )
     .add_systems(
         Update,
-        // Picking uses the previous layout. Refresh eligibility if this update solves a new
-        // layout.
+        // Use the same input history after layout and before the next pick.
         interaction::update_size_eligibility
             .after(WidgetSystems::ReifyCommandsApplied)
             .before(WidgetSystems::ResolveInteractivity)
-            .run_if(
-                resource_exists::<RayMap>
-                    .and_then(resource_exists::<Assets<Mesh>>)
-                    .and_then(any_match_filter::<Changed<ComputedDiegeticPanel>>),
-            ),
+            .run_if(resource_exists::<RayMap>.and_then(resource_exists::<Assets<Mesh>>)),
     );
 }
 

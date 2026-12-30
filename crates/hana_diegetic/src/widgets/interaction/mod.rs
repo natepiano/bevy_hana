@@ -42,6 +42,7 @@ pub use pointer::PanelPicking;
 pub use pointer::PanelScrolled;
 pub use pointer::PointerScrollTarget;
 pub use pointer::SizeGateExempt;
+pub(super) use pointer::SizeGateHistory;
 pub(super) use pointer::WidgetCaptures;
 pub use pointer::WidgetPrimaryPressOwnership;
 pub(super) use pointer::WidgetPrimaryPresses;

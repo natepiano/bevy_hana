@@ -1982,9 +1982,11 @@ fn synthetic_color(index: usize) -> Color {
 mod tests {
     use bevy::app::SubApp;
     use bevy::asset::AssetApp;
+    use bevy::asset::AssetEvent;
     use bevy::asset::AssetPlugin;
     use bevy::asset::AssetServer;
     use bevy::camera::visibility::VisibilityPlugin;
+    use bevy::ecs::message::Messages;
     use bevy::ecs::schedule::NodeId;
     use bevy::ecs::schedule::Schedule;
     use bevy::ecs::schedule::Schedules;
@@ -1995,6 +1997,7 @@ mod tests {
     use bevy::math::Vec2;
     use bevy::pbr::MaterialPlugin;
     use bevy::prelude::AlphaMode;
+    use bevy::prelude::DetectChanges;
     use bevy::prelude::Image;
     use bevy::prelude::IntoSystemSet;
     use bevy::prelude::Mesh;
@@ -2991,6 +2994,64 @@ mod tests {
                 cull_mode
             );
         }
+    }
+
+    #[test]
+    fn a_drop_wakes_the_next_pass_even_when_material_events_flush() {
+        #[derive(Default, Resource)]
+        struct MaterialPasses(usize);
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<ShaderBuffer>()
+            .init_asset::<PathExtendedMaterial>()
+            .init_asset::<StandardMaterial>()
+            .add_plugins(MaterialTablePlugin)
+            .init_resource::<MaterialPasses>()
+            .insert_resource(TestMaterialRows(2))
+            .add_systems(
+                PostUpdate,
+                (
+                    write_test_material_rows,
+                    |materials: Res<Assets<StandardMaterial>>,
+                     mut passes: ResMut<MaterialPasses>| {
+                        assert!(materials.is_changed());
+                        passes.0 += 1;
+                    },
+                )
+                    .run_if(|materials: Res<Assets<StandardMaterial>>| materials.is_changed())
+                    .after(MaterialTableAppendReady)
+                    .in_set(BatchAssetWrites),
+            );
+        app.world_mut()
+            .resource_mut::<FrameMaterialTableBuild>()
+            .set_row_limit(1);
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<FrameMaterialTableBuild>()
+                .dropped_record_count(),
+            1
+        );
+        let events = app
+            .world()
+            .resource::<Messages<AssetEvent<StandardMaterial>>>();
+        assert!(
+            events
+                .iter_current_update_messages()
+                .any(|event| event.is_added(material.id()))
+        );
+        assert_eq!(app.world().resource::<MaterialPasses>().0, 1);
+        app.world_mut().resource_mut::<TestMaterialRows>().0 = 1;
+        app.update();
+        assert_eq!(app.world().resource::<MaterialPasses>().0, 2);
+        assert_material_table_frame(&app, 1);
+        app.update();
+        assert_eq!(app.world().resource::<MaterialPasses>().0, 2);
     }
 
     #[test]

@@ -3034,6 +3034,8 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<TextBatchRouteCounts>().visits, 0);
 
+        assert_eq!(app.world().resource::<TextBatchRouteCounts>().runs, 1);
+
         app.world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
             .get_mut(&authored)
@@ -3047,6 +3049,10 @@ mod tests {
         );
         assert_eq!(retained_text_geometry(&app), retained);
         assert_eq!(text_material_user_count(&app, 0.73), 1);
+
+        assert_eq!(app.world().resource::<TextBatchRouteCounts>().runs, 1);
+        app.update();
+        assert_eq!(app.world().resource::<TextBatchRouteCounts>().runs, 0);
 
         app.world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
