@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::hash::Hash;
+use std::mem;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -26,6 +27,7 @@ use bevy::prelude::Assets;
 use bevy::prelude::Changed;
 use bevy::prelude::Commands;
 use bevy::prelude::Component;
+use bevy::prelude::DetectChangesMut;
 use bevy::prelude::Entity;
 use bevy::prelude::Handle;
 use bevy::prelude::IntoScheduleConfigs;
@@ -39,6 +41,7 @@ use bevy::prelude::ReflectResource;
 use bevy::prelude::Res;
 use bevy::prelude::ResMut;
 use bevy::prelude::Resource;
+use bevy::prelude::SystemCondition;
 use bevy::prelude::SystemSet;
 use bevy::prelude::TransformSystems;
 use bevy::prelude::Vec2;
@@ -47,6 +50,7 @@ use bevy::prelude::Vec4;
 use bevy::prelude::With;
 use bevy::prelude::debug;
 use bevy::prelude::default;
+use bevy::prelude::resource_exists;
 use bevy::prelude::warn;
 use bevy::render::Render;
 use bevy::render::RenderApp;
@@ -617,6 +621,15 @@ struct RetiredMaterialSlot {
     reusable_at_frame: u64,
 }
 
+/// Whether the frozen table still holds the values of the builder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RowChanges {
+    #[default]
+    None,
+    /// A row or a source assignment changed after the last freeze.
+    Pending,
+}
+
 /// Retained material-table builder shared by all producers.
 #[derive(Debug)]
 pub(super) struct FrameMaterialTableBuilder {
@@ -641,6 +654,9 @@ pub(super) struct FrameMaterialTableBuilder {
     frame:             u64,
     /// Whether the table has passed the frame's append window.
     frozen:            bool,
+    row_changes:       RowChanges,
+    /// Live sources in the `FramePublished` scope.
+    frame_published:   usize,
     /// Number of update attempts dropped because `row_limit` was reached.
     dropped_records:   u32,
     /// Sequential source key used only by raw-row unit tests.
@@ -660,6 +676,8 @@ impl Default for FrameMaterialTableBuilder {
             row_limit:                      INVALID_GPU_MATERIAL_SLOT - 1,
             frame:                          0,
             frozen:                         false,
+            row_changes:                    RowChanges::None,
+            frame_published:                0,
             dropped_records:                0,
             #[cfg(test)]
             test_append_index:              0,
@@ -699,7 +717,10 @@ impl FrameMaterialTableBuilder {
 
         if let Some(slot) = self.source_slots.get(&source).copied() {
             let entry = &mut self.entries[slot.as_u32().to_usize()];
-            entry.values = values;
+            if entry.values != values {
+                entry.values = values;
+                self.row_changes = RowChanges::Pending;
+            }
             entry.published_frame = self.frame;
             return FrameMaterialSlotAppend::Appended(slot);
         }
@@ -726,9 +747,28 @@ impl FrameMaterialTableBuilder {
             values,
             published_frame: self.frame,
         };
-        self.source_slots.insert(source, slot);
+        self.assign_source(source, slot);
         self.new_assignments.push((source, slot));
         FrameMaterialSlotAppend::Appended(slot)
+    }
+
+    fn assign_source(&mut self, source: MaterialSourceKey, slot: MaterialSlotId) {
+        self.source_slots.insert(source, slot);
+        if source.retention_scope() == MaterialRetentionScope::FramePublished {
+            self.frame_published += 1;
+        }
+        self.row_changes = RowChanges::Pending;
+    }
+
+    /// Removes one live source and empties its row.
+    fn release_source(&mut self, source: MaterialSourceKey, slot: MaterialSlotId) {
+        if self.source_slots.remove(&source).is_some()
+            && source.retention_scope() == MaterialRetentionScope::FramePublished
+        {
+            self.frame_published -= 1;
+        }
+        self.entries[slot.as_u32().to_usize()] = MaterialSlotEntry::default();
+        self.row_changes = RowChanges::Pending;
     }
 
     #[cfg(test)]
@@ -767,9 +807,8 @@ impl FrameMaterialTableBuilder {
 
     /// Rolls back new source assignments made after `checkpoint`.
     pub(super) fn rollback_assignments_after(&mut self, checkpoint: usize) {
-        for (source, slot) in self.new_assignments.drain(checkpoint..) {
-            self.source_slots.remove(&source);
-            self.entries[slot.as_u32().to_usize()] = MaterialSlotEntry::default();
+        for (source, slot) in self.new_assignments.split_off(checkpoint) {
+            self.release_source(source, slot);
             self.retired.push_back(RetiredMaterialSlot {
                 slot,
                 reusable_at_frame: self.frame,
@@ -778,19 +817,31 @@ impl FrameMaterialTableBuilder {
         self.trim_reusable_tail();
     }
 
-    /// Retires untouched sources and returns the extracted table payload.
-    #[must_use]
-    fn freeze(&mut self) -> FrameMaterialTable {
+    /// Retires untouched sources and writes all rows to `table` if one of them changed.
+    fn freeze_into(&mut self, table: &mut FrameMaterialTable) {
         assert!(
             !self.frozen,
             "FrameMaterialTableBuilder::freeze called more than once in one frame"
         );
         self.frozen = true;
         self.retire_unpublished_sources();
-        FrameMaterialTable {
-            rows:      self.entries.iter().map(|entry| entry.values).collect(),
-            live_rows: self.source_slots.len(),
+        if mem::take(&mut self.row_changes) == RowChanges::Pending {
+            table.rows.clear();
+            table
+                .rows
+                .extend(self.entries.iter().map(|entry| entry.values));
+            table.live_rows = self.source_slots.len();
         }
+    }
+
+    /// Freezes the builder into a new table that holds every row.
+    #[cfg(test)]
+    #[must_use]
+    fn freeze(&mut self) -> FrameMaterialTable {
+        self.row_changes = RowChanges::Pending;
+        let mut table = FrameMaterialTable::default();
+        self.freeze_into(&mut table);
+        table
     }
 
     /// Returns the rows needed if every rejected new source retries next frame.
@@ -814,6 +865,10 @@ impl FrameMaterialTableBuilder {
     }
 
     fn retire_unpublished_sources(&mut self) {
+        // `clear` always adds the `FramePublished` scope.
+        if self.refreshed_scopes.len() == 1 && self.frame_published == 0 {
+            return;
+        }
         let stale: Vec<_> = self
             .source_slots
             .iter()
@@ -825,8 +880,7 @@ impl FrameMaterialTableBuilder {
             })
             .collect();
         for (source, slot) in stale {
-            self.source_slots.remove(&source);
-            self.entries[slot.as_u32().to_usize()] = MaterialSlotEntry::default();
+            self.release_source(source, slot);
             self.retired.push_back(RetiredMaterialSlot {
                 slot,
                 reusable_at_frame: self.frame.saturating_add(MATERIAL_SLOT_RETIREMENT_FRAMES),
@@ -854,6 +908,7 @@ impl FrameMaterialTableBuilder {
             };
             self.retired.remove(retired_index);
             self.entries.pop();
+            self.row_changes = RowChanges::Pending;
         }
     }
 }
@@ -906,7 +961,7 @@ impl FrameMaterialTableBuild {
     }
 
     /// Freezes the append builder and publishes `FrameMaterialTable`.
-    fn freeze(&mut self) { self.table = self.builder.freeze(); }
+    fn freeze(&mut self) { self.builder.freeze_into(&mut self.table); }
 
     /// Returns the frozen frame table for extraction.
     #[must_use]
@@ -1291,6 +1346,9 @@ impl Plugin for MaterialTablePlugin {
                     encode_material_table_upload,
                     update_material_table_perf_stats,
                     warn_material_table_drops,
+                    retry_dropped_records.run_if(
+                        resource_exists::<Assets<StandardMaterial>>.and_then(records_were_dropped),
+                    ),
                 )
                     .chain()
                     .in_set(MaterialTableUpdatedToCurrent),
@@ -1564,6 +1622,17 @@ fn warn_material_table_drops(build: Res<FrameMaterialTableBuild>) {
     }
 }
 
+fn records_were_dropped(build: Res<FrameMaterialTableBuild>) -> bool {
+    build.dropped_record_count() > 0
+}
+
+/// Wakes every record producer in the next frame, because a row can become free.
+///
+/// A producer with sleeping records examines all of them when the materials changed.
+fn retry_dropped_records(mut standard_materials: ResMut<Assets<StandardMaterial>>) {
+    standard_materials.set_changed();
+}
+
 fn extract_frame_material_table(
     mut commands: Commands,
     build: Extract<Res<FrameMaterialTableBuild>>,
@@ -1754,6 +1823,7 @@ fn measure_material_table_scenario(
     let mut material_refresh_bucket = Duration::ZERO;
     let mut allocations = 0_u32;
     let mut observed_capacity = 0_usize;
+    let mut table = FrameMaterialTable::default();
 
     for frame in 0..(MATERIAL_TABLE_WARMUP_FRAMES + MATERIAL_TABLE_STRESS_FRAMES) {
         let churned_entries = entries.saturating_sub(entries * TOPOLOGY_CHURN_PERCENT / 100);
@@ -1770,7 +1840,7 @@ fn measure_material_table_scenario(
                 MaterialSlotValues::from(material),
             );
         }
-        let table = builder.freeze();
+        builder.freeze_into(&mut table);
         let elapsed = build_start.elapsed();
         if frame >= MATERIAL_TABLE_WARMUP_FRAMES {
             build_time += elapsed;
@@ -1790,7 +1860,7 @@ fn measure_material_table_scenario(
                 MaterialSlotValues::from(&animated),
             );
         }
-        let _ = builder.freeze();
+        builder.freeze_into(&mut table);
         if frame >= MATERIAL_TABLE_WARMUP_FRAMES {
             material_refresh_bucket += refresh_start.elapsed();
         }
@@ -2395,18 +2465,53 @@ mod tests {
 
         builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
         let slot = builder.upsert_values(source.into(), values);
-        let painted = builder.freeze();
+        let mut table = FrameMaterialTable::default();
+        builder.freeze_into(&mut table);
+        let painted = table.clone();
 
         builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
-        let sleeping = builder.freeze();
+        builder.freeze_into(&mut table);
+        let sleeping = table.clone();
         assert_eq!(slot, FrameMaterialSlotAppend::Appended(MaterialSlotId(0)));
         assert_eq!(sleeping.live_row_count(), painted.live_row_count());
         assert_eq!(sleeping.rows(), painted.rows());
 
         builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
         builder.refresh_sdf_panel(panel);
-        let retired = builder.freeze();
-        assert_eq!(retired.live_row_count(), 0);
+        builder.freeze_into(&mut table);
+        assert_eq!(table.live_row_count(), 0);
+    }
+
+    #[test]
+    fn a_frame_without_a_new_value_keeps_the_frozen_rows() {
+        let mut builder = FrameMaterialTableBuilder::default();
+        let source = MaterialSourceKey::TestSdf(1);
+        let first = MaterialSlotValues::from(&material_with_values(1));
+        let second = MaterialSlotValues::from(&material_with_values(2));
+        let third = MaterialSlotValues::from(&material_with_values(3));
+        let mut table = FrameMaterialTable::default();
+
+        builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
+        let _ = builder.upsert_values(source, first);
+        builder.freeze_into(&mut table);
+        assert_eq!(table.rows(), &[first]);
+
+        // The builder does not hold this row, so a new copy of the rows would remove it.
+        table.rows = vec![second];
+        builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
+        let _ = builder.upsert_values(source, first);
+        builder.freeze_into(&mut table);
+        assert_eq!(table.rows(), &[second]);
+
+        builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
+        let _ = builder.upsert_values(source, third);
+        builder.freeze_into(&mut table);
+        assert_eq!(table.rows(), &[third]);
+
+        builder.clear(INVALID_GPU_MATERIAL_SLOT - 1);
+        builder.freeze_into(&mut table);
+        assert_eq!(table.live_row_count(), 0);
+        assert_eq!(table.rows(), &[MaterialSlotValues::default()]);
     }
 
     #[test]

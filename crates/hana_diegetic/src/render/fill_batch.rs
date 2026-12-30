@@ -1756,17 +1756,21 @@ impl SdfRunCompatibility {
     }
 }
 
-type ChangedSdfPanelInput = Or<(
-    Changed<DiegeticPanel>,
-    Changed<Transform>,
-    Changed<RenderLayers>,
-    Changed<Resolved<Lighting>>,
-    (With<DiegeticPanel>, Changed<Resolved<Brightness>>),
-    Changed<Resolved<Sidedness>>,
-    Changed<Resolved<ShadowCasting>>,
-    Changed<TooltipDepthPriority>,
-    Changed<TooltipPaintInsideBorder>,
-)>;
+/// `teardown_panel_role` reports a removed panel through `ResolvedSdfSurfaceRegistry`.
+type ChangedSdfPanelInput = (
+    With<DiegeticPanel>,
+    Or<(
+        Changed<DiegeticPanel>,
+        Changed<Transform>,
+        Changed<RenderLayers>,
+        Changed<Resolved<Lighting>>,
+        Changed<Resolved<Brightness>>,
+        Changed<Resolved<Sidedness>>,
+        Changed<Resolved<ShadowCasting>>,
+        Changed<TooltipDepthPriority>,
+        Changed<TooltipPaintInsideBorder>,
+    )>,
+);
 
 #[cfg(test)]
 #[derive(Debug, Default, Eq, PartialEq, Resource)]
