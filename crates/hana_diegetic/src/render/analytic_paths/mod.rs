@@ -15,6 +15,7 @@ mod packing;
 
 pub use after_oit_resolve::PostOitResolveText3d;
 use after_oit_resolve::PostOitResolveTextPlugin;
+pub(super) use atlas::AtlasPatchResult;
 pub(crate) use atlas::AtlasPublication;
 pub(crate) use atlas::AtlasState;
 pub(crate) use atlas::PathAtlas;

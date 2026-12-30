@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 
 use bevy::prelude::Assets;
 use bevy::render::storage::ShaderBuffer;
 use hana_kana::ToU32;
+use hana_kana::ToUsize;
 
 use super::BandRecord;
 use super::CurveRecord;
@@ -14,27 +16,35 @@ use super::PathAtlasHandles;
 use super::PathOutline;
 use super::packing;
 use super::packing::BandLayout;
+use super::packing::PackedPath;
+use crate::render::Dirty;
+use crate::render::material_table;
+use crate::render::material_table::RetainedBatchBufferUploads;
 
 /// Compact atlas keyed by caller-owned stable path identities.
 #[derive(Debug)]
 pub(crate) struct PathAtlas<K> {
-    indices:      HashMap<K, u32>,
-    curves:       Vec<CurveRecord>,
-    bands:        Vec<BandRecord>,
-    path_records: Vec<PackedPathRecord>,
-    revision:     u32,
-    publication:  AtlasState,
+    slots:                              HashMap<K, PathSlot>,
+    #[cfg(test)]
+    pub(in crate::render) paths_packed: usize,
+    curves:                             Vec<CurveRecord>,
+    bands:                              Vec<BandRecord>,
+    path_records:                       Vec<PackedPathRecord>,
+    revision:                           u32,
+    publication:                        AtlasState,
 }
 
 impl<K> Default for PathAtlas<K> {
     fn default() -> Self {
         Self {
-            indices:      HashMap::new(),
-            curves:       Vec::new(),
-            bands:        Vec::new(),
-            path_records: Vec::new(),
-            revision:     0,
-            publication:  AtlasState::Unpublished,
+            slots:                     HashMap::new(),
+            #[cfg(test)]
+            paths_packed:              0,
+            curves:                    Vec::new(),
+            bands:                     Vec::new(),
+            path_records:              Vec::new(),
+            revision:                  0,
+            publication:               AtlasState::Unpublished,
         }
     }
 }
@@ -49,59 +59,31 @@ where
     where
         I: IntoIterator<Item = (K, PathOutline)>,
     {
-        self.indices.clear();
+        self.slots.clear();
         self.curves.clear();
         self.bands.clear();
         self.path_records.clear();
 
         for (key, path) in paths {
-            // Rebase each path to a unit-scale frame before packing. At
-            // REFERENCE-scale coordinates (~1e6 design units) the shader's
-            // field normal loses its direction to float32 cancellation and
-            // grazing lines wave; coverage is scale-invariant, so the only
-            // change is restored precision.
-            let (path, scale) = path.normalized();
-            let minimum_feature_size = path.minimum_feature_size();
-            // Straight-edge convex line marks (minimum_feature_size > 0, every contour
-            // linear) pack as half-plane polygons: each contour's coverage is
-            // the product of its edges' band ramps, with no radial point field
-            // to bulge a grazing-corner wing. A curved contour (a Circle cap's
-            // ellipse arcs) keeps the single-band curve-distance scan; a tight
-            // line path packs into one band so every fragment scans every curve
-            // once (a multi-band layout misses the nearest curve at grazing).
-            let packed = if minimum_feature_size > 0.0 && packing::path_is_straight_polygon(&path) {
-                packing::build_packed_polygons(path)
-            } else {
-                let layout = if minimum_feature_size > 0.0 {
-                    BandLayout::uniform(1)
-                } else {
-                    BandLayout::for_extents(
-                        path.bounds,
-                        target_band_extent / scale,
-                        path.curve_count(),
-                    )
-                };
-                packing::build_packed_path_with_layout(path, layout)
-            };
-            let record_index = self.path_records.len().to_u32();
-            let curve_start = self.curves.len().to_u32();
-            let band_start = self.bands.len().to_u32();
-
+            let curves = self.curves.len();
+            let bands = self.bands.len();
+            #[cfg(test)]
+            {
+                self.paths_packed += 1;
+            }
+            let (packed, record) = pack(path, target_band_extent, bands.to_u32());
+            let index = self.path_records.len().to_u32();
             self.curves.extend_from_slice(packed.curves());
-            self.bands
-                .extend(packed.bands().iter().map(|band| BandRecord {
-                    start: band.start + curve_start,
-                    ..*band
-                }));
-            self.path_records.push(PackedPathRecord::new(
-                packed.bounds(),
-                band_start,
-                packed.horizontal_band_count(),
-                band_start + packed.horizontal_band_count(),
-                packed.vertical_band_count(),
-                minimum_feature_size,
-            ));
-            self.indices.insert(key, record_index);
+            self.bands.extend(rebased_bands(&packed, curves.to_u32()));
+            self.path_records.push(record);
+            self.slots.insert(
+                key,
+                PathSlot {
+                    index,
+                    curves: curves..self.curves.len(),
+                    bands: bands..self.bands.len(),
+                },
+            );
         }
 
         self.revision = self.revision.wrapping_add(1);
@@ -110,9 +92,81 @@ where
         }
     }
 
+    /// Stage whole buffers only after all paths fit. The caller must rebuild on failure.
+    pub(in crate::render) fn try_patch(
+        &mut self,
+        paths: impl IntoIterator<Item = (K, PathOutline)>,
+        target_band_extent: f32,
+        uploads: &mut RetainedBatchBufferUploads,
+    ) -> AtlasPatchResult {
+        if !self.upload_is_current() {
+            return AtlasPatchResult::RebuildRequired;
+        }
+        let mut changed = ChangedAtlasTables::default();
+        for (key, path) in paths {
+            let Some(slot) = self.slots.get(&key) else {
+                return AtlasPatchResult::RebuildRequired;
+            };
+            let index = slot.index.to_usize();
+            let curves = slot.curves.clone();
+            let bands = slot.bands.clone();
+            #[cfg(test)]
+            {
+                self.paths_packed += 1;
+            }
+            let (packed, record) = pack(path, target_band_extent, bands.start.to_u32());
+            if packed.curves().len() != curves.len() || packed.bands().len() != bands.len() {
+                return AtlasPatchResult::RebuildRequired;
+            }
+            for (dest, band) in self.bands[bands]
+                .iter_mut()
+                .zip(rebased_bands(&packed, curves.start.to_u32()))
+            {
+                replace_changed(std::slice::from_mut(dest), &[band], &mut changed.bands);
+            }
+            replace_changed(
+                &mut self.curves[curves],
+                packed.curves(),
+                &mut changed.curves,
+            );
+            replace_changed(
+                &mut self.path_records[index..=index],
+                &[record],
+                &mut changed.records,
+            );
+        }
+        let AtlasState::Published { handles, .. } = &self.publication else {
+            return AtlasPatchResult::RebuildRequired;
+        };
+        for (dirty, handle, bytes) in [
+            (
+                changed.curves,
+                &handles.curves,
+                bytemuck::cast_slice::<_, u8>(&self.curves),
+            ),
+            (
+                changed.bands,
+                &handles.bands,
+                bytemuck::cast_slice::<_, u8>(&self.bands),
+            ),
+            (
+                changed.records,
+                &handles.path_records,
+                bytemuck::cast_slice::<_, u8>(&self.path_records),
+            ),
+        ] {
+            if dirty.is_set() {
+                material_table::stage_retained_batch_buffer_upload(uploads, handle, bytes.to_vec());
+            }
+        }
+        AtlasPatchResult::Patched
+    }
+
     /// Atlas slot for `key`, if the last rebuild included it.
     #[must_use]
-    pub(crate) fn index(&self, key: &K) -> Option<u32> { self.indices.get(key).copied() }
+    pub(crate) fn index(&self, key: &K) -> Option<u32> {
+        self.slots.get(key).map(|slot| slot.index)
+    }
 
     /// Whether the current path indices have matching GPU buffers.
     #[must_use]
@@ -145,6 +199,74 @@ where
         };
         AtlasPublication::Replaced(handles)
     }
+}
+
+pub(in crate::render) enum AtlasPatchResult {
+    Patched,
+    RebuildRequired,
+}
+
+#[derive(Debug)]
+struct PathSlot {
+    index:  u32,
+    curves: Range<usize>,
+    bands:  Range<usize>,
+}
+
+#[derive(Default)]
+struct ChangedAtlasTables {
+    curves:  Dirty,
+    bands:   Dirty,
+    records: Dirty,
+}
+
+fn replace_changed<T: bytemuck::Pod>(dest: &mut [T], source: &[T], dirty: &mut Dirty) {
+    if bytemuck::cast_slice::<_, u8>(dest) != bytemuck::cast_slice::<_, u8>(source) {
+        dest.copy_from_slice(source);
+        dirty.mark();
+    }
+}
+
+fn rebased_bands(path: &PackedPath, start: u32) -> impl Iterator<Item = BandRecord> {
+    path.bands().iter().map(move |band| BandRecord {
+        start: band.start + start,
+        ..*band
+    })
+}
+
+fn pack(
+    path: PathOutline,
+    target_band_extent: f32,
+    band_start: u32,
+) -> (PackedPath, PackedPathRecord) {
+    // At about 1e6 design units, float32 cancellation changes the direction of the
+    // shader's field normal. Lines then appear wavy at grazing angles. Coverage
+    // does not depend on scale, so unit coordinates restore precision without changing it.
+    let (path, scale) = path.normalized();
+    let minimum_feature_size = path.minimum_feature_size();
+    // For convex marks with straight edges, multiply the edge band ramps of each
+    // half-plane polygon. This avoids radial field bulges at grazing corners.
+    // Curved marks such as elliptical cap arcs use one band. Each fragment checks
+    // each curve once. Multiple bands can miss the nearest curve at grazing angles.
+    let packed = if minimum_feature_size > 0.0 && packing::path_is_straight_polygon(&path) {
+        packing::build_packed_polygons(path)
+    } else {
+        let layout = if minimum_feature_size > 0.0 {
+            BandLayout::uniform(1)
+        } else {
+            BandLayout::for_extents(path.bounds, target_band_extent / scale, path.curve_count())
+        };
+        packing::build_packed_path_with_layout(path, layout)
+    };
+    let record = PackedPathRecord::new(
+        packed.bounds(),
+        band_start,
+        packed.horizontal_band_count(),
+        band_start + packed.horizontal_band_count(),
+        packed.vertical_band_count(),
+        minimum_feature_size,
+    );
+    (packed, record)
 }
 
 /// Result of publishing all three atlas tables as one drawing revision.

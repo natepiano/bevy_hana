@@ -302,15 +302,14 @@ impl DroppedSdfSurfaces<LifetimeTotal> {
 pub struct MaterialTablePerfStats {
     /// Current-frame `MaterialSlotValues` rows appended by render producers.
     pub rows:         LiveCount,
-    /// Bytes represented by the current-frame live material rows.
+    /// Bytes this frame sends for the padded table. An unchanged table sends zero bytes.
     pub upload_bytes: LiveCount,
     /// Row capacity of the shared material-table storage buffer.
     pub capacity:     LiveCount,
-    /// Microseconds spent cloning the row Vec into the frozen frame table.
+    /// Microseconds to freeze the table. This includes slot retirement.
+    /// The builder copies rows only when they change.
     pub freeze_us:    u64,
-    /// Microseconds spent padding the rows to capacity and writing them into
-    /// the storage buffer. Paid every frame regardless of whether any material
-    /// changed; a durable slot table would skip this on a no-change frame.
+    /// Microseconds to pad and encode the table. Frames without an upload report zero.
     pub upload_us:    u64,
     /// Buffer reallocations from capacity grow and shrink events, since startup.
     pub allocations:  LifetimeTotal,

@@ -1235,7 +1235,7 @@ fn batch_stats_rows(values: &BatchStatsValues) -> Vec<StatsPanelRow> {
             .detail("panel chrome records across all SDF batches"),
         StatsPanelRow::new("material rows", values.material_rows.to_string()).details([
             "MaterialSlotValues rows for SDF, text, and panel lines".to_string(),
-            format!("live row bytes: {}", values.material_bytes),
+            format!("upload bytes this frame: {}", values.material_bytes),
         ]),
         StatsPanelRow::new("material capacity", values.material_capacity.to_string())
             .detail("shared material-table row capacity"),

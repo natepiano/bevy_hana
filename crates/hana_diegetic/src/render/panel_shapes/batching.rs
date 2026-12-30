@@ -88,7 +88,6 @@ use crate::render;
 use crate::render::AncestorVisibility;
 use crate::render::AntiAlias;
 use crate::render::BatchRenderLayers;
-use crate::render::Dirty;
 use crate::render::GeometryDirty;
 use crate::render::HairlineFade;
 use crate::render::HairlineWidth;
@@ -106,6 +105,7 @@ use crate::render::RenderMode;
 use crate::render::TextFitMode;
 use crate::render::VisualShadow;
 use crate::render::analytic_paths;
+use crate::render::analytic_paths::AtlasPatchResult;
 use crate::render::analytic_paths::AtlasPublication;
 use crate::render::analytic_paths::PathAtlasHandles;
 use crate::render::ancestor_visibility::BatchVisibilityChanges;
@@ -335,52 +335,43 @@ impl ShapeBatch {
         self.records.iter().position(|record| record.key == key)
     }
 
-    fn refresh_record(&mut self, incoming: ShapeBatchRecord) {
+    fn refresh_record(&mut self, incoming: ShapeBatchRecord) -> OutlineChange {
         let Some(index) = self.position_of(incoming.key) else {
             self.push_record(incoming);
-            return;
+            return OutlineChange::Added;
         };
-        let mut refresh_first_draw_order_index = false;
+        let record = &mut self.records[index];
+        let change = if record.outline == incoming.outline {
+            OutlineChange::Current
+        } else {
+            record.outline = incoming.outline;
+            OutlineChange::Changed(record.outline.clone())
+        };
+        if !matches!(change, OutlineChange::Current)
+            || !path_quad_geometry_eq(&record.instance, &incoming.instance)
         {
-            let record = &mut self.records[index];
-            if record.outline != incoming.outline
-                || !path_quad_geometry_eq(&record.instance, &incoming.instance)
-            {
-                record.draw_order_index = incoming.draw_order_index;
-                record.outline = incoming.outline;
-                let packed_path_index = record.instance.packed_path_index;
-                record.instance = PathQuadRecord {
-                    packed_path_index,
-                    ..incoming.instance
-                };
-                record.run = incoming.run;
-                self.material_dirty.mark();
-                self.placement_dirty.mark();
-                self.geometry_dirty.mark();
-                refresh_first_draw_order_index = true;
-            } else {
-                if record.draw_order_index != incoming.draw_order_index {
-                    record.draw_order_index = incoming.draw_order_index;
-                    refresh_first_draw_order_index = true;
-                }
-                if path_render_record_placement_eq(&record.run, &incoming.run) {
-                    if record.run.material != incoming.run.material
-                        || record.run.brightness.to_bits() != incoming.run.brightness.to_bits()
-                    {
-                        record.run.material = incoming.run.material;
-                        record.run.brightness = incoming.run.brightness;
-                        self.material_dirty.mark();
-                    }
-                } else {
-                    record.run = incoming.run;
-                    self.material_dirty.mark();
-                    self.placement_dirty.mark();
-                }
-            }
+            record.instance = PathQuadRecord {
+                packed_path_index: record.instance.packed_path_index,
+                ..incoming.instance
+            };
+            self.geometry_dirty.mark();
         }
-        if refresh_first_draw_order_index {
+        if !path_render_record_placement_eq(&record.run, &incoming.run) {
+            record.run = incoming.run;
+            self.material_dirty.mark();
+            self.placement_dirty.mark();
+        } else if record.run.material != incoming.run.material
+            || record.run.brightness.to_bits() != incoming.run.brightness.to_bits()
+        {
+            record.run.material = incoming.run.material;
+            record.run.brightness = incoming.run.brightness;
+            self.material_dirty.mark();
+        }
+        if record.draw_order_index != incoming.draw_order_index {
+            record.draw_order_index = incoming.draw_order_index;
             self.refresh_first_draw_order_index();
         }
+        change
     }
 
     const fn render_records_are_dirty(&self) -> bool {
@@ -468,6 +459,36 @@ fn path_render_record_placement_eq(left: &PathRenderRecord, right: &PathRenderRe
         && left.aa_flags == right.aa_flags
 }
 
+enum OutlineChange {
+    Current,
+    Changed(Arc<PathOutline>),
+    Added,
+}
+
+#[derive(Debug, Default)]
+enum LineAtlasChanges {
+    #[default]
+    Current,
+    Outlines(HashMap<PanelShapeRenderKey, Arc<PathOutline>>),
+    Rebuild,
+}
+
+impl LineAtlasChanges {
+    fn record(&mut self, member: ShapeBatchMember, change: OutlineChange) {
+        match change {
+            OutlineChange::Added => *self = Self::Rebuild,
+            OutlineChange::Changed(path) if member.face == LineFace::Front => match self {
+                Self::Current => *self = Self::Outlines(HashMap::from([(member.source, path)])),
+                Self::Outlines(paths) => {
+                    paths.insert(member.source, path);
+                },
+                Self::Rebuild => {},
+            },
+            OutlineChange::Current | OutlineChange::Changed(_) => {},
+        }
+    }
+}
+
 /// Routes panel-line primitives into compatible cross-panel batches.
 #[derive(Debug, Default, Resource)]
 pub(super) struct ShapeBatchStore {
@@ -475,7 +496,7 @@ pub(super) struct ShapeBatchStore {
     /// Panel-scoped retain bookkeeping only. Batch keys live in `store`.
     panel_members: HashMap<Entity, Vec<ShapeBatchMember>>,
     atlas:         PathAtlas<PanelShapeRenderKey>,
-    atlas_dirty:   Dirty,
+    atlas_changes: LineAtlasChanges,
 }
 
 impl ShapeBatchStore {
@@ -495,105 +516,68 @@ impl ShapeBatchStore {
     }
 
     fn upsert_panel(&mut self, panel: Entity, records: Vec<(ShapeBatchKey, ShapeBatchRecord)>) {
-        if self.try_refresh_panel(panel, &records) {
-            return;
-        }
-        let incoming_members: Vec<ShapeBatchMember> =
-            records.iter().map(|(_, record)| record.key).collect();
-        let stale_members: Vec<ShapeBatchMember> =
-            self.panel_members
-                .get(&panel)
-                .map_or_else(Vec::new, |members| {
-                    members
-                        .iter()
-                        .copied()
-                        .filter(|member| !incoming_members.contains(member))
-                        .collect()
-                });
-        let mut atlas_update = Dirty::No;
-        if !stale_members.is_empty() {
-            atlas_update.mark();
-        }
-        for member in stale_members {
-            self.store.remove(member);
+        let existing = self.panel_members.get(&panel);
+        if !existing.is_some_and(|members| {
+            members
+                .iter()
+                .copied()
+                .eq(records.iter().map(|(_, record)| record.key))
+        }) {
+            let incoming: Vec<_> = records.iter().map(|(_, record)| record.key).collect();
+            if let Some(members) = existing {
+                for &member in members {
+                    if !incoming.contains(&member) {
+                        self.store.remove(member);
+                        self.atlas_changes = LineAtlasChanges::Rebuild;
+                    }
+                }
+            }
+            if incoming.is_empty() {
+                self.panel_members.remove(&panel);
+            } else {
+                self.panel_members.insert(panel, incoming);
+            }
         }
         for (key, record) in records {
-            let record_key = record.key;
-            let current_key = self.store.key_for(record_key).cloned();
-            if current_key.as_ref() != Some(&key) {
-                atlas_update.mark();
-            }
-            let was_geometry_dirty = self
-                .store
-                .get(&key)
-                .is_some_and(ShapeBatch::path_quads_are_dirty);
-            self.store.upsert(key.clone(), record_key, record);
-            if self
-                .store
-                .get(&key)
-                .is_some_and(ShapeBatch::path_quads_are_dirty)
-                && !was_geometry_dirty
+            let member = record.key;
+            if self.store.key_for(member) == Some(&key)
+                && let Some(batch) = self.store.get_mut(&key)
             {
-                atlas_update.mark();
+                self.atlas_changes
+                    .record(member, batch.refresh_record(record));
+            } else {
+                self.atlas_changes = LineAtlasChanges::Rebuild;
+                self.store.upsert(key, member, record);
             }
         }
-        if incoming_members.is_empty() {
-            self.panel_members.remove(&panel);
-        } else {
-            self.panel_members.insert(panel, incoming_members);
-        }
-        if atlas_update.is_set() {
-            self.atlas_dirty.mark();
-        }
-    }
-
-    fn try_refresh_panel(
-        &mut self,
-        panel: Entity,
-        records: &[(ShapeBatchKey, ShapeBatchRecord)],
-    ) -> bool {
-        let Some(existing) = self.panel_members.get(&panel) else {
-            return false;
-        };
-        if existing.len() != records.len() {
-            return false;
-        }
-        if existing
-            .iter()
-            .zip(records)
-            .any(|(old_record_key, (new_key, new_record))| {
-                self.store.key_for(*old_record_key) != Some(new_key)
-                    || *old_record_key != new_record.key
-            })
-        {
-            return false;
-        }
-        for (key, record) in records.iter().cloned() {
-            let Some(batch) = self.store.get_mut(&key) else {
-                return false;
-            };
-            let was_geometry_dirty = batch.path_quads_are_dirty();
-            batch.refresh_record(record);
-            if batch.path_quads_are_dirty() && !was_geometry_dirty {
-                self.atlas_dirty.mark();
-            }
-        }
-        true
     }
 
     fn remove_panel(&mut self, panel: Entity) {
         let Some(records) = self.panel_members.remove(&panel) else {
             return;
         };
-        self.atlas_dirty.mark();
+        self.atlas_changes = LineAtlasChanges::Rebuild;
         for record_key in records {
             self.store.remove(record_key);
         }
     }
 
-    fn rebuild_path_atlas_if_dirty(&mut self) {
-        if !self.atlas_dirty.is_set() {
-            return;
+    fn update_path_atlas(&mut self, uploads: &mut RetainedBatchBufferUploads) {
+        match std::mem::take(&mut self.atlas_changes) {
+            LineAtlasChanges::Current => return,
+            LineAtlasChanges::Outlines(paths) => {
+                let paths = paths
+                    .into_iter()
+                    .map(|(key, path)| (key, path.as_ref().clone()));
+                match self
+                    .atlas
+                    .try_patch(paths, PANEL_LINE_BAND_TARGET_DESIGN_UNITS, uploads)
+                {
+                    AtlasPatchResult::Patched => return,
+                    AtlasPatchResult::RebuildRequired => {},
+                }
+            },
+            LineAtlasChanges::Rebuild => {},
         }
         let paths: Vec<(PanelShapeRenderKey, PathOutline)> = self
             .store
@@ -616,7 +600,6 @@ impl ShapeBatchStore {
             }
             batch.geometry_dirty.mark();
         }
-        self.atlas_dirty.clear();
     }
 
     fn commit_path_atlas(
@@ -680,8 +663,10 @@ pub(super) type ChangedPanelLineInput = Or<(
 #[cfg(test)]
 #[derive(Debug, Default, Eq, PartialEq, Resource)]
 pub(super) struct PanelLineBatchRouteCounts {
-    runs:   usize,
-    visits: usize,
+    runs:             usize,
+    visits:           usize,
+    paths_packed:     usize,
+    geometry_uploads: usize,
 }
 
 #[cfg(test)]
@@ -814,12 +799,25 @@ pub(super) struct PanelShapeMaterialAssets<'w> {
 pub(super) struct PanelLineBatchOutputs<'w, 's> {
     material_table:  ResMut<'w, FrameMaterialTableBuild>,
     store:           ResMut<'w, ShapeBatchStore>,
+    staged_uploads:  ResMut<'w, RetainedBatchBufferUploads>,
     meshes:          ResMut<'w, Assets<Mesh>>,
     materials:       ResMut<'w, Assets<PathExtendedMaterial>>,
     storage_buffers: ResMut<'w, Assets<ShaderBuffer>>,
     commands:        Commands<'w, 's>,
     #[cfg(test)]
     counts:          Option<ResMut<'w, PanelLineBatchRouteCounts>>,
+}
+
+impl PanelLineBatchOutputs<'_, '_> {
+    fn update_path_atlas(&mut self) -> AtlasPublication {
+        self.store.update_path_atlas(&mut self.staged_uploads);
+        #[cfg(test)]
+        if let Some(counts) = self.counts.as_deref_mut() {
+            counts.paths_packed += std::mem::take(&mut self.store.atlas.paths_packed);
+        }
+        self.store
+            .commit_path_atlas(&mut self.storage_buffers, &mut self.materials)
+    }
 }
 
 struct ShapePrimitiveSource<'a> {
@@ -1168,10 +1166,7 @@ pub(super) fn reconcile_panel_line_batches(
         );
     }
 
-    outputs.store.rebuild_path_atlas_if_dirty();
-    let publication = outputs
-        .store
-        .commit_path_atlas(&mut outputs.storage_buffers, &mut outputs.materials);
+    let publication = outputs.update_path_atlas();
     reconcile_batch_entities(
         &publication,
         *defaults.anti_alias,
@@ -1879,6 +1874,7 @@ pub(super) fn commit_panel_line_batch_buffers(
     mut store: ResMut<ShapeBatchStore>,
     mut staged_uploads: ResMut<RetainedBatchBufferUploads>,
     mut perf: ResMut<DiegeticPerfStats>,
+    #[cfg(test)] mut counts: Option<ResMut<PanelLineBatchRouteCounts>>,
 ) {
     let mut batches = 0_usize;
     let mut records = 0_usize;
@@ -1926,6 +1922,10 @@ pub(super) fn commit_panel_line_batch_buffers(
             continue;
         };
         if let Some(instances) = instances {
+            #[cfg(test)]
+            if let Some(counts) = counts.as_deref_mut() {
+                counts.geometry_uploads += 1;
+            }
             let handle = gpu.instances.clone();
             material_table::stage_retained_batch_buffer_upload(
                 &mut staged_uploads,
@@ -2063,11 +2063,12 @@ fn refresh_batch_material_depth_biases(
         let Some(gpu) = batch.allocation.resources() else {
             continue;
         };
-        let Some(mut material) = materials.get_mut(&gpu.material) else {
-            continue;
-        };
         let depth_bias = key.path.z_index_rank.screen_panel_shape_depth_bias().get();
-        if material.base.depth_bias.to_bits() != depth_bias.to_bits() {
+        if materials
+            .get(&gpu.material)
+            .is_some_and(|material| material.base.depth_bias.to_bits() != depth_bias.to_bits())
+            && let Some(mut material) = materials.get_mut(&gpu.material)
+        {
             material.base.depth_bias = depth_bias;
         }
     }
@@ -2079,9 +2080,12 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
     use std::sync::Arc;
 
+    use bevy::asset::Asset;
+    use bevy::asset::AssetEvent;
     use bevy::asset::AssetPlugin;
     use bevy::color::Color;
     use bevy::ecs::entity_disabling::Disabled;
+    use bevy::ecs::message::Messages;
     use bevy::image::Image;
     use bevy::math::Vec4;
     use bevy::picking::hover::PickingInteraction;
@@ -2134,6 +2138,8 @@ mod tests {
     use crate::render::display_compensation::DisplayCompensationTextures;
     use crate::render::draw_order::DrawZIndexRank;
     use crate::render::material::PanelDisplayTarget;
+    use crate::render::material_table::BatchAssetWrites;
+    use crate::render::material_table::BatchResourcesReady;
     use crate::render::material_table::MaterialSlotValues;
     use crate::render::material_table::MaterialTableAppendReady;
     use crate::render::material_table::MaterialTablePlugin;
@@ -2191,7 +2197,8 @@ mod tests {
                     reset_panel_line_batch_route_counts.before(reconcile_panel_line_batches),
                     reconcile_panel_line_batches
                         .run_if(panel_line_batch_inputs_changed)
-                        .after(MaterialTableAppendReady),
+                        .after(MaterialTableAppendReady)
+                        .in_set(BatchAssetWrites),
                 ),
             );
         render::seed_default_material_cascades(&mut app);
@@ -2317,6 +2324,217 @@ mod tests {
             &PanelLineBatchRouteCounts::default()
         );
         Ok(())
+    }
+
+    fn clear_asset_events<A: Asset>(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<A>>>()
+            .clear();
+    }
+
+    fn asset_writes<A: Asset>(app: &App) -> usize {
+        app.world()
+            .resource::<Messages<AssetEvent<A>>>()
+            .iter_current_update_messages()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AssetEvent::Added { .. } | AssetEvent::Modified { .. }
+                )
+            })
+            .count()
+    }
+
+    fn assert_line_tables_match_rebuild(app: &App, expected_paths: usize) -> PathAtlasHandles {
+        let store = app.world().resource::<ShapeBatchStore>();
+        let materials = app.world().resource::<Assets<PathExtendedMaterial>>();
+        let assets = app.world().resource::<Assets<ShaderBuffer>>();
+        let uploads = app.world().resource::<RetainedBatchBufferUploads>();
+        let mut records: Vec<_> = store
+            .batches()
+            .flat_map(|(_, batch)| &batch.records)
+            .collect();
+        assert_eq!(records.len(), expected_paths);
+        records.sort_by_key(|record| record.instance.packed_path_index);
+        let mut fresh = PathAtlas::default();
+        fresh.rebuild(
+            records.iter().enumerate().map(|(index, record)| {
+                assert_eq!(record.instance.packed_path_index, index.to_u32());
+                (record.key.source, record.outline.as_ref().clone())
+            }),
+            PANEL_LINE_BAND_TARGET_DESIGN_UNITS,
+        );
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let AtlasPublication::Replaced(expected) = fresh.upload(&mut buffers) else {
+            panic!("the reference atlas needs buffers");
+        };
+        let mut bindings = store.batches().map(|(_, batch)| {
+            let Some(gpu) = batch.allocation.resources() else {
+                panic!("a line batch needs buffers");
+            };
+            materials
+                .get(&gpu.material)
+                .unwrap_or_else(|| panic!("missing material"))
+                .extension
+                .atlas_handles()
+        });
+        let actual = bindings
+            .next()
+            .unwrap_or_else(|| panic!("missing line batch"));
+        for binding in bindings {
+            assert_eq!(binding.curves, actual.curves);
+            assert_eq!(binding.bands, actual.bands);
+            assert_eq!(binding.path_records, actual.path_records);
+        }
+        for (handle, reference) in [
+            (&actual.curves, &expected.curves),
+            (&actual.bands, &expected.bands),
+            (&actual.path_records, &expected.path_records),
+        ] {
+            let bytes = uploads
+                .data(handle)
+                .or_else(|| assets.get(handle)?.cast_slice::<u8>());
+            assert_eq!(
+                bytes,
+                buffers
+                    .get(reference)
+                    .and_then(ShaderBuffer::cast_slice::<u8>)
+            );
+            assert!(bytes.is_some());
+        }
+        actual
+    }
+
+    type LineBinding = (
+        u32,
+        Handle<PathExtendedMaterial>,
+        Handle<ShaderBuffer>,
+        Handle<ShaderBuffer>,
+    );
+
+    fn line_bindings(app: &App) -> HashMap<ShapeBatchMember, LineBinding> {
+        app.world()
+            .resource::<ShapeBatchStore>()
+            .batches()
+            .flat_map(|(_, batch)| {
+                let Some(gpu) = batch.allocation.resources() else {
+                    panic!("missing batch allocation");
+                };
+                batch.records.iter().map(move |record| {
+                    (
+                        record.key,
+                        (
+                            record.instance.packed_path_index,
+                            gpu.material.clone(),
+                            gpu.instances.clone(),
+                            gpu.run_table.clone(),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn update_line_panel(app: &mut App, panel: Entity, tree: LayoutTree) {
+        clear_asset_events::<PathExtendedMaterial>(app);
+        clear_asset_events::<ShaderBuffer>(app);
+        assert!(app.world_mut().commands().set_tree(panel, tree).is_ok());
+        app.world_mut().flush();
+        app.update();
+    }
+
+    fn material_upload_bytes(app: &App) -> usize {
+        app.world()
+            .resource::<DiegeticPerfStats>()
+            .material_table
+            .upload_bytes
+            .get()
+    }
+
+    #[test]
+    fn moving_one_line_packs_one_path_until_its_size_or_membership_changes() {
+        let mut app = line_batch_app();
+        app.add_systems(
+            PostUpdate,
+            commit_panel_line_batch_buffers
+                .after(reconcile_panel_line_batches)
+                .in_set(BatchResourcesReady),
+        );
+        for level in 1..30 {
+            spawn_line_panel(&mut app, level);
+        }
+        let panel = DiegeticPanel::world()
+            .size(Mm(100.0), Mm(60.0))
+            .with_tree(one_line_tree(horizontal_line()))
+            .build()
+            .unwrap_or_else(|error| panic!("line panel should build {error:?}"));
+        let moving = app.world_mut().spawn(panel).id();
+        settle(&mut app);
+        let initial = line_bindings(&app);
+        assert_eq!(initial.len(), 30);
+        let atlas = assert_line_tables_match_rebuild(&app, 30);
+        update_line_panel(&mut app, moving, one_line_tree(horizontal_line()));
+        assert_eq!(asset_writes::<PathExtendedMaterial>(&app), 0);
+        assert_eq!(asset_writes::<ShaderBuffer>(&app), 0);
+        let counts = app.world().resource::<PanelLineBatchRouteCounts>();
+        assert_eq!(counts.paths_packed, 0);
+        assert_eq!(counts.geometry_uploads, 0);
+        assert_eq!(shape_upload_count(&app), 0);
+        assert_eq!(material_upload_bytes(&app), 0);
+        let uploads = app.world().resource::<RetainedBatchBufferUploads>();
+        assert!(!uploads.contains(&atlas.curves));
+        assert!(!uploads.contains(&atlas.bands));
+        assert!(!uploads.contains(&atlas.path_records));
+
+        for x in [22.0, 24.0, 26.0] {
+            let line = PanelLine::new((0.0, 5.0), (x, 5.0))
+                .width(0.4)
+                .color(Color::WHITE);
+            update_line_panel(&mut app, moving, one_line_tree(line));
+            assert_eq!(asset_writes::<PathExtendedMaterial>(&app), 0);
+            assert_eq!(asset_writes::<ShaderBuffer>(&app), 0);
+            let counts = app.world().resource::<PanelLineBatchRouteCounts>();
+            assert_eq!(counts.paths_packed, 1);
+            assert_eq!(counts.geometry_uploads, 1);
+            assert_eq!(material_upload_bytes(&app), 0);
+            assert_eq!(line_bindings(&app), initial);
+            let current = assert_line_tables_match_rebuild(&app, 30);
+            assert_eq!(current.curves, atlas.curves);
+            assert_eq!(current.bands, atlas.bands);
+            assert_eq!(current.path_records, atlas.path_records);
+            let uploads = app.world().resource::<RetainedBatchBufferUploads>();
+            assert!(uploads.contains(&atlas.curves));
+            assert!(!uploads.contains(&atlas.bands));
+            for (member, (_, _, instances, runs)) in &initial {
+                assert_eq!(uploads.contains(instances), member.source.panel == moving);
+                if member.source.panel != moving {
+                    assert!(!uploads.contains(runs));
+                }
+            }
+        }
+
+        let vertical = PanelLine::new((5.0, 0.0), (5.0, 15.0))
+            .width(0.4)
+            .color(Color::WHITE);
+        update_line_panel(&mut app, moving, two_line_tree(horizontal_line(), vertical));
+        let resized = assert_line_tables_match_rebuild(&app, 30);
+        assert_ne!(resized.curves, atlas.curves);
+        assert_eq!(
+            app.world()
+                .resource::<PanelLineBatchRouteCounts>()
+                .paths_packed,
+            31
+        );
+        app.world_mut().entity_mut(moving).remove::<DiegeticPanel>();
+        app.update();
+        let compact = assert_line_tables_match_rebuild(&app, 29);
+        assert_ne!(compact.curves, resized.curves);
+        assert_eq!(
+            app.world()
+                .resource::<PanelLineBatchRouteCounts>()
+                .paths_packed,
+            29
+        );
     }
 
     #[test]
@@ -3059,6 +3277,8 @@ mod tests {
             1,
             "a material change does no work for a hidden panel"
         );
+        // Bevy marks the assets changed again when it sends the asset events.
+        app.update();
 
         app.world_mut()
             .entity_mut(tool)
@@ -3670,7 +3890,7 @@ mod tests {
             second_panel,
             vec![(key.clone(), test_batch_record(second_panel, 1))],
         );
-        store.rebuild_path_atlas_if_dirty();
+        store.update_path_atlas(&mut RetainedBatchBufferUploads::default());
         let Some(batch) = store.get(&key) else {
             panic!("batch should exist");
         };
@@ -3682,7 +3902,7 @@ mod tests {
         assert_eq!(first_indices, vec![0, 1]);
 
         store.remove_panel(first_panel);
-        store.rebuild_path_atlas_if_dirty();
+        store.update_path_atlas(&mut RetainedBatchBufferUploads::default());
 
         let Some(batch) = store.get(&key) else {
             panic!("batch should still exist");

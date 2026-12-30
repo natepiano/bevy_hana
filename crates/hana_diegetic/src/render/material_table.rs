@@ -25,7 +25,6 @@ use bevy::prelude::Added;
 use bevy::prelude::App;
 use bevy::prelude::Assets;
 use bevy::prelude::Changed;
-use bevy::prelude::Commands;
 use bevy::prelude::Component;
 use bevy::prelude::DetectChangesMut;
 use bevy::prelude::Entity;
@@ -818,20 +817,22 @@ impl FrameMaterialTableBuilder {
     }
 
     /// Retires untouched sources and writes all rows to `table` if one of them changed.
-    fn freeze_into(&mut self, table: &mut FrameMaterialTable) {
+    fn freeze_into(&mut self, table: &mut FrameMaterialTable) -> RowChanges {
         assert!(
             !self.frozen,
             "FrameMaterialTableBuilder::freeze called more than once in one frame"
         );
         self.frozen = true;
         self.retire_unpublished_sources();
-        if mem::take(&mut self.row_changes) == RowChanges::Pending {
+        let changes = mem::take(&mut self.row_changes);
+        if changes == RowChanges::Pending {
             table.rows.clear();
             table
                 .rows
                 .extend(self.entries.iter().map(|entry| entry.values));
             table.live_rows = self.source_slots.len();
         }
+        changes
     }
 
     /// Freezes the builder into a new table that holds every row.
@@ -913,6 +914,29 @@ impl FrameMaterialTableBuilder {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct MaterialUploadTarget {
+    handle:   Handle<ShaderBuffer>,
+    capacity: u32,
+}
+
+#[derive(Debug, Default)]
+enum MaterialTableUpload {
+    #[default]
+    Blocked,
+    Current(MaterialUploadTarget),
+    Encoded(MaterialUploadTarget, Vec<u8>),
+}
+
+impl MaterialTableUpload {
+    const fn byte_count(&self) -> usize {
+        match self {
+            Self::Encoded(_, data) => data.len(),
+            Self::Blocked | Self::Current(_) => 0,
+        }
+    }
+}
+
 /// Main-world owner for the frame table builder and frozen output.
 #[derive(Debug, Reflect, Resource)]
 #[reflect(Resource)]
@@ -920,7 +944,7 @@ pub(super) struct FrameMaterialTableBuild {
     /// Single builder shared by SDF, text, and panel-shape producers.
     #[reflect(ignore)]
     builder:     FrameMaterialTableBuilder,
-    /// Frozen rows extracted with the frame's GPU records.
+    /// Frozen rows for the next upload.
     table:       FrameMaterialTable,
     /// Storage-buffer-derived row cap for this frame.
     row_limit:   u32,
@@ -928,9 +952,9 @@ pub(super) struct FrameMaterialTableBuild {
     last_freeze: Duration,
     /// Wall time of the most recent capacity-sized table encoding.
     last_upload: Duration,
-    /// Capacity-sized bytes extracted for the render-world queue write.
+    /// Upload state for the latest frozen rows.
     #[reflect(ignore)]
-    upload_data: Vec<u8>,
+    upload:      MaterialTableUpload,
 }
 
 impl Default for FrameMaterialTableBuild {
@@ -941,7 +965,7 @@ impl Default for FrameMaterialTableBuild {
             row_limit:   INVALID_GPU_MATERIAL_SLOT - 1,
             last_freeze: Duration::ZERO,
             last_upload: Duration::ZERO,
-            upload_data: Vec::new(),
+            upload:      MaterialTableUpload::Blocked,
         }
     }
 }
@@ -961,9 +985,13 @@ impl FrameMaterialTableBuild {
     }
 
     /// Freezes the append builder and publishes `FrameMaterialTable`.
-    fn freeze(&mut self) { self.builder.freeze_into(&mut self.table); }
+    fn freeze(&mut self) {
+        if self.builder.freeze_into(&mut self.table) == RowChanges::Pending {
+            self.upload = MaterialTableUpload::Blocked;
+        }
+    }
 
-    /// Returns the frozen frame table for extraction.
+    /// Returns the frozen rows for this frame.
     #[must_use]
     pub(super) const fn table(&self) -> &FrameMaterialTable { &self.table }
 
@@ -978,9 +1006,30 @@ impl FrameMaterialTableBuild {
     #[must_use]
     fn required_row_count(&self) -> u32 { self.builder.required_row_count() }
 
-    fn prepare_upload(&mut self, capacity: u32) {
+    fn prepare_upload(&mut self, buffer: &MaterialTableBuffer) {
+        self.last_upload = Duration::ZERO;
+        let previous = mem::take(&mut self.upload);
+        let Some(handle) = buffer.allocation.handle() else {
+            return;
+        };
+        if self.table.row_count() > buffer.capacity.to_usize() {
+            return;
+        }
+        if let MaterialTableUpload::Current(target) | MaterialTableUpload::Encoded(target, _) =
+            previous
+            && target.handle == *handle
+            && target.capacity == buffer.capacity
+        {
+            self.upload = MaterialTableUpload::Current(target);
+            return;
+        }
         let start = Instant::now();
-        self.upload_data = self.table.upload_bytes(capacity);
+        let target = MaterialUploadTarget {
+            handle:   handle.clone(),
+            capacity: buffer.capacity,
+        };
+        self.upload =
+            MaterialTableUpload::Encoded(target, self.table.upload_bytes(buffer.capacity));
         self.last_upload = start.elapsed();
     }
 }
@@ -1053,22 +1102,44 @@ impl MaterialTableBuffer {
     pub(super) const fn handle(&self) -> Option<&Handle<ShaderBuffer>> { self.allocation.handle() }
 }
 
-/// Render-world copy of the frame table and current buffer handle.
-#[derive(Clone, Debug, Default, Resource)]
-struct ExtractedFrameMaterialTable {
-    /// Frozen rows extracted from `FrameMaterialTableBuild`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Phase 3 record extraction reads material rows from this render-world resource"
-        )
-    )]
-    table:      FrameMaterialTable,
-    /// Current table-buffer allocation already rebound into batch materials.
-    allocation: MaterialTableAllocation,
-    /// Encoded capacity-sized payload written after `GpuShaderBuffer` preparation.
-    data:       Vec<u8>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BufferWriteResult {
+    Written,
+    BufferMissing,
+    WrongSize,
+}
+
+/// A newer upload replaces any pending write for the table.
+#[derive(Debug, Default, Eq, PartialEq, Resource)]
+enum ExtractedFrameMaterialTable {
+    #[default]
+    Idle,
+    Pending {
+        handle: Handle<ShaderBuffer>,
+        data:   Vec<u8>,
+    },
+}
+
+impl ExtractedFrameMaterialTable {
+    fn receive(&mut self, upload: &MaterialTableUpload) {
+        if let MaterialTableUpload::Encoded(target, data) = upload {
+            *self = Self::Pending {
+                handle: target.handle.clone(),
+                data:   data.clone(),
+            };
+        }
+    }
+
+    fn write_pending(
+        &mut self,
+        write: impl FnOnce(&Handle<ShaderBuffer>, &[u8]) -> BufferWriteResult,
+    ) {
+        if let Self::Pending { handle, data } = self
+            && write(handle, data) != BufferWriteResult::BufferMissing
+        {
+            *self = Self::Idle;
+        }
+    }
 }
 
 /// One path batch material registered for material-table rebinding.
@@ -1288,7 +1359,26 @@ pub(super) fn stage_retained_batch_buffer_upload(
 
 #[derive(Clone, Debug, Default, Resource)]
 struct ExtractedRetainedBatchBufferUploads {
-    uploads: Vec<RetainedBatchBufferUpload>,
+    uploads: HashMap<Handle<ShaderBuffer>, Vec<u8>>,
+}
+
+impl ExtractedRetainedBatchBufferUploads {
+    fn receive(&mut self, table: &MaterialTableUpload, staged: &RetainedBatchBufferUploads) {
+        if !matches!(table, MaterialTableUpload::Blocked) {
+            for upload in &staged.uploads {
+                self.uploads
+                    .insert(upload.handle.clone(), upload.data.clone());
+            }
+        }
+    }
+
+    fn write_pending(
+        &mut self,
+        mut write: impl FnMut(&Handle<ShaderBuffer>, &[u8]) -> BufferWriteResult,
+    ) {
+        self.uploads
+            .retain(|handle, data| write(handle, data) == BufferWriteResult::BufferMissing);
+    }
 }
 
 /// Plugin that wires the frame material table into main-world and render-world schedules.
@@ -1409,7 +1499,7 @@ fn clear_retained_batch_buffer_uploads(
     mut uploads: ResMut<RetainedBatchBufferUploads>,
 ) {
     // Keep staged batches for retry if their material table could not be encoded.
-    if !build.upload_data.is_empty() {
+    if !matches!(build.upload, MaterialTableUpload::Blocked) {
         uploads.clear();
     }
 }
@@ -1581,19 +1671,7 @@ fn encode_material_table_upload(
     mut build: ResMut<FrameMaterialTableBuild>,
     table_buffer: Res<MaterialTableBuffer>,
 ) {
-    build.last_upload = Duration::ZERO;
-    build.upload_data.clear();
-    if matches!(
-        table_buffer.allocation,
-        MaterialTableAllocation::Unallocated
-    ) {
-        return;
-    }
-    if build.table().row_count() > table_buffer.capacity.to_usize() {
-        return;
-    }
-    let capacity = table_buffer.capacity.max(DEFAULT_TABLE_CAPACITY);
-    build.prepare_upload(capacity);
+    build.prepare_upload(&table_buffer);
 }
 
 fn update_material_table_perf_stats(
@@ -1602,7 +1680,7 @@ fn update_material_table_perf_stats(
     mut perf: ResMut<DiegeticPerfStats>,
 ) {
     perf.material_table.rows = build.table().live_row_count().into();
-    perf.material_table.upload_bytes = build.upload_data.len().into();
+    perf.material_table.upload_bytes = build.upload.byte_count().into();
     perf.material_table.capacity = table_buffer.capacity.to_usize().into();
     perf.material_table.freeze_us =
         u64::try_from(build.last_freeze.as_micros()).unwrap_or(u64::MAX);
@@ -1634,68 +1712,58 @@ fn retry_dropped_records(mut standard_materials: ResMut<Assets<StandardMaterial>
 }
 
 fn extract_frame_material_table(
-    mut commands: Commands,
+    mut extracted: ResMut<ExtractedFrameMaterialTable>,
     build: Extract<Res<FrameMaterialTableBuild>>,
-    table_buffer: Extract<Res<MaterialTableBuffer>>,
 ) {
-    commands.insert_resource(ExtractedFrameMaterialTable {
-        table:      build.table().clone(),
-        allocation: table_buffer.allocation.clone(),
-        data:       build.upload_data.clone(),
-    });
+    extracted.receive(&build.upload);
 }
 
 fn extract_retained_batch_buffer_uploads(
-    mut commands: Commands,
+    mut extracted: ResMut<ExtractedRetainedBatchBufferUploads>,
     build: Extract<Res<FrameMaterialTableBuild>>,
     uploads: Extract<Res<RetainedBatchBufferUploads>>,
 ) {
-    commands.insert_resource(ExtractedRetainedBatchBufferUploads {
-        uploads: if build.upload_data.is_empty() {
-            Vec::new()
-        } else {
-            uploads.uploads.clone()
-        },
-    });
+    extracted.receive(&build.upload, &uploads);
 }
 
 fn upload_extracted_material_table(
-    extracted: Res<ExtractedFrameMaterialTable>,
+    mut extracted: ResMut<ExtractedFrameMaterialTable>,
     gpu_buffers: Res<RenderAssets<GpuShaderBuffer>>,
     render_queue: Res<RenderQueue>,
 ) {
-    let Some(handle) = extracted.allocation.handle() else {
-        return;
-    };
-    let Some(gpu_buffer) = gpu_buffers.get(handle) else {
-        return;
-    };
-    if extracted.data.is_empty() {
-        return;
-    }
-    render_queue.write_buffer(&gpu_buffer.buffer, 0, &extracted.data);
+    extracted
+        .write_pending(|handle, data| write_gpu_buffer(&gpu_buffers, &render_queue, handle, data));
 }
 
 fn upload_extracted_retained_batch_buffers(
-    extracted: Res<ExtractedRetainedBatchBufferUploads>,
+    mut extracted: ResMut<ExtractedRetainedBatchBufferUploads>,
     gpu_buffers: Res<RenderAssets<GpuShaderBuffer>>,
     render_queue: Res<RenderQueue>,
 ) {
-    for upload in &extracted.uploads {
-        let Some(gpu_buffer) = gpu_buffers.get(&upload.handle) else {
-            continue;
-        };
-        if upload.data.len() as u64 != gpu_buffer.buffer.size() {
-            warn_once!(
-                target: DIAGNOSTIC_LOG_TARGET, "retained batch upload size {} did not match GPU buffer size {} for {:?}",
-                upload.data.len(),
-                gpu_buffer.buffer.size(),
-                upload.handle.id(),
-            );
-            continue;
-        }
-        render_queue.write_buffer(&gpu_buffer.buffer, 0, &upload.data);
+    extracted
+        .write_pending(|handle, data| write_gpu_buffer(&gpu_buffers, &render_queue, handle, data));
+}
+
+fn write_gpu_buffer(
+    gpu_buffers: &RenderAssets<GpuShaderBuffer>,
+    render_queue: &RenderQueue,
+    handle: &Handle<ShaderBuffer>,
+    data: &[u8],
+) -> BufferWriteResult {
+    let Some(gpu_buffer) = gpu_buffers.get(handle) else {
+        return BufferWriteResult::BufferMissing;
+    };
+    if data.len() as u64 != gpu_buffer.buffer.size() {
+        warn_once!(
+            target: DIAGNOSTIC_LOG_TARGET, "upload size {} did not match GPU buffer size {} for {:?}",
+            data.len(),
+            gpu_buffer.buffer.size(),
+            handle.id(),
+        );
+        return BufferWriteResult::WrongSize;
     }
+    render_queue.write_buffer(&gpu_buffer.buffer, 0, data);
+    BufferWriteResult::Written
 }
 
 fn debug_assert_binding_numbers_are_unique() {
@@ -2641,6 +2709,7 @@ mod tests {
             .insert_resource(Assets::<ShaderBuffer>::default())
             .init_resource::<FrameMaterialTableBuild>()
             .init_resource::<MaterialTableBuffer>()
+            .init_resource::<DiegeticPerfStats>()
             .insert_resource(TestMaterialRows(1))
             .add_systems(
                 Update,
@@ -2649,6 +2718,8 @@ mod tests {
                     write_test_material_rows,
                     freeze_frame_material_table,
                     ensure_material_table_buffer_handle,
+                    encode_material_table_upload,
+                    update_material_table_perf_stats,
                 )
                     .chain(),
             );
@@ -2662,6 +2733,9 @@ mod tests {
             .cloned()
             .expect("the first frame should create the active material table buffer");
         let first_capacity = app.world().resource::<MaterialTableBuffer>().capacity;
+        app.update();
+        let stats = app.world().resource::<DiegeticPerfStats>().material_table;
+        assert_eq!(stats.upload_bytes.get(), 0);
         app.world_mut().resource_mut::<TestMaterialRows>().0 = first_capacity + 1;
 
         app.update();
@@ -2669,6 +2743,22 @@ mod tests {
         assert_ne!(table_buffer.allocation.handle(), Some(&first_handle));
         assert!(table_buffer.capacity > first_capacity);
         assert_material_table_frame(&app, first_capacity + 1);
+        let build = app.world().resource::<FrameMaterialTableBuild>();
+        let mut extracted = ExtractedFrameMaterialTable::default();
+        extracted.receive(&build.upload);
+        let stats = app.world().resource::<DiegeticPerfStats>().material_table;
+        let expected = build.table().upload_bytes(table_buffer.capacity);
+        assert_eq!(stats.upload_bytes.get(), expected.len());
+        assert_eq!(
+            extracted,
+            ExtractedFrameMaterialTable::Pending {
+                handle: table_buffer
+                    .handle()
+                    .expect("growth needs a buffer")
+                    .clone(),
+                data:   expected,
+            }
+        );
     }
 
     #[test]
@@ -3104,27 +3194,137 @@ mod tests {
     }
 
     #[test]
-    fn frame_atomic_extract_clones_rows_with_current_handle() {
+    fn frame_atomic_extract_encodes_rows_with_current_handle() {
         let mut build = FrameMaterialTableBuild::default();
-        build.clear();
-        let _ = build
-            .builder_mut()
-            .append_values(MaterialSlotValues::from(&StandardMaterial::default()));
-        build.freeze();
-        let table = build.table().clone();
-        let handle = Handle::<ShaderBuffer>::default();
-        let extracted = ExtractedFrameMaterialTable {
-            table:      table.clone(),
-            allocation: MaterialTableAllocation::Allocated(handle),
-            data:       Vec::new(),
+        let mut buffer = MaterialTableBuffer {
+            allocation: MaterialTableAllocation::Allocated(Handle::default()),
+            capacity: 1,
+            ..default()
         };
+        let mut extracted = ExtractedFrameMaterialTable::default();
+        let mut staged = RetainedBatchBufferUploads::default();
+        let mut retained = ExtractedRetainedBatchBufferUploads::default();
+        let handle = Handle::default();
+        let first = MaterialSlotValues::from(&material_with_values(1));
+        let second = MaterialSlotValues::from(&material_with_values(2));
+        for (value, rows) in [(first, 1), (first, 0), (second, 1)] {
+            build.clear();
+            let _ = build
+                .builder_mut()
+                .upsert_values(MaterialSourceKey::Test(0), value);
+            build.freeze();
+            build.prepare_upload(&buffer);
+            assert_eq!(
+                build.upload.byte_count(),
+                rows * MaterialSlotValues::shader_size_bytes()
+            );
+            extracted.receive(&build.upload);
+            if rows == 0 {
+                staged.stage(&handle, vec![1, 2, 3, 4]);
+                retained.receive(&build.upload, &staged);
+                assert_eq!(retained.uploads[&handle], [1, 2, 3, 4]);
+                assert_eq!(extracted, ExtractedFrameMaterialTable::Idle);
+                continue;
+            }
+            let row_count = match &extracted {
+                ExtractedFrameMaterialTable::Idle => 0,
+                ExtractedFrameMaterialTable::Pending { data, .. } => {
+                    data.len() / MaterialSlotValues::shader_size_bytes()
+                },
+            };
+            assert_eq!(row_count, 1);
+            assert_eq!(build.table().row_count(), row_count);
+            assert_eq!(
+                extracted,
+                ExtractedFrameMaterialTable::Pending {
+                    handle: Handle::default(),
+                    data:   bytemuck::bytes_of(&value).to_vec(),
+                }
+            );
+            extracted.write_pending(|_, _| BufferWriteResult::Written);
+        }
 
-        assert_eq!(extracted.table.row_count(), 1);
+        buffer.capacity = 2;
+        build.prepare_upload(&buffer);
+        extracted.receive(&build.upload);
         assert_eq!(
-            extracted.allocation,
-            MaterialTableAllocation::Allocated(Handle::<ShaderBuffer>::default())
+            extracted,
+            ExtractedFrameMaterialTable::Pending {
+                handle: Handle::default(),
+                data:   build.table().upload_bytes(2),
+            }
         );
-        assert_eq!(table.row_count(), extracted.table.row_count());
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let replacement = buffers.add(ShaderBuffer::default());
+        buffer.allocation = MaterialTableAllocation::Allocated(replacement.clone());
+        build.prepare_upload(&buffer);
+        extracted.receive(&build.upload);
+        assert_eq!(
+            extracted,
+            ExtractedFrameMaterialTable::Pending {
+                handle: replacement,
+                data:   build.table().upload_bytes(2),
+            }
+        );
+    }
+
+    #[test]
+    fn pending_writes_survive_missing_buffers_and_use_the_latest_bytes() {
+        let handle = Handle::<ShaderBuffer>::default();
+        let target = || MaterialUploadTarget {
+            handle:   handle.clone(),
+            capacity: 1,
+        };
+        let mut table = ExtractedFrameMaterialTable::default();
+        let mut retained = ExtractedRetainedBatchBufferUploads::default();
+        let mut staged = RetainedBatchBufferUploads::default();
+        staged.stage(&handle, vec![1]);
+        retained.receive(&MaterialTableUpload::Blocked, &staged);
+        assert!(retained.uploads.is_empty());
+
+        for value in [1, 2] {
+            let upload = MaterialTableUpload::Encoded(target(), vec![value]);
+            table.receive(&upload);
+            staged.stage(&handle, vec![value]);
+            retained.receive(&upload, &staged);
+            table.write_pending(|_, _| BufferWriteResult::BufferMissing);
+            retained.write_pending(|_, _| BufferWriteResult::BufferMissing);
+            let idle = MaterialTableUpload::Current(target());
+            table.receive(&idle);
+            staged.clear();
+            retained.receive(&idle, &staged);
+            assert_eq!(
+                table,
+                ExtractedFrameMaterialTable::Pending {
+                    handle: handle.clone(),
+                    data:   vec![value],
+                }
+            );
+            assert_eq!(retained.uploads[&handle], [value]);
+        }
+        let mut writes = 0;
+        let mut write = |buffer: &Handle<ShaderBuffer>, data: &[u8]| {
+            assert_eq!(buffer, &handle);
+            assert_eq!(data, [2]);
+            writes += 1;
+            BufferWriteResult::Written
+        };
+        table.write_pending(&mut write);
+        retained.write_pending(&mut write);
+        table.write_pending(&mut write);
+        retained.write_pending(&mut write);
+        assert_eq!(writes, 2);
+        assert_eq!(table, ExtractedFrameMaterialTable::Idle);
+        assert!(retained.uploads.is_empty());
+
+        let upload = MaterialTableUpload::Encoded(target(), vec![3]);
+        table.receive(&upload);
+        staged.stage(&handle, vec![3]);
+        retained.receive(&upload, &staged);
+        table.write_pending(|_, _| BufferWriteResult::WrongSize);
+        retained.write_pending(|_, _| BufferWriteResult::WrongSize);
+        assert_eq!(table, ExtractedFrameMaterialTable::Idle);
+        assert!(retained.uploads.is_empty());
     }
 
     #[test]
