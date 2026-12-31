@@ -10,6 +10,7 @@
 //! - **`bevy`** (default) — cascade, easing and sequence support.
 //! - **`math`** (default) — zero-cost newtype wrappers around Bevy math primitives that prevent
 //!   accidental mixing at compile time.
+//! - **`reflect`** adds reflection to `ResponseCurve`. The `bevy` feature enables it.
 //! - **`tween`** — sequence position movement produced by `bevy_tween`, sequenced before movement
 //!   application and domain evaluation.
 //!
@@ -38,6 +39,7 @@ mod math;
 #[cfg(feature = "bevy")]
 pub mod prelude;
 mod readout;
+mod response_curve;
 #[cfg(feature = "bevy")]
 mod sequence;
 #[cfg(all(feature = "bevy", any(feature = "tween", test)))]
@@ -131,6 +133,7 @@ pub use math::ToUsize;
 #[cfg(feature = "math")]
 pub use math::Velocity;
 pub use readout::ThreeSignificantDigits;
+pub use response_curve::ResponseCurve;
 #[cfg(feature = "bevy")]
 pub use sequence::DisplacedDriver;
 #[cfg(feature = "bevy")]

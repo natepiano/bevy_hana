@@ -288,6 +288,15 @@ Run the focused driver example:
 cargo run --example sequence_drivers
 ```
 
+### Response curves
+
+`ResponseCurve::EXPONENTIAL` gives low values more space on a slider.
+At position 0.25, `value_at` returns 0.015625. Use `position_of` for the inverse.
+Both methods limit inputs to 0 through 1 and treat NaN as 0.
+
+The curve works without default features. Enable `reflect` for reflection.
+The `bevy` feature enables `reflect`.
+
 ### More to come
 
 `hana_kana` will grow to include other convenience macros and generic utilities that are broadly useful across Bevy projects.

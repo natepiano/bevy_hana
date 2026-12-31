@@ -264,13 +264,13 @@ mod tests {
 
     #[test]
     fn stepless_target_uses_one_twentieth_of_the_f64_span_and_stays_finite() {
-        let range = SliderRange::new(f32::MIN, f32::MAX).expect("full range is valid");
+        let range = SliderRange::linear(f32::MIN, f32::MAX).expect("full range is valid");
         let step = stepless_step_target(range, 0.0, 1.0);
         assert!(step.is_finite());
         assert!(step > 0.0 && step < f32::MAX);
         assert!((stepless_step_target(range, f32::MAX, 1.0) - f32::MAX).abs() < f32::EPSILON);
         assert!((stepless_step_target(range, f32::MIN, -1.0) - f32::MIN).abs() < f32::EPSILON);
-        let unit = SliderRange::new(0.0, 1.0).expect("unit range is valid");
+        let unit = SliderRange::linear(0.0, 1.0).expect("unit range is valid");
         assert!((stepless_step_target(unit, 0.5, 1.0) - 0.55).abs() < 1e-6);
     }
 

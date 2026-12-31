@@ -41,6 +41,7 @@ pub use super::RangeCrossingsError;
 pub use super::RangeEdge;
 pub use super::RangeTransition;
 pub use super::Resolved;
+pub use super::ResponseCurve;
 #[cfg(feature = "math")]
 pub use super::ScreenPosition;
 pub use super::SequenceCommand;

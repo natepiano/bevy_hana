@@ -16,9 +16,10 @@ version           = "0.6.0-dev"
 workspace = true
 
 [features]
-bevy    = ["dep:bevy", "dep:bevy_lookup_curve"]
+bevy    = ["dep:bevy", "dep:bevy_lookup_curve", "reflect"]
 default = ["bevy", "math"]
 math    = ["bevy"]
+reflect = ["dep:bevy_reflect"]
 tween   = ["bevy", "dep:bevy_tween"]
 
 [dependencies]
@@ -27,6 +28,7 @@ bevy = { workspace = true, features = [
   "bevy_log",
 ], optional = true }
 bevy_lookup_curve = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
 bevy_tween = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

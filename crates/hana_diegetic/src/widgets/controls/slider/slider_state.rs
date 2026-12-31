@@ -1,6 +1,7 @@
 use core::cmp::Ordering;
 
 use bevy::prelude::Component;
+use hana_kana::ResponseCurve;
 use hana_kana::ToF32;
 
 use super::Slider;
@@ -20,10 +21,11 @@ pub enum SliderDirection {
 }
 
 /// How a slider distributes its values along the track.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SliderScale {
     Linear,
     Logarithmic,
+    Curved(ResponseCurve),
 }
 
 /// Validated numeric range and track scale for a slider.
@@ -43,14 +45,15 @@ impl SliderRange {
         scale: SliderScale::Linear,
     };
 
-    /// Creates a finite slider range whose start is strictly less than its end.
+    /// Creates a finite linear range whose start is strictly less than its end.
+    /// Equal track travel gives an equal change of the value.
     ///
     /// # Errors
     ///
     /// Returns [`SliderConfigError::NonFiniteRange`] when either endpoint is
     /// non-finite, or [`SliderConfigError::UnorderedRange`] when `start` is not
     /// strictly less than `end`.
-    pub fn new(start: f32, end: f32) -> Result<Self, SliderConfigError> {
+    pub fn linear(start: f32, end: f32) -> Result<Self, SliderConfigError> {
         if !start.is_finite() || !end.is_finite() {
             return Err(SliderConfigError::NonFiniteRange);
         }
@@ -68,14 +71,24 @@ impl SliderRange {
     ///
     /// # Errors
     ///
-    /// Returns the same range errors as [`Self::new`], or
+    /// Returns the same range errors as [`Self::linear`], or
     /// [`SliderConfigError::NonPositiveLogRange`] when the start is not positive.
     pub fn logarithmic(start: f32, end: f32) -> Result<Self, SliderConfigError> {
-        let mut range = Self::new(start, end)?;
+        let mut range = Self::linear(start, end)?;
         if start <= 0.0 {
             return Err(SliderConfigError::NonPositiveLogRange);
         }
         range.scale = SliderScale::Logarithmic;
+        Ok(range)
+    }
+
+    /// Creates a range that uses the response curve to map track positions to values.
+    ///
+    /// # Errors
+    /// Returns the same range errors as [`Self::linear`].
+    pub fn curved(start: f32, end: f32, curve: ResponseCurve) -> Result<Self, SliderConfigError> {
+        let mut range = Self::linear(start, end)?;
+        range.scale = SliderScale::Curved(curve);
         Ok(range)
     }
 
@@ -92,6 +105,7 @@ impl SliderRange {
                 (value.ln() - start.ln()) / (end.ln() - start.ln())
             },
             SliderScale::Logarithmic => 0.0,
+            SliderScale::Curved(curve) => self.curved_fraction(value, curve),
         };
         fraction.to_f32()
     }
@@ -111,6 +125,7 @@ impl SliderRange {
         let end = f64::from(self.end);
         let fraction = f64::from(fraction);
         let value = match self.scale {
+            SliderScale::Curved(curve) => self.curved_value(fraction, curve),
             SliderScale::Linear => start.mul_add(1.0 - fraction, end * fraction),
             SliderScale::Logarithmic => (end.ln() - start.ln()).mul_add(fraction, start.ln()).exp(),
         };
@@ -130,11 +145,26 @@ impl SliderRange {
         let value = f64::from(value);
         let delta = f64::from(delta);
         let next = match self.scale {
+            SliderScale::Curved(curve) => {
+                self.curved_value(self.curved_fraction(value, curve) + delta, curve)
+            },
             SliderScale::Linear => (end - start).mul_add(delta, value),
             SliderScale::Logarithmic => value * ((end.ln() - start.ln()) * delta).exp(),
         };
         next.clamp(f64::from(f32::MIN), f64::from(f32::MAX))
             .to_f32()
+    }
+
+    fn curved_fraction(self, value: f64, curve: ResponseCurve) -> f64 {
+        let start = f64::from(self.start);
+        let unit = (value - start) / (f64::from(self.end) - start);
+        curve.position_of(unit) + (unit - unit.clamp(0.0, 1.0))
+    }
+
+    fn curved_value(self, fraction: f64, curve: ResponseCurve) -> f64 {
+        let start = f64::from(self.start);
+        let unit = curve.value_at(fraction) + (fraction - fraction.clamp(0.0, 1.0));
+        (f64::from(self.end) - start).mul_add(unit, start)
     }
 
     /// Returns the inclusive lower endpoint.
@@ -513,7 +543,7 @@ mod tests {
     }
 
     fn range(start: f32, end: f32) -> SliderRange {
-        SliderRange::new(start, end).expect("range should validate")
+        SliderRange::linear(start, end).expect("range should validate")
     }
 
     fn step(interval: f32) -> SliderStep {
@@ -557,6 +587,34 @@ mod tests {
             (actual - expected).abs() < 1e-6,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn curved_slider_preserves_values_and_exact_ends() {
+        for (start, end, value, fraction) in [
+            (0.0, 64.0, 0.25, 0.157_490_13),
+            (0.0, 64.0, 1.0, 0.25),
+            (-8.0, 8.0, -6.0, 0.5),
+        ] {
+            let range =
+                SliderRange::curved(start, end, ResponseCurve::EXPONENTIAL).expect("ordered range");
+            let position = range.value_to_fraction(value);
+            assert_close(position, fraction);
+            assert_close(range.fraction_to_value(position), value);
+            assert_eq!(range.fraction_to_value(0.0).to_bits(), start.to_bits());
+            assert_eq!(range.fraction_to_value(1.0).to_bits(), end.to_bits());
+        }
+    }
+
+    #[test]
+    fn curved_slider_keeps_travel_past_both_ends() {
+        let range =
+            SliderRange::curved(0.0, 64.0, ResponseCurve::EXPONENTIAL).expect("ordered range");
+        for (delta, outside) in [(-0.75, -16.0), (0.75, 80.0)] {
+            let moved = range.offset_value_by_fraction(8.0, delta);
+            assert_close(moved, outside);
+            assert_close(range.offset_value_by_fraction(moved, -delta), 8.0);
+        }
     }
 
     #[test]
@@ -620,11 +678,11 @@ mod tests {
     #[test]
     fn range_rejects_non_finite_endpoints() {
         assert_eq!(
-            SliderRange::new(f32::NAN, 1.0),
+            SliderRange::linear(f32::NAN, 1.0),
             Err(SliderConfigError::NonFiniteRange)
         );
         assert_eq!(
-            SliderRange::new(0.0, f32::INFINITY),
+            SliderRange::linear(0.0, f32::INFINITY),
             Err(SliderConfigError::NonFiniteRange)
         );
     }
@@ -632,11 +690,11 @@ mod tests {
     #[test]
     fn range_rejects_unordered_endpoints() {
         assert_eq!(
-            SliderRange::new(1.0, 1.0),
+            SliderRange::linear(1.0, 1.0),
             Err(SliderConfigError::UnorderedRange)
         );
         assert_eq!(
-            SliderRange::new(2.0, 1.0),
+            SliderRange::linear(2.0, 1.0),
             Err(SliderConfigError::UnorderedRange)
         );
     }

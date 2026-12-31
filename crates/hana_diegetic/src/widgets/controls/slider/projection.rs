@@ -447,7 +447,7 @@ mod tests {
     use crate::layout::BoundingBox;
 
     fn range(start: f32, end: f32) -> SliderRange {
-        SliderRange::new(start, end).expect("range should validate")
+        SliderRange::linear(start, end).expect("range should validate")
     }
 
     fn step(interval: f32) -> SliderStep {

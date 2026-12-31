@@ -643,7 +643,7 @@ mod tests {
     }
 
     fn range(start: f32, end: f32) -> SliderRange {
-        SliderRange::new(start, end).expect("range should validate")
+        SliderRange::linear(start, end).expect("range should validate")
     }
     fn spawn_panel(app: &mut App, tree: LayoutTree) -> Entity {
         let panel = DiegeticPanel::world()

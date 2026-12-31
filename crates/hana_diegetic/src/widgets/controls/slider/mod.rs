@@ -45,6 +45,7 @@ use drag::release_from_pointer;
 use drag::reset_from_pointer;
 pub(in crate::widgets) use drag::resolve_release;
 pub use face::SliderReachableBand;
+use hana_kana::ResponseCurve;
 pub(in crate::widgets) use presentation::present_slider_state;
 pub(in crate::widgets) use projection::SliderProjection;
 pub use slider_state::SliderAdjustment;
@@ -183,6 +184,12 @@ impl Slider {
         self
     }
 
+    /// Uses the response curve to map track positions to values.
+    pub const fn curve(mut self, curve: ResponseCurve) -> Self {
+        self.scale = SliderScale::Curved(curve);
+        self
+    }
+
     /// Sets the stable target for a thumb double-click. Unless [`Self::value`]
     /// supplies a current value, this also initializes the first runtime state.
     pub const fn default_value(mut self, value: f32) -> Self {
@@ -221,7 +228,10 @@ impl Slider {
     /// when a value cannot be validated.
     pub(crate) fn validated(&self) -> Result<SliderState, SliderConfigError> {
         let range = match self.scale {
-            SliderScale::Linear => SliderRange::new(*self.range.start(), *self.range.end())?,
+            SliderScale::Curved(curve) => {
+                SliderRange::curved(*self.range.start(), *self.range.end(), curve)?
+            },
+            SliderScale::Linear => SliderRange::linear(*self.range.start(), *self.range.end())?,
             SliderScale::Logarithmic => {
                 SliderRange::logarithmic(*self.range.start(), *self.range.end())?
             },
@@ -275,7 +285,7 @@ mod tests {
     use super::*;
 
     fn range(start: f32, end: f32) -> SliderRange {
-        SliderRange::new(start, end).expect("range should validate")
+        SliderRange::linear(start, end).expect("range should validate")
     }
 
     fn step(interval: f32) -> SliderStep {

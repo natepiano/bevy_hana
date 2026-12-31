@@ -3092,7 +3092,7 @@ mod tests {
         let widget = scene.widget;
         scene.app.world_mut().entity_mut(widget).insert(
             SliderState::new(
-                SliderRange::new(0.0, f32::MAX).expect("wide range"),
+                SliderRange::linear(0.0, f32::MAX).expect("wide range"),
                 f32::MAX,
                 SliderStepping::Stepped(SliderStep::new(f32::MAX).expect("wide step")),
                 SliderDirection::LeftToRight,
