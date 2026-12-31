@@ -839,9 +839,13 @@ fn accumulate_nearest(
     }
 }
 
-// The centre Y band sets winding and wins distance ties. Above the text
-// floor, search the rest of the Y window for diagonal edges. Lines and
-// tiny text retain the centre X band as their second pass.
+// One walk over the bands near the point. The centre Y band is first. It holds
+// each curve that a +x ray can cross, so the winding is complete after it. It
+// also wins distance ties. The next bands add distance candidates only.
+// Text and icons above the small text floor (`search_y_window`) read each other Y
+// band in the filter window, because a near edge can lie diagonally from the
+// point. Lines and tiny text read the centre X band as their second band.
+// All bands share one loop body, so the distance solver compiles once.
 fn band_walk_terms(
     point: vec2<f32>,
     scan_width: f32,
@@ -852,20 +856,20 @@ fn band_walk_terms(
 ) -> CoverageTerms {
     var terms = empty_coverage_terms();
     let include_winding = !outside_path_bounds(point, path);
-    let full_window = include_horizontal_x_edges && path.min_feature == 0.0;
+    let search_y_window = include_horizontal_x_edges && path.min_feature == 0.0;
     let centre = along_y_band_index(point, path);
     let lower_y = point.y - scan_width;
     var first = centre;
     var last = centre;
-    if full_window {
+    if search_y_window {
         first = along_y_band_index(vec2<f32>(point.x, lower_y), path);
         last = along_y_band_index(point + vec2<f32>(0.0, scan_width), path);
     }
-    let count = select(2u, last - first + 1u, full_window);
+    let count = select(2u, last - first + 1u, search_y_window);
     for (var step_index = 0u; step_index < count; step_index += 1u) {
-        let along_x = !full_window && step_index == 1u;
+        let along_x = !search_y_window && step_index == 1u;
         var index = centre;
-        if full_window && step_index > 0u {
+        if search_y_window && step_index > 0u {
             index = first + step_index - 1u;
             if index >= centre {
                 index += 1u;
@@ -879,13 +883,18 @@ fn band_walk_terms(
         for (var offset = 0u; offset < band.count; offset += 1u) {
             let curve = curves[band.start + offset];
             if along_x {
+                // X bands are sorted by descending max-y. When this curve is
+                // below the filter window, all remaining curves are too.
                 if curve.bounds.w < lower_y {
                     break;
                 }
+                // Tiny text reads only the tall curves of the X band.
                 if !include_horizontal_x_edges && curve.bounds.w - curve.bounds.y <= curve.bounds.z - curve.bounds.x {
                     continue;
                 }
             } else if curve.bounds.z < point.x - scan_width {
+                // Y bands are sorted by descending max-x. When this curve is
+                // left of the filter window, all remaining curves are too.
                 break;
             }
             if step_index == 0u && include_winding {
@@ -896,7 +905,9 @@ fn band_walk_terms(
                     terms.exempt.winding += winding;
                 }
             }
-            if full_window && step_index > 0u {
+            if search_y_window && step_index > 0u {
+                // A curve can be in more than one Y band. Only its lowest band
+                // in the window adds it in this pass.
                 let owner_y = max(curve.bounds.y, lower_y);
                 let owner = min(along_y_band_index(vec2<f32>(point.x, owner_y), path), last);
                 if owner != index {

@@ -52,7 +52,6 @@ use super::outline;
 use super::outline::Contour;
 use super::outline::Glyph;
 use crate::LucideIcon;
-use crate::LucideIcon as Icon;
 use crate::render::BandRecord;
 use crate::render::Bounds;
 use crate::render::ContourRole;
@@ -77,8 +76,24 @@ const ICON_DISTANCE_TOLERANCE: f32 = 0.001;
 const ICON_BOUNDARY_OFFSET: f32 = 0.001;
 const BOUNDARY_STRIDE: usize = 37;
 const SIZE_STRIDE: usize = 17;
-const ICON_LAYOUT_SIZE: f32 = 0.05;
 const ICON_BOX_SIZE: f32 = 12.0;
+/// Pixels per em of the icon sweep. A curve outside both one-unit margins lies
+/// more than sqrt(2) units away. The search radius drops below that distance at
+/// 849 pixels per em, so the last two sizes check that range.
+const ICON_SWEEP_PIXELS_PER_EM: [f32; 21] = [
+    0.5, 1.0, 2.0, 2.9, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 160.0,
+    320.0, 640.0, 850.0, 1200.0,
+];
+/// Pixel size on each axis of the icon sweep, as a share of the full pixel.
+const ICON_SWEEP_AXIS_RATIOS: [Vec2; 3] = [Vec2::ONE, Vec2::new(1.0, 0.5), Vec2::new(0.25, 1.0)];
+/// Search radii in font units: 32 and 64 pixels per em at Lucide's 1000 units per em.
+const ICON_RADIUS_AT_32_PIXELS_PER_EM: f32 = 37.5;
+const ICON_RADIUS_AT_64_PIXELS_PER_EM: f32 = 18.75;
+/// A pixel in font units that is wider than it is high.
+const WIDE_ICON_PIXEL: Vec2 = Vec2::new(30.0, 20.0);
+
+/// Layout size of one em for each text and icon probe.
+const TEXT_LAYOUT_SIZE: f32 = 0.05;
 
 const ROOT_EPSILON: f32 = 0.000_01;
 const EDGE_FILTER_WIDTH: f32 = 1.2;
@@ -256,6 +271,8 @@ impl Probe {
         (false, false)
     }
 
+    /// Returns the [`CoverageTerms`] that `band_walk_terms` finds with this probe's
+    /// distance walk.
     fn coverage_terms(
         &self,
         point: Vec2,
@@ -265,6 +282,7 @@ impl Probe {
         self.band_walk_terms(point, scan_width_sq, hairline_target, self.distance_walk)
     }
 
+    /// Mirror of the shader's `band_walk_terms`. Returns its [`CoverageTerms`].
     fn band_walk_terms(
         &self,
         point: Vec2,
@@ -274,12 +292,12 @@ impl Probe {
     ) -> CoverageTerms {
         let mut terms = CoverageTerms::default();
         let include_winding = !self.outside_bounds(point);
-        let full_window =
+        let search_y_window =
             walk == DistanceWalk::FullWindow && self.record.minimum_feature_size == 0.0;
         let centre = self.along_y_band_index(point);
         let scan_width = scan_width_sq.sqrt();
         let lower_y = point.y - scan_width;
-        let (first, last) = if full_window {
+        let (first, last) = if search_y_window {
             (
                 self.along_y_band_index(Vec2::new(point.x, lower_y)),
                 self.along_y_band_index(point + Vec2::Y * scan_width),
@@ -287,11 +305,11 @@ impl Probe {
         } else {
             (centre, centre)
         };
-        let count = if full_window { last - first + 1 } else { 2 };
+        let count = if search_y_window { last - first + 1 } else { 2 };
         for step_index in 0..count {
-            let along_x = !full_window && step_index == 1;
+            let along_x = !search_y_window && step_index == 1;
             let mut index = centre;
-            if full_window && step_index > 0 {
+            if search_y_window && step_index > 0 {
                 index = first + step_index - 1;
                 if index >= centre {
                     index += 1;
@@ -302,9 +320,9 @@ impl Probe {
             } else {
                 self.record.band_range.x + index
             };
-            let band = &self.bands[band_index as usize];
+            let band = &self.bands[band_index.to_usize()];
             for offset in 0..band.count {
-                let curve = self.curves[(band.start + offset) as usize];
+                let curve = self.curves[(band.start + offset).to_usize()];
                 if along_x {
                     if curve.bounds.w < lower_y {
                         break;
@@ -325,7 +343,7 @@ impl Probe {
                         terms.exempt.winding += winding;
                     }
                 }
-                if full_window && step_index > 0 {
+                if search_y_window && step_index > 0 {
                     let owner_y = curve.bounds.y.max(lower_y);
                     let owner = self
                         .along_y_band_index(Vec2::new(point.x, owner_y))
@@ -354,15 +372,25 @@ impl Probe {
         self.sample_with_walk(point, scan_width_sq, hairline_target, self.distance_walk)
     }
 
+    /// Selects the walk from the small-size strength. Tiny text has strength 0 and
+    /// reads only the centre bands.
+    fn select_distance_walk(&self, small_size_strength: f32) -> DistanceWalk {
+        if small_size_strength > 0.0 {
+            self.distance_walk
+        } else {
+            DistanceWalk::CentreBands
+        }
+    }
+
     fn make_text_sampler(
         &self,
         scan_width_sq: f32,
         floor_strength: f32,
     ) -> impl Fn(Vec2) -> SignedDistanceSample + '_ {
-        let walk = if floor_strength > 0.0 || self.record.minimum_feature_size > 0.0 {
+        let walk = if self.record.minimum_feature_size > 0.0 {
             self.distance_walk
         } else {
-            DistanceWalk::CentreBands
+            self.select_distance_walk(floor_strength)
         };
         move |point| self.sample_with_walk(point, scan_width_sq, 0.0, walk)
     }
@@ -409,11 +437,7 @@ impl Probe {
             Vec2::X * pixel.x,
             Vec2::Y * pixel.y,
         );
-        let walk = if strength > 0.0 {
-            self.distance_walk
-        } else {
-            DistanceWalk::CentreBands
-        };
+        let walk = self.select_distance_walk(strength);
         self.band_walk_terms(point, scan_width_sq, hairline_target, walk)
     }
 
@@ -1481,7 +1505,7 @@ fn shader_mirror_matches_wesl() {
     // The edge-on fade scales glyph coverage after the mirrored math. The
     // probe models a face-on view, where that fade is 1.
     // Probe mirrors the full Y window and the two centre bands for tiny text.
-    const EXPECTED_SHADER_FNV1A: u64 = 0x1a14_a05d_cfc7_66a3;
+    const EXPECTED_SHADER_FNV1A: u64 = 0xcb2f_8268_79bb_cbdd;
     let actual = fnv1a_64(SHADER.as_bytes());
     assert_eq!(
         actual,
@@ -1890,9 +1914,21 @@ fn icon_distance_window_keeps_the_nearest_curve_across_a_band_boundary() -> Test
         rectangle_contour(Vec2::new(0.0, 5.0), Vec2::new(30.0, 25.0), 0.0, 0.0),
     );
     for (probe, point, radius) in [
-        (&camera.probe, Vec2::new(546.875_1, 484.375), 37.5_f32),
-        (&camera.probe, Vec2::new(546.875_6, 484.374_88), 37.5),
-        (&rounded, Vec2::new(15.0, -13.750_001), 18.75),
+        (
+            &camera.probe,
+            Vec2::new(546.875_1, 484.375),
+            ICON_RADIUS_AT_32_PIXELS_PER_EM,
+        ),
+        (
+            &camera.probe,
+            Vec2::new(546.875_6, 484.374_88),
+            ICON_RADIUS_AT_32_PIXELS_PER_EM,
+        ),
+        (
+            &rounded,
+            Vec2::new(15.0, -13.750_001),
+            ICON_RADIUS_AT_64_PIXELS_PER_EM,
+        ),
     ] {
         let reference = probe.curves.iter().fold(f32::INFINITY, |nearest, curve| {
             nearest.min(curve_distance(point, *curve).0)
@@ -1910,13 +1946,13 @@ fn icon_distance_window_keeps_the_nearest_curve_across_a_band_boundary() -> Test
     let (plus, _) = build_icon_probes(LucideIcon::Plus)?;
     let coverage = plus.probe.aniso_shader_fix_with_floor(
         Vec2::splat(551.0),
-        Vec2::X * 30.0,
-        Vec2::Y * 20.0,
+        Vec2::X * WIDE_ICON_PIXEL.x,
+        Vec2::Y * WIDE_ICON_PIXEL.y,
         MAX_ANISO_SAMPLES_TEXT,
         plus.probe.record.text_em_size,
         true,
     );
-    let pixel_ink_share = 5.0 / 30.0;
+    let pixel_ink_share = 5.0 / WIDE_ICON_PIXEL.x;
     assert!(
         (coverage - pixel_ink_share).abs() <= ICON_DISTANCE_TOLERANCE,
         "the tie must keep the edge of the centre band, got coverage {coverage}",
@@ -1924,7 +1960,7 @@ fn icon_distance_window_keeps_the_nearest_curve_across_a_band_boundary() -> Test
     Ok(())
 }
 
-fn build_icon_probes(icon: crate::LucideIcon) -> Result<(PositionedProbe, Probe), &'static str> {
+fn build_icon_probes(icon: LucideIcon) -> Result<(PositionedProbe, Probe), &'static str> {
     let (text, _) = crate::Icon::new(icon).resolved_text_for_box(FontId(1), ICON_BOX_SIZE);
     let mut run = embedded_run_probe_from_font(ICON_FONT, &text);
     let mut glyph = run.glyphs.pop().ok_or("missing icon")?;
@@ -1954,7 +1990,7 @@ fn build_icon_probes(icon: crate::LucideIcon) -> Result<(PositionedProbe, Probe)
 
 #[derive(Debug)]
 struct IconDistanceLoss {
-    icon:            crate::LucideIcon,
+    icon:            LucideIcon,
     point:           Vec2,
     pixels_per_em:   f32,
     axis_ratio:      Vec2,
@@ -1971,7 +2007,7 @@ enum IconDistanceResult {
 }
 
 fn find_icon_distance_loss(
-    icon: crate::LucideIcon,
+    icon: LucideIcon,
     probe: &Probe,
     reference: &Probe,
     point: Vec2,
@@ -1993,7 +2029,8 @@ fn find_icon_distance_loss(
     }
     let nearest = nearest_sq.sqrt();
     let found = union_lane(&probe.coverage_terms(point, radius_sq, 0.0)).adjusted;
-    // Ignore rounding within 0.001 font units at Lucide's 1000 units per em.
+    // Ignore rounding within `ICON_DISTANCE_TOLERANCE` font units, at Lucide's
+    // 1000 units per em.
     if found <= nearest + ICON_DISTANCE_TOLERANCE {
         return IconDistanceResult::Matched;
     }
@@ -2015,35 +2052,28 @@ fn find_icon_distance_loss(
     })
 }
 
-fn sweep_icon(icon: crate::LucideIcon, report: &mut String) -> Result<usize, &'static str> {
+fn sweep_icon(icon: LucideIcon, report: &mut String) -> Result<usize, &'static str> {
     let (glyph, reference) = build_icon_probes(icon)?;
     let probe = &glyph.probe;
     let em = probe.record.text_em_size;
     let mut losses = Vec::new();
     let mut tiny_losses = Vec::new();
-    // A curve outside both one-unit margins lies more than sqrt(2) units away.
-    // The radius drops below that distance at 849 pixels per em.
-    let sizes = [
-        0.5, 1.0, 2.0, 2.9, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0,
-        160.0, 320.0, 640.0, 850.0, 1200.0,
-    ];
-    let views = [Vec2::ONE, Vec2::new(1.0, 0.5), Vec2::new(0.25, 1.0)];
     let count = probe.record.band_range.y.to_usize();
-    for (size_index, pixels_per_em) in sizes.into_iter().enumerate() {
+    for (size_index, pixels_per_em) in ICON_SWEEP_PIXELS_PER_EM.into_iter().enumerate() {
         let units = em / pixels_per_em;
         for boundary in 0..=count {
             // Stagger the grid across sizes so each boundary sees all three views.
-            let ratio = views[(boundary + size_index) % views.len()];
+            let ratio =
+                ICON_SWEEP_AXIS_RATIOS[(boundary + size_index) % ICON_SWEEP_AXIS_RATIOS.len()];
             let pixel = ratio * units;
             let strength = text_small_size_strength(em, Vec2::X * pixel.x, Vec2::Y * pixel.y);
-            let (search, failures) = if strength > 0.0 {
-                (probe, &mut losses)
-            } else {
-                (&glyph.old_x_bands_probe, &mut tiny_losses)
+            let (search, failures) = match probe.select_distance_walk(strength) {
+                DistanceWalk::FullWindow => (probe, &mut losses),
+                DistanceWalk::CentreBands => (&glyph.old_x_bands_probe, &mut tiny_losses),
             };
             let margin = glyph
                 .quad
-                .vertex_text_margin(probe.record, pixel * (ICON_LAYOUT_SIZE / em));
+                .vertex_text_margin(probe.record, pixel * (TEXT_LAYOUT_SIZE / em));
             let padding = -glyph.quad.uv_min * probe.bounds_size() + margin.margin_px * pixel;
             let lower = glyph.bounds.min - padding;
             let upper = glyph.bounds.max + padding;
@@ -2112,35 +2142,35 @@ fn icon_distance_window_sweeps_panel_icons() -> TestResult {
     let mut report = String::new();
     let mut failures = 0;
     for icon in [
-        Icon::Play,
-        Icon::Eye,
-        Icon::Square,
-        Icon::Box,
-        Icon::Cross,
-        Icon::LayoutGrid,
-        Icon::Camera,
-        Icon::Monitor,
-        Icon::Search,
-        Icon::Image,
-        Icon::ScanEye,
-        Icon::Info,
-        Icon::ChevronDown,
-        Icon::ChevronUp,
-        Icon::Zap,
-        Icon::Pause,
-        Icon::StepForward,
-        Icon::RotateCcw,
-        Icon::SkipForward,
-        Icon::Plus,
-        Icon::Equal,
-        Icon::Settings,
-        Icon::Heart,
-        Icon::CircleCheck,
-        Icon::ArrowRight,
-        Icon::X,
-        Icon::Option,
-        Icon::ArrowBigUp,
-        Icon::Command,
+        LucideIcon::Play,
+        LucideIcon::Eye,
+        LucideIcon::Square,
+        LucideIcon::Box,
+        LucideIcon::Cross,
+        LucideIcon::LayoutGrid,
+        LucideIcon::Camera,
+        LucideIcon::Monitor,
+        LucideIcon::Search,
+        LucideIcon::Image,
+        LucideIcon::ScanEye,
+        LucideIcon::Info,
+        LucideIcon::ChevronDown,
+        LucideIcon::ChevronUp,
+        LucideIcon::Zap,
+        LucideIcon::Pause,
+        LucideIcon::StepForward,
+        LucideIcon::RotateCcw,
+        LucideIcon::SkipForward,
+        LucideIcon::Plus,
+        LucideIcon::Equal,
+        LucideIcon::Settings,
+        LucideIcon::Heart,
+        LucideIcon::CircleCheck,
+        LucideIcon::ArrowRight,
+        LucideIcon::X,
+        LucideIcon::Option,
+        LucideIcon::ArrowBigUp,
+        LucideIcon::Command,
     ] {
         failures += sweep_icon(icon, &mut report)?;
     }
@@ -2221,7 +2251,7 @@ fn embedded_run_probe_from_font(font: &[u8], text: &str) -> GlyphRunProbe {
                 neighbor_witness: NeighborWitness::NearestCurve,
                 distance_walk:    DistanceWalk::FullWindow,
             };
-            let layout_scale = 0.05 / f32::from(face.units_per_em());
+            let layout_scale = TEXT_LAYOUT_SIZE / f32::from(face.units_per_em());
             let instance = GlyphInstance::new_non_uniform(
                 GlyphKey::with_preprocess_version(FontKey::new(1), glyph_id.0, 0),
                 Vec2::new(origin_x * layout_scale, 0.0),
@@ -2353,7 +2383,7 @@ fn run_coverage(run: &GlyphRunProbe, pixels_per_em: f32, policy: RunCoveragePoli
             let mut clear = 1.0;
             let mut punch_out_alpha = 0.0_f32;
             for glyph in &run.glyphs {
-                let projected_units_per_pixel = Vec2::splat(0.05 / pixels_per_em);
+                let projected_units_per_pixel = Vec2::splat(TEXT_LAYOUT_SIZE / pixels_per_em);
                 let vertex = glyph
                     .quad
                     .vertex_text_margin(glyph.probe.record, projected_units_per_pixel);
@@ -2523,9 +2553,10 @@ fn text_size_ramp_preserves_small_run_and_full_six_pixel_strokes() {
         (12.0, 1.0),
     ] {
         assert!((text_small_size_strength(pixels_per_em * 2.0, dx, dy) - expected).abs() < 1.0e-6);
-        let vertex = glyph
-            .quad
-            .vertex_text_margin(glyph.probe.record, Vec2::splat(0.05 / pixels_per_em));
+        let vertex = glyph.quad.vertex_text_margin(
+            glyph.probe.record,
+            Vec2::splat(TEXT_LAYOUT_SIZE / pixels_per_em),
+        );
         assert!((vertex.pixels_per_em - pixels_per_em).abs() < 1.0e-5);
         assert!((vertex.margin_px - 0.5 * expected).abs() < 1.0e-5);
     }
@@ -2641,7 +2672,10 @@ fn glyph_pixel_is_in_expanded_quad(
 ) -> bool {
     let margin_px = glyph
         .quad
-        .vertex_text_margin(glyph.probe.record, Vec2::splat(0.05 / pixels_per_em))
+        .vertex_text_margin(
+            glyph.probe.record,
+            Vec2::splat(TEXT_LAYOUT_SIZE / pixels_per_em),
+        )
         .margin_px;
     let padding = 16.0 + margin_px * em / pixels_per_em;
     let min = glyph.bounds.min - Vec2::splat(padding);
