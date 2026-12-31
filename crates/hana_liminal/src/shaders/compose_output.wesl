@@ -15,7 +15,7 @@ import hana_liminal::view_helpers::coplanar_depth_tolerance;
 @if(!MULTISAMPLED)
 @group(0) @binding(6) var main_depth_texture: texture_depth_2d;
 
-// Mask `owner_data`: owner ID, overlap factor, view distance, orthographic depth per metre.
+// Mask `owner_data`: owner ID, signed normal scale, view distance, orthographic depth per metre.
 @group(0) @binding(7) var owner_texture: texture_2d<f32>;
 
 struct VertexOutput {
@@ -42,6 +42,19 @@ fn foreground_gap(scene_depth: f32, outline_depth: f32, seed_surface: vec4<f32>)
     return seed_surface.z * (1.0 - outline_depth / max(scene_depth, outline_depth));
 }
 
+@if(MULTISAMPLED)
+fn mean_seed_depth(depths: texture_depth_multisampled_2d, pixel: vec2<i32>) -> f32 {
+    // Standard 2x, 4x and 8x positions average to the pixel center.
+    // The 8x pattern lacks opposite pairs. Its mean still gives the
+    // center depth when all samples cover the same plane.
+    let count = i32(textureNumSamples(depths));
+    var total = 0.0;
+    for (var sample_index = 0; sample_index < count; sample_index++) {
+        total += textureLoad(depths, pixel, sample_index);
+    }
+    return total / f32(count);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = textureSample(screen_texture, texture_sampler, in.uv);
@@ -59,7 +72,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // This prevents the outline from drawing on the mesh itself, which is critical
     // for transmissive/transparent materials that don't write to the scene depth buffers.
     //
-    // Overlap resolution: a merged seed (overlap factor 0.0) never draws on any
+    // Overlap resolution: a merged seed (negative scale) never draws on any
     // outlined surface, and no seed draws on its own group's surface. A grouped or
     // per-mesh seed may draw over ANOTHER owner's surface, subject to the depth
     // test below — so a nested outlined mesh (e.g. a jack on a selected screen)
@@ -68,7 +81,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if self_outline_depth > 0.0 {
         let seed_owner = textureSample(owner_texture, texture_sampler, seed_uv);
         let pixel_owner = textureSample(owner_texture, texture_sampler, in.uv);
-        if seed_owner.y == 0.0 || pixel_owner.x == seed_owner.x {
+        if seed_owner.y < 0.0 || pixel_owner.x == seed_owner.x {
             return color;
         }
     }
@@ -95,19 +108,19 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // expanded stroke reaches a neighboring pixel with no scene depth.
     let seed_coords = vec2<i32>(seed_uv * vec2<f32>(textureDimensions(depth_texture)));
 @if(MULTISAMPLED)
-    let seed_prepass_depth = textureLoad(depth_texture, seed_coords, 0);
+    let seed_prepass_depth = mean_seed_depth(depth_texture, seed_coords);
 @if(MULTISAMPLED)
-    let seed_main_depth = textureLoad(main_depth_texture, seed_coords, 0);
+    let seed_main_depth = mean_seed_depth(main_depth_texture, seed_coords);
 @if(!MULTISAMPLED)
     let seed_prepass_depth = textureSample(depth_texture, texture_sampler, seed_uv);
 @if(!MULTISAMPLED)
     let seed_main_depth = textureSample(main_depth_texture, texture_sampler, seed_uv);
 
     // Separate near-coplanar presentation contact from a hidden outline source.
-    // Compare in metres so both camera projections enforce the same distance.
+    // Measure the gap perpendicular to the source face in both projections.
     let seed_surface = textureSample(owner_texture, texture_sampler, seed_uv);
     let seed_gap = foreground_gap(max(seed_prepass_depth, seed_main_depth), outline_depth, seed_surface);
-    if seed_gap > SOURCE_CONTACT_METERS {
+    if seed_gap * abs(seed_surface.y) > SOURCE_CONTACT_METERS {
         return color;
     }
 

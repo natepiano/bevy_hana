@@ -329,6 +329,219 @@ fn outline_keeps_the_camera_border_beside_its_near_coplanar_presentation_plate()
     fixture.assert_occlusion()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StrokeWidth {
+    minimum: usize,
+    maximum: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CameraEdge {
+    Bottom,
+    Right,
+}
+
+impl CameraEdge {
+    const fn map_point(self, point: Vec2) -> Vec2 {
+        match self {
+            Self::Bottom => point,
+            Self::Right => Vec2::new(point.y, point.x),
+        }
+    }
+
+    fn measure_width(self, pixels: &[u8], corners: &[Vec2]) -> StrokeWidth {
+        let side = usize::from(SIDE);
+        let rgba = pixels.as_chunks::<4>().0;
+        let mut minimum = side;
+        let mut maximum = 0;
+        for pair in corners.windows(2) {
+            let start = self.map_point(pair[0]);
+            let end = self.map_point(pair[1]);
+            for line in start.x.round().to_usize()..end.x.round().to_usize() {
+                let fraction = (line.to_f32() + 0.5 - start.x) / (end.x - start.x);
+                let outside = start.lerp(end, fraction).y.round().to_usize();
+                let pixel = |offset: usize| {
+                    let point = self.map_point(Vec2::new(line.to_f32(), offset.to_f32()));
+                    rgba[point.y.to_usize() * side + point.x.to_usize()]
+                };
+                // MSAA can dim the grey boundary. The mask still uses pixel centers.
+                let [r, g, b, ..] = pixel(outside - 1);
+                assert!(
+                    r > 0 && r == g && g == b,
+                    "{self:?} line {line} lost grey at {}: {r} {g} {b}",
+                    outside - 1
+                );
+                let width = (outside..side)
+                    .take_while(|&offset| is_blue_outline(pixel(offset)))
+                    .count();
+                minimum = minimum.min(width);
+                maximum = maximum.max(width);
+            }
+        }
+        assert!(
+            minimum < side,
+            "no projected samples on {self:?}: {corners:?}"
+        );
+        StrokeWidth { minimum, maximum }
+    }
+}
+
+fn project_camera_point(world: &mut World, point: Vec3) -> Result<Vec2, String> {
+    let (camera, transform) = world
+        .query_filtered::<(&Camera, &GlobalTransform), With<Camera3d>>()
+        .single(world)
+        .map_err(|error| error.to_string())?;
+    camera
+        .world_to_viewport(transform, point)
+        .map_err(|error| error.to_string())
+}
+
+fn check_camera_foreground(
+    fixture: &mut OutlineDepthFixture,
+    foreground: Entity,
+    rotation: Quat,
+    edge_x: f32,
+) -> Result<(), String> {
+    // Cover the right edge with the 0.5 mm foreground body.
+    let cover = Transform {
+        translation: rotation * Vec3::new(1.0, 0.0, 0.0005),
+        rotation,
+        scale: Vec3::new(4.0, 1.0, 1.0),
+    };
+    fixture.app.world_mut().entity_mut(foreground).insert(cover);
+    let covered = rendered_depth_pixels(fixture)?;
+    let world = fixture.app.world_mut();
+    let mut boundary = |y| -> Result<usize, String> {
+        let left = project_camera_point(world, cover.transform_point(Vec3::new(-0.125, y, 0.02)))?;
+        let right = project_camera_point(world, cover.transform_point(Vec3::new(0.125, y, 0.02)))?;
+        let fraction = (edge_x - left.x) / (right.x - left.x);
+        Ok(left.lerp(right, fraction).y.round().to_usize())
+    };
+    let bottom = boundary(-0.5)?;
+    let top = boundary(0.5)?;
+    assert!(top < bottom, "foreground misses the edge: {top}..{bottom}");
+    let side = usize::from(SIDE);
+    for row in top..bottom {
+        let strip = &covered.as_chunks::<4>().0[row * side + side / 2..(row + 1) * side];
+        assert!(
+            strip.iter().any(|p| p[0] > 180 && p[1] < 120)
+                && !strip.iter().copied().any(is_blue_outline),
+            "foreground failed to hide row {row} of {top}..{bottom} at x={edge_x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_outline_keeps_even_width_at_oblique_angles() -> Result<(), String> {
+    let mut measurements = Vec::new();
+    for projection in [
+        DepthTestProjection::Orthographic,
+        DepthTestProjection::Perspective,
+    ] {
+        for msaa in [Msaa::Off, Msaa::Sample4] {
+            let mut fixture = OutlineDepthFixture::with_foreground(0.4, -1.8, 0.25, 0..0);
+            fixture.add_camera_presentation_plate()?;
+            let world = fixture.app.world_mut();
+            let camera = world
+                .query_filtered::<Entity, With<Camera3d>>()
+                .single(world)
+                .map_err(|error| error.to_string())?;
+            world.entity_mut(camera).insert(msaa);
+            if matches!(projection, DepthTestProjection::Orthographic) {
+                world
+                    .entity_mut(camera)
+                    .insert(Projection::Orthographic(OrthographicProjection {
+                        far: 8.0,
+                        scaling_mode: ScalingMode::FixedVertical {
+                            viewport_height: 4.0,
+                        },
+                        ..OrthographicProjection::default_3d()
+                    }));
+            }
+            let foreground = world
+                .query_filtered::<Entity, (With<Mesh3d>, Without<Outline>, Without<OutlineBarrier>)>()
+                .single(world)
+                .map_err(|error| error.to_string())?;
+            for degrees in [20_u16, 37, 45, 60] {
+                let rotation = Quat::from_rotation_y(f32::from(degrees).to_radians());
+                let world = fixture.app.world_mut();
+                world
+                    .entity_mut(foreground)
+                    .insert(Transform::from_xyz(-1.8, 0.0, 0.4));
+                world
+                    .entity_mut(fixture.outlined_body)
+                    .insert(Transform::from_rotation(rotation));
+                let pixels = rendered_depth_pixels(&mut fixture)?;
+                let world = fixture.app.world_mut();
+                let mut project =
+                    |x, y, z| project_camera_point(world, rotation * Vec3::new(x, y, z));
+                let lower_right = project(1.0, -1.0, 0.02)?;
+                let bottom = CameraEdge::Bottom.measure_width(
+                    &pixels,
+                    &[
+                        project(-1.0, -1.0, -0.02)?,
+                        project(-1.0, -1.0, 0.02)?,
+                        lower_right,
+                    ],
+                );
+                let right = CameraEdge::Right
+                    .measure_width(&pixels, &[project(1.0, 1.0, 0.02)?, lower_right]);
+                println!("{projection:?} {msaa:?} {degrees}: {bottom:?} {right:?}");
+                measurements.push((projection, msaa, degrees, bottom, right));
+                check_camera_foreground(&mut fixture, foreground, rotation, lower_right.x)?;
+            }
+        }
+    }
+    for &(_, _, _, bottom, right) in &measurements {
+        for StrokeWidth { minimum, maximum } in [bottom, right] {
+            assert!(
+                minimum >= 3 && maximum - minimum <= 1,
+                "uneven Camera outline: {measurements:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn opaque_body_hides_the_outline_of_a_nearly_edge_on_side() -> Result<(), String> {
+    // At 0.25 mm per pixel the 0.279 mm side spans one pixel center.
+    let rotation = Quat::from_rotation_y(2_f32.to_radians());
+    let side_center = rotation * Vec3::new(-0.004, 0.0, 0.0);
+    let mut fixture =
+        OutlineDepthFixture::with_foreground(side_center.z + 0.005 - 0.02, -0.006, 0.012, 80..128);
+    let world = fixture.app.world_mut();
+    let mut lens = world
+        .query_filtered::<&mut Projection, With<Camera3d>>()
+        .single_mut(world)
+        .map_err(|error| error.to_string())?;
+    *lens = Projection::Orthographic(OrthographicProjection {
+        far: 8.0,
+        scaling_mode: ScalingMode::FixedVertical {
+            viewport_height: 0.064,
+        },
+        ..OrthographicProjection::default_3d()
+    });
+    // Put the middle of the left side at column 112. The foreground
+    // covers the left half of the cube and the entire left stroke.
+    world.entity_mut(fixture.outlined_body).insert(Transform {
+        translation: Vec3::X * (-0.003_875 - side_center.x),
+        rotation,
+        scale: Vec3::new(0.004, 0.004, 0.2),
+    });
+    let pixels = rendered_depth_pixels(&mut fixture)?;
+    for row in 112..144 {
+        let start = row * usize::from(SIDE);
+        let strip = &pixels.as_chunks::<4>().0[start + 108..start + 112];
+        assert!(
+            strip.iter().all(|p| p[0] > 180 && p[1] < 120),
+            "hidden side at row {row}: {strip:?}"
+        );
+    }
+    Ok(())
+}
+
 impl Drop for OutlineDepthFixture {
     fn drop(&mut self) {
         // Compiler tasks borrow the GPU: finish them before dropping the App,

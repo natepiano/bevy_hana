@@ -94,6 +94,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     return out;
 }
 
+// Limit the scale to cos(80°) so a nearly edge-on face cannot hide a real foreground gap.
+const MIN_NORMAL_SCALE: f32 = 0.173648;
+
 @fragment
 fn fragment(vertex: VertexOutput) -> FragmentOutput {
     let depth = vertex.position.z;
@@ -104,18 +107,28 @@ fn fragment(vertex: VertexOutput) -> FragmentOutput {
     output.flood_data = vec4<f32>(vertex.position.xy, outline.width, depth);
     // RT1: color.rgb, priority
     output.appearance_data = vec4<f32>(outline.color.rgb * outline.intensity, outline.priority);
-    // RT2: owner ID (x) and overlap factor (y). Hull fragments compare x against
-    // their own owner ID; the jump-flood compose pass reads both to decide whether
-    // an outline may draw over another group's outlined surface.
-    // The remaining channels describe this surface's view distance and the
-    // orthographic depth change per metre (zero for a perspective view). Compose
-    // compares foreground gaps in metres, not projection-dependent reverse-Z.
-    let view_distance = -position_world_to_view(vertex.world_position.xyz).z;
-    let orthographic_depth_per_meter = select(
-        0.0, view.clip_from_view[2].z, view.clip_from_view[3].w == 1.0,
-    );
+    // RT2 stores the owner ID in x. The sign of y selects merged (negative)
+    // or separate (positive) outlines. Its magnitude converts a view Z gap
+    // to a gap along the face normal. Compose uses z for view distance and
+    // w for orthographic depth per metre (zero in perspective).
+    let surface = position_world_to_view(vertex.world_position.xyz);
+    let view_distance = -surface.z;
+    let orthographic = view.clip_from_view[3].w == 1.0;
+    let orthographic_depth_per_meter = select(0.0, view.clip_from_view[2].z, orthographic);
+
+    // Helper invocations extrapolate this triangle at silhouette pixels.
+    // Both derivatives therefore stay in its plane even at the last pixel.
+    let normal = cross(dpdx(surface), dpdy(surface));
+    // A unit change in view Z follows a longer ray away from the optical axis.
+    let ray = select(surface / max(view_distance, 0.000001), vec3<f32>(0.0, 0.0, -1.0), orthographic);
+    let area = length(normal);
+    var normal_scale = 1.0;
+    if area > 0.0 {
+        normal_scale = max(abs(dot(normal, ray)) / area, MIN_NORMAL_SCALE);
+    }
+    let signed_scale = select(-normal_scale, normal_scale, outline.overlap != 0.0);
     output.owner_data = vec4<f32>(
-        outline.owner_data.x, outline.overlap, view_distance, orthographic_depth_per_meter,
+        outline.owner_data.x, signed_scale, view_distance, orthographic_depth_per_meter,
     );
 
     return output;

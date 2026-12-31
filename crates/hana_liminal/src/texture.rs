@@ -49,8 +49,8 @@ pub(crate) struct FloodTextures {
     pub(crate) outline_depth: Texture,
     /// Stores mask `appearance_data`: color in rgb and priority in alpha.
     pub(crate) appearance:    CachedTexture,
-    /// Stores mask `owner_data`: owner ID in x and overlap factor in y, read by
-    /// the hull and jump-flood compose shaders for group-aware overlap resolution.
+    /// Hull and compose read the owner ID in x. Compose uses the magnitude of y
+    /// to convert view Z gaps to normal gaps. Negative y marks merged outlines.
     /// Compose uses z for view distance and w for orthographic depth per metre.
     pub(crate) owner:         CachedTexture,
 }

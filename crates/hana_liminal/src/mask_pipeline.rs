@@ -136,9 +136,8 @@ impl SpecializedMeshPipeline for MeshMaskPipeline {
                 write_mask: ColorWrites::ALL,
             }),
             // RT2 maps to `FloodTextures::owner` and mask `owner_data`: owner ID
-            // in x and overlap factor in y, read by both the hull and jump-flood
-            // compose shaders for group-aware overlap resolution.
-            // z carries view distance; w carries orthographic depth per metre.
+            // in x, normal scale in y (negative for merged outlines), view
+            // distance in z and orthographic depth per metre in w.
             Some(ColorTargetState {
                 format:     TextureFormat::Rgba32Float,
                 blend:      None,
