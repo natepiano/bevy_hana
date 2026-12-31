@@ -104,7 +104,7 @@ pub(super) fn flush_editor_tree_replacements(world: &mut World) { world.flush();
 pub(super) fn compute_panel_layouts(
     mut panels: Query<(
         Entity,
-        Ref<DiegeticPanel>,
+        &mut DiegeticPanel,
         &mut DiegeticPanelChangeClassification,
         &mut ScaledLayoutTreeCache,
         Option<&mut PanelScrollViews>,
@@ -145,7 +145,7 @@ pub(super) fn compute_panel_layouts(
         caps: measurers.caps.clone(),
     };
 
-    for (entity, panel_ref, mut tree_change, mut scaled_tree_cache, mut views) in &mut panels {
+    for (entity, mut panel_ref, mut tree_change, mut scaled_tree_cache, mut views) in &mut panels {
         let views_changed = views.as_ref().is_some_and(DetectChanges::is_changed);
         let panel_changed = panel_ref.is_changed();
         let pending_some = tree_change.pending().is_some();
@@ -165,11 +165,13 @@ pub(super) fn compute_panel_layouts(
             resolved_font_unit.map_or(defaults.panel_font_unit, |resolved| resolved.0.0);
         let refreshed = refresh_panel_layout(
             entity,
-            &panel_ref,
+            &mut panel_ref,
             &mut tree_change,
             &mut scaled_tree_cache,
             &mut computed,
-            views.as_deref(),
+            views
+                .as_mut()
+                .map(DetectChangesMut::bypass_change_detection),
             font_unit.to_points(),
             font_unit_changed,
             views_changed,
@@ -194,11 +196,11 @@ pub(super) fn compute_panel_layouts(
 
 fn refresh_panel_layout(
     entity: Entity,
-    panel: &DiegeticPanel,
+    panel: &mut Mut<'_, DiegeticPanel>,
     tree_change: &mut DiegeticPanelChangeClassification,
     scaled_tree_cache: &mut Mut<'_, ScaledLayoutTreeCache>,
     computed: &mut Mut<'_, ComputedDiegeticPanel>,
-    views: Option<&PanelScrollViews>,
+    mut views: Option<&mut PanelScrollViews>,
     font_to_points: f32,
     font_unit_changed: bool,
     views_changed: bool,
@@ -256,19 +258,31 @@ fn refresh_panel_layout(
         return true;
     }
 
-    let result = solve_panel_with_caret_history(
-        scaled_tree,
-        computed,
-        cached_measure,
-        rich_measure,
-        viewport_width,
-        viewport_height,
-        views,
-        layout_to_points,
-    );
-
-    commit_layout_result(computed, panel, scaled_tree, result, entity);
-    let layout_change = (font_unit_changed || views_changed)
+    let solve = |panel: &DiegeticPanel,
+                 computed: &mut ComputedDiegeticPanel,
+                 views: Option<&PanelScrollViews>| {
+        let result = solve_panel_with_caret_history(
+            scaled_tree,
+            computed,
+            cached_measure,
+            rich_measure,
+            panel.width() * layout_to_points,
+            panel.height() * layout_to_points,
+            views,
+            layout_to_points,
+        );
+        commit_layout_result(computed, panel, scaled_tree, result, entity);
+    };
+    solve(panel, computed, views.as_deref());
+    let resized = fit_world_panel(panel, computed);
+    if resized {
+        // Preserve the caret and scroll positions that the next frame would use.
+        if let Some(views) = &mut views {
+            views.reconcile(computed, panel.tree());
+        }
+        solve(panel, computed, views.as_deref());
+    }
+    let layout_change = (resized || font_unit_changed || views_changed)
         .then_some(LayoutTreeChange::LayoutAffecting)
         .or(pending_change);
     events::trigger_panel_changed(
@@ -465,16 +479,39 @@ fn panel_surface_bounds(result: &LayoutResult) -> Option<BoundingBox> {
     result.computed.first().map(|computed| computed.bounds)
 }
 
-/// Resolves `Fit`-axis world panels to their panel-surface bounds.
-///
-/// Runs after [`compute_panel_layouts`] writes the layout result. For each
-/// world panel whose width or height is `Sizing::Fit { min, max }`, reads
-/// the computed root bounds (in layout points) and shrinks the panel's
-/// physical width / height to match, clamped to `[min, max]`.
-///
-/// Screen panels resolve their own dynamic sizing earlier in the pipeline
-/// via `position_screen_space_panels` + `resolve_screen_axis`, so this
-/// system only touches world panels.
+/// Applies the solved root size to each world `Fit` axis.
+/// A size change needs a second solve before other systems read the viewport.
+fn fit_world_panel(panel: &mut Mut<'_, DiegeticPanel>, computed: &ComputedDiegeticPanel) -> bool {
+    let CoordinateSpace::World { width, height } = *panel.coordinate_space() else {
+        return false;
+    };
+    let Some(bounds) = computed.layout().solved().and_then(panel_surface_bounds) else {
+        return false;
+    };
+    let scale = panel.layout_unit().to_points();
+    if scale <= 0.0 {
+        return false;
+    }
+    let mut resized = false;
+    if let Sizing::Fit { min, max } = width {
+        let fitted = (bounds.width / scale).clamp(min.value, max.value);
+        if (panel.width() - fitted).abs() > PANEL_RESIZE_EPSILON {
+            panel.set_width(fitted);
+            resized = true;
+        }
+    }
+    if let Sizing::Fit { min, max } = height {
+        let fitted = (bounds.height / scale).clamp(min.value, max.value);
+        if (panel.height() - fitted).abs() > PANEL_RESIZE_EPSILON {
+            panel.set_height(fitted);
+            resized = true;
+        }
+    }
+    resized
+}
+
+/// Publishes world panel dimensions after layout.
+/// A root that still changes with the new viewport needs another size correction.
 pub(super) fn resolve_world_panel_fit(
     mut panels: Query<(
         Entity,
@@ -485,32 +522,10 @@ pub(super) fn resolve_world_panel_fit(
     mut commands: Commands,
 ) {
     for (entity, mut panel, computed, mut last_dimensions) in &mut panels {
-        let (w_sizing, h_sizing) = match panel.coordinate_space() {
-            CoordinateSpace::World { width, height } => (*width, *height),
-            CoordinateSpace::Screen { .. } => continue,
-        };
-
-        if let Some(bounds) = computed.layout().solved().and_then(panel_surface_bounds) {
-            let layout_to_points = panel.layout_unit().to_points();
-            if layout_to_points > 0.0 {
-                let horizontal_content = bounds.width / layout_to_points;
-                let vertical_content = bounds.height / layout_to_points;
-
-                if let Sizing::Fit { min, max } = w_sizing {
-                    let clamped = horizontal_content.clamp(min.value, max.value);
-                    if (panel.width() - clamped).abs() > PANEL_RESIZE_EPSILON {
-                        panel.set_width(clamped);
-                    }
-                }
-                if let Sizing::Fit { min, max } = h_sizing {
-                    let clamped = vertical_content.clamp(min.value, max.value);
-                    if (panel.height() - clamped).abs() > PANEL_RESIZE_EPSILON {
-                        panel.set_height(clamped);
-                    }
-                }
-            }
+        if matches!(panel.coordinate_space(), CoordinateSpace::Screen { .. }) {
+            continue;
         }
-
+        fit_world_panel(&mut panel, computed);
         events::trigger_panel_dimensions_changed(
             &mut commands,
             entity,
@@ -540,6 +555,7 @@ mod tests {
     use bevy::input::keyboard::NativeKey;
     use bevy::prelude::App;
     use bevy::prelude::Color;
+    use bevy::prelude::DetectChanges;
     use bevy::prelude::Entity;
     use bevy::prelude::KeyCode;
     use bevy::prelude::MinimalPlugins;
@@ -1076,6 +1092,102 @@ mod tests {
             .get::<DiegeticPanel>(entity)
             .expect("panel should exist");
         assert_eq!(u64::from(panel.tree_revision()), 2);
+    }
+
+    /// Stacks the words in a root that takes its size from them.
+    fn fit_text_tree(words: [&str; 2]) -> LayoutTree {
+        let mut builder =
+            LayoutBuilder::with_root(El::column().width(Sizing::FIT).height(Sizing::FIT));
+        for word in words {
+            builder.text((word, TextStyle::new(Mm(6.0))));
+        }
+        builder.build()
+    }
+
+    fn fit_text_panel(app: &mut App) -> Entity {
+        let panel = DiegeticPanel::world()
+            .size(Fit, Fit)
+            .with_tree(fit_text_tree(["three", "one"]))
+            .build()
+            .expect("Fit panel should build");
+        let entity = app.world_mut().spawn(panel).id();
+        app.update();
+        entity
+    }
+
+    #[test]
+    fn world_fit_panel_settles_a_new_word_width_in_one_update() {
+        let mut app = make_app();
+        let entity = fit_text_panel(&mut app);
+        app.init_resource::<PanelChangeEventLog>();
+        app.add_observer(record_panel_changed_event);
+        let old_width = app
+            .world()
+            .entity(entity)
+            .get::<DiegeticPanel>()
+            .expect("panel")
+            .width();
+        app.world_mut()
+            .commands()
+            .set_tree(entity, fit_text_tree(["two", "one"]))
+            .expect("valid text");
+        app.update();
+
+        let current = app.world().entity(entity);
+        let panel = current.get_ref::<DiegeticPanel>().expect("panel");
+        let computed = current.get_ref::<ComputedDiegeticPanel>().expect("layout");
+        let scale = panel.layout_unit().to_points();
+        assert!(panel.width() < old_width);
+        let result = computed.layout().solved().expect("solved layout");
+        let bounds = panel_surface_bounds(result).expect("root bounds");
+        assert_close(panel.width(), bounds.width / scale);
+        assert_close(panel.height(), bounds.height / scale);
+        assert!(result.solved_for_viewport(panel.width() * scale, panel.height() * scale));
+        let ticks = (panel.last_changed(), computed.last_changed());
+        app.update();
+
+        let current = app.world().entity(entity);
+        assert_eq!(
+            current
+                .get_ref::<DiegeticPanel>()
+                .expect("panel")
+                .last_changed(),
+            ticks.0
+        );
+        assert_eq!(
+            current
+                .get_ref::<ComputedDiegeticPanel>()
+                .expect("layout")
+                .last_changed(),
+            ticks.1
+        );
+        let changes = &app.world().resource::<PanelChangeEventLog>().0;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, PanelChangeKind::LayoutAffecting);
+    }
+
+    #[test]
+    fn world_fit_panel_solves_once_when_new_words_keep_its_size() {
+        let mut app = make_app();
+        let entity = fit_text_panel(&mut app);
+        let before = app
+            .world()
+            .entity(entity)
+            .get::<ComputedDiegeticPanel>()
+            .expect("layout")
+            .layout_solves();
+        app.world_mut()
+            .commands()
+            .set_tree(entity, fit_text_tree(["three", "four"]))
+            .expect("valid text");
+        app.update();
+        let after = app
+            .world()
+            .entity(entity)
+            .get::<ComputedDiegeticPanel>()
+            .expect("layout")
+            .layout_solves();
+        assert_eq!(after, before + 1);
     }
 
     #[test]

@@ -754,6 +754,9 @@ const fn empty_clip() -> BoundingBox {
 /// line pitch; any single-line glyph run yields the style's line height.
 const SCROLL_LINE_PROBE_TEXT: &str = "M";
 
+// Many rows can accumulate several f32 steps, but 0.01 points remains invisible.
+const SCROLL_HEIGHT_TOLERANCE_POINTS: f32 = 0.01;
+
 /// Collects the solved state of each scrolling parent during positioning,
 /// measuring its wheel line pitch with the engine's text measurer.
 pub(super) struct ScrollSolver<'a> {
@@ -952,6 +955,13 @@ fn child_stack_context<'a, const VIEWS: bool>(
             }
             pending.extend_from_slice(tree.children_of(index));
         }
+    }
+    let excess_height = child_content_size.y - content_box.size.y;
+    if parent.overflow.scrolls_vertically()
+        && excess_height > 0.0
+        && excess_height <= SCROLL_HEIGHT_TOLERANCE_POINTS
+    {
+        child_content_size.y = content_box.size.y;
     }
     let max_scroll = Vec2::new(
         (child_content_size.x - content_box.size.x).max(0.0),
@@ -1634,7 +1644,9 @@ mod tests {
     use std::sync::Arc;
 
     use bevy::color::Color;
+    use bevy::math::Vec2;
 
+    use crate::DiegeticTextMeasurer;
     use crate::PanelElementId;
     use crate::layout::AlignX;
     use crate::layout::AlignY;
@@ -1742,6 +1754,40 @@ mod tests {
             assert_near(color.alpha, if expected < 0.5 { 0.506_25 } else { 0.405 });
         }
         Ok(())
+    }
+
+    #[test]
+    fn vertical_scroll_ignores_rounding_but_shows_a_thumb_for_one_point() {
+        let engine = LayoutEngine::new(DiegeticTextMeasurer::default().measure_fn);
+        let height = 100.0_f32;
+        for (content, distance, draws_thumb) in
+            [(height.next_up(), 0.0, false), (height + 1.0, 1.0, true)]
+        {
+            let mut builder = LayoutBuilder::new(100.0, height);
+            builder.with(
+                El::column()
+                    .size(100.0, height)
+                    .scroll_view_from_end("body"),
+                |builder| {
+                    builder.with(El::new().size(100.0, content), |_| {});
+                },
+            );
+            let result = engine.compute(&builder.build(), 100.0, height, 1.0);
+            let scroll = &result.scrolls[0];
+            let expected = Vec2::new(0.0, distance);
+            assert_eq!(scroll.content_points - scroll.viewport_points, expected);
+            assert_eq!(scroll.offset_points, expected);
+            let has_thumb = result.commands.iter().any(|command| {
+                matches!(
+                    command.kind,
+                    RenderCommandKind::Rectangle {
+                        source: RectangleSource::ScrollIndicator,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(has_thumb, draws_thumb);
+        }
     }
 
     #[test]
