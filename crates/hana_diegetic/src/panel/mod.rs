@@ -355,8 +355,7 @@ impl Plugin for HeadlessLayoutPlugin {
                     anchoring::refresh_world_anchor_globals
                         .after(AnchorSystems::AnimatePose)
                         .before(anchoring::write_panel_anchor_offsets)
-                        .before(AnchorSystems::Resolve)
-                        .run_if(anchoring::world_anchor_transform_inputs_changed),
+                        .before(AnchorSystems::Resolve),
                     hana_valence::resolve_anchors.in_set(AnchorSystems::Resolve),
                 ),
             );

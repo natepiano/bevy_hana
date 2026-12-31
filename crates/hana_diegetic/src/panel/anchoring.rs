@@ -12,10 +12,15 @@
 //! coordinate-space positioners. World sources may target world panels or
 //! reified widgets in the same coordinate space.
 
+use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::ecs::query::Allow;
 use bevy::ecs::query::QueryEntityError;
+use bevy::prelude::Added;
 use bevy::prelude::Camera;
 use bevy::prelude::Changed;
 use bevy::prelude::ChildOf;
+use bevy::prelude::Children;
 use bevy::prelude::Commands;
 use bevy::prelude::Component;
 use bevy::prelude::DetectChanges;
@@ -24,14 +29,18 @@ use bevy::prelude::Entity;
 use bevy::prelude::GlobalTransform;
 use bevy::prelude::In;
 use bevy::prelude::Insert;
+use bevy::prelude::Local;
 use bevy::prelude::On;
 use bevy::prelude::Or;
+use bevy::prelude::ParamSet;
 use bevy::prelude::Query;
 use bevy::prelude::Ref;
 use bevy::prelude::Reflect;
 use bevy::prelude::ReflectDefault;
 use bevy::prelude::Remove;
 use bevy::prelude::RemovedComponents;
+#[cfg(test)]
+use bevy::prelude::ResMut;
 use bevy::prelude::Transform;
 use bevy::prelude::Vec2;
 use bevy::prelude::Vec3;
@@ -524,33 +533,83 @@ pub(crate) fn world_attachment_is_ready(
     relation.target() == target && diagnostics.current().all(|entry| entry.source != source)
 }
 
-/// Refreshes the stored world transforms consumed by the anchor resolver.
-///
-/// Bevy's ordinary transform propagation runs after
-/// [`AnchorSystems::Resolve`](hana_valence::AnchorSystems::Resolve).
-/// Without this pre-resolve refresh, a target whose local [`Transform`] changed
-/// earlier in the frame still presents its previous-frame [`GlobalTransform`]
-/// to Valence, making every dependent trail by one frame. Computing the current
-/// value from the target's local hierarchy between animation and resolution,
-/// in the same parent-first order as Bevy's later transform propagation, lets
-/// the resolver place dependents from the same-frame target pose without a
-/// rounding-only rewrite of still targets. Only roots without
-/// [`ValenceAnchoredTo`] are refreshed here; Valence computes attached
-/// dependents in graph order during its following resolve pass. The equality
-/// gate preserves quiet change ticks when the pose is unchanged.
+#[cfg(test)]
+#[derive(bevy::prelude::Resource, Default)]
+pub(crate) struct AnchorPoseComputations(Vec<Entity>);
+
+/// A skipped schedule can outlive the removal messages. In that case check every participant.
+fn missed_anchor_removal<T: Component>(removed: &RemovedComponents<T>) -> bool {
+    removed
+        .messages()
+        .is_some_and(|messages| removed.reader().missed_messages(messages) != 0)
+}
+
+/// Refresh the affected targets before Valence resolves their dependents.
+/// Bevy propagates poses later. Use the same multiplication order to avoid rounding differences.
 pub(crate) fn refresh_world_anchor_globals(
+    moved: Query<Entity, Changed<Transform>>,
+    reparented: Query<Entity, Changed<ChildOf>>,
+    disabled: Query<Entity, Added<Disabled>>,
+    mut removed_transforms: RemovedComponents<Transform>,
+    mut removed_parents: RemovedComponents<ChildOf>,
+    mut detached: RemovedComponents<ValenceAnchoredTo>,
+    mut enabled: RemovedComponents<Disabled>,
+    children: Query<&Children, Allow<Disabled>>,
+    mut pending: Local<Vec<Entity>>,
+    mut affected: Local<EntityHashSet>,
+    #[cfg(test)] mut computations: Option<ResMut<AnchorPoseComputations>>,
     local_transforms: Query<&Transform>,
     parents: Query<&ChildOf>,
-    mut participants: Query<
-        (Entity, &mut GlobalTransform),
-        (
-            Or<(With<ResolvedAnchorGeometry>, With<Camera>)>,
-            With<Transform>,
-            Without<ValenceAnchoredTo>,
-        ),
-    >,
+    mut targets: ParamSet<(
+        Query<
+            Entity,
+            (
+                Or<(With<ResolvedAnchorGeometry>, With<Camera>)>,
+                Or<(
+                    Added<ResolvedAnchorGeometry>,
+                    Added<Camera>,
+                    Changed<GlobalTransform>,
+                )>,
+            ),
+        >,
+        Query<
+            (Entity, &mut GlobalTransform),
+            (
+                Or<(With<ResolvedAnchorGeometry>, With<Camera>)>,
+                With<Transform>,
+                Without<ValenceAnchoredTo>,
+            ),
+        >,
+    )>,
 ) {
-    for (entity, mut global_transform) in &mut participants {
+    let missed = missed_anchor_removal(&removed_transforms)
+        || missed_anchor_removal(&removed_parents)
+        || missed_anchor_removal(&detached)
+        || missed_anchor_removal(&enabled);
+    pending.extend(&moved);
+    pending.extend(&reparented);
+    pending.extend(&disabled);
+    pending.extend(removed_transforms.read());
+    pending.extend(removed_parents.read());
+    pending.extend(enabled.read());
+    // Overlapping branches share one traversal. A new participant alone does not move its children.
+    while let Some(entity) = pending.pop() {
+        if affected.insert(entity)
+            && let Ok(descendants) = children.get(entity)
+        {
+            pending.extend(descendants.iter());
+        }
+    }
+    affected.extend(targets.p0().iter());
+    affected.extend(detached.read());
+    let mut participants = targets.p1();
+    if missed {
+        affected.extend(participants.iter().map(|(entity, _)| entity));
+    }
+    for entity in affected.drain() {
+        let Ok((_, mut global_transform)) = participants.get_mut(entity) else {
+            continue;
+        };
         let Ok(local_transform) = local_transforms.get(entity) else {
             continue;
         };
@@ -572,24 +631,16 @@ pub(crate) fn refresh_world_anchor_globals(
         let Some(root_transform) = local_chain.pop() else {
             continue;
         };
+        #[cfg(test)]
+        if let Some(counts) = &mut computations {
+            counts.0.push(entity);
+        }
         let mut current = GlobalTransform::from(root_transform);
         while let Some(local_transform) = local_chain.pop() {
             current = current.mul_transform(local_transform);
         }
         global_transform.set_if_neq(current);
     }
-}
-
-pub(super) fn world_anchor_transform_inputs_changed(
-    changed_transforms: Query<(), Changed<Transform>>,
-    changed_parents: Query<(), Changed<ChildOf>>,
-    mut removed_transforms: RemovedComponents<Transform>,
-    mut removed_parents: RemovedComponents<ChildOf>,
-) -> bool {
-    changed_transforms.iter().next().is_some()
-        || changed_parents.iter().next().is_some()
-        || removed_transforms.read().next().is_some()
-        || removed_parents.read().next().is_some()
 }
 
 /// Offset from a target panel or reified widget anchor point.
@@ -1047,6 +1098,7 @@ mod tests {
     use bevy::ecs::world::CommandQueue;
     use bevy::prelude::App;
     use bevy::prelude::AppTypeRegistry;
+    use bevy::prelude::Camera;
     use bevy::prelude::ChildOf;
     use bevy::prelude::Commands;
     use bevy::prelude::DetectChanges;
@@ -1078,6 +1130,7 @@ mod tests {
     use hana_valence::ResolvedAnchorGeometry;
     use hana_valence::ResolvedAnchorOffset;
 
+    use super::AnchorPoseComputations;
     use super::AnchoredWorldPanelPose;
     use super::PanelAnchorOffset;
     use super::PanelAttachment;
@@ -1690,6 +1743,118 @@ mod tests {
             panel_anchor_point(&app, source, Anchor::Center),
             target_pin + Vec3::Z * 0.5,
         );
+    }
+
+    #[test]
+    fn world_anchor_refresh_computes_only_affected_participants() {
+        let mut app = App::new();
+        app.init_resource::<AnchorPoseComputations>()
+            .add_systems(PostUpdate, super::refresh_world_anchor_globals);
+        let (root, parent, target) = spawn_pocket_like_anchor_chain(&mut app);
+        let world = app.world_mut();
+        world.entity_mut(target).insert(Camera::default());
+        let sibling = world.spawn((Camera::default(), ChildOf(parent))).id();
+        let preview = world.spawn(Transform::default()).id();
+        let new = world.spawn(Transform::from_xyz(0.1, 0.2, 0.3)).id();
+        let centre = hana_valence::AnchorSite::from(Anchor::Center);
+        let attached = world
+            .spawn((
+                Camera::default(),
+                Transform::from_xyz(0.4, 0.5, 0.6),
+                ValenceAnchoredTo::new(target, centre, centre),
+            ))
+            .id();
+        app.update();
+        check_anchor_computations(&mut app, &[]);
+        for _ in 0..4 {
+            app.world_mut()
+                .entity_mut(preview)
+                .get_mut::<Transform>()
+                .expect("preview")
+                .rotate_y(0.1);
+            check_anchor_computations(&mut app, &[]);
+        }
+        for (change, expected) in [
+            (AnchorChange::Move(target), &[target][..]),
+            (AnchorChange::WriteGlobal(target), &[target]),
+            (AnchorChange::Move(root), &[target, sibling]),
+            (AnchorChange::Reparent(target, root), &[target]),
+            (AnchorChange::Unparent(target), &[target]),
+            (AnchorChange::AddGeometry(new), &[new]),
+            (AnchorChange::Detach(attached), &[attached]),
+        ] {
+            change.apply(app.world_mut());
+            check_anchor_computations(&mut app, expected);
+        }
+    }
+
+    enum AnchorChange {
+        Move(Entity),
+        WriteGlobal(Entity),
+        Reparent(Entity, Entity),
+        Unparent(Entity),
+        AddGeometry(Entity),
+        Detach(Entity),
+    }
+
+    impl AnchorChange {
+        /// Use the world to change the participant or its hierarchy before the next refresh.
+        fn apply(self, world: &mut World) {
+            match self {
+                Self::Move(entity) => {
+                    world.entity_mut(entity).insert(
+                        Transform::from_xyz(0.3, 0.5, 0.8)
+                            .with_rotation(Quat::from_rotation_y(0.7)),
+                    );
+                },
+                Self::WriteGlobal(entity) => {
+                    world.entity_mut(entity).insert(GlobalTransform::IDENTITY);
+                },
+                Self::Reparent(entity, parent) => {
+                    world.entity_mut(entity).insert(ChildOf(parent));
+                },
+                Self::Unparent(entity) => {
+                    world.entity_mut(entity).remove::<ChildOf>();
+                },
+                Self::AddGeometry(entity) => {
+                    world
+                        .entity_mut(entity)
+                        .insert(ResolvedAnchorGeometry::try_new([], []).expect("empty geometry"));
+                },
+                Self::Detach(entity) => {
+                    world.entity_mut(entity).remove::<ValenceAnchoredTo>();
+                },
+            }
+        }
+    }
+
+    fn check_anchor_computations(app: &mut App, expected: &[Entity]) {
+        app.world_mut()
+            .resource_mut::<AnchorPoseComputations>()
+            .0
+            .clear();
+        app.update();
+        let world = app.world();
+        let computed = &world.resource::<AnchorPoseComputations>().0;
+        assert_eq!(
+            computed.len(),
+            expected.len(),
+            "{computed:?} versus {expected:?}"
+        );
+        for &entity in expected {
+            assert!(computed.contains(&entity));
+            let mut chain = vec![entity];
+            let mut current = entity;
+            while let Some(parent) = world.get::<ChildOf>(current) {
+                current = parent.parent();
+                chain.push(current);
+            }
+            let mut full = GlobalTransform::from(transform(app, chain.pop().expect("root")));
+            for child in chain.into_iter().rev() {
+                full = full.mul_transform(transform(app, child));
+            }
+            assert_eq!(world.get::<GlobalTransform>(entity), Some(&full));
+        }
     }
 
     #[test]

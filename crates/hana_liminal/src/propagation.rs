@@ -1,3 +1,7 @@
+#[cfg(test)]
+use std::cell::Cell;
+
+use bevy::ecs::component::ComponentIdFor;
 use bevy::ecs::system::ParamSet;
 use bevy::prelude::Add;
 use bevy::prelude::Changed;
@@ -86,6 +90,11 @@ pub(crate) fn propagate_outline_to_descendants(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ANCESTOR_WALKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Inherit from the current parent on insertion or reparenting, including meshes
 /// under a moved branch. Empty non-mesh children need no ancestor walk.
 pub(crate) fn propagate_outline_on_child_added(
@@ -121,6 +130,8 @@ pub(crate) fn propagate_outline_on_child_added(
     // Follow `parent_query` through `ChildOf::parent` until a source `Outline` is
     // found. An `OutlineBarrier` on the child or any ancestor below the outline
     // shields the child from inheriting it.
+    #[cfg(test)]
+    ANCESTOR_WALKS.set(ANCESTOR_WALKS.get() + 1);
     let mut current = child_of.parent();
     loop {
         if let Ok((outline, ownership)) = outline_query.get(current) {
@@ -180,6 +191,7 @@ pub(crate) fn propagate_outline_on_child_added(
 /// Handles glTF scene loading where `Mesh3d` may be added after `ChildOf`.
 pub(crate) fn propagate_outline_on_mesh_added(
     added: On<Add<Mesh3d>>,
+    parent_id: ComponentIdFor<ChildOf>,
     candidates: Query<
         &ChildOf,
         (
@@ -197,6 +209,10 @@ pub(crate) fn propagate_outline_on_mesh_added(
     if outline_query.is_empty() {
         return;
     }
+    // The parent observer also visits the meshes below a moved branch.
+    if added.trigger().components.contains(&parent_id.get()) {
+        return;
+    }
     let Ok(child_of) = candidates.get(child) else {
         return;
     };
@@ -204,6 +220,8 @@ pub(crate) fn propagate_outline_on_mesh_added(
     // Follow `parent_query` through `ChildOf::parent` until an `Outline` is
     // found. An `OutlineBarrier` on the child or any ancestor below the outline
     // shields the child from inheriting it.
+    #[cfg(test)]
+    ANCESTOR_WALKS.set(ANCESTOR_WALKS.get() + 1);
     let mut current = child_of.parent();
     loop {
         if let Ok((outline, ownership)) = outline_query.get(current) {
@@ -365,6 +383,22 @@ mod tests {
         world.add_observer(propagate_outline_on_mesh_added);
         world.add_observer(remove_outline_from_descendants);
         world
+    }
+
+    #[test]
+    fn a_mesh_with_its_parent_walks_once() {
+        let mut world = world_with_observers();
+        let root = world.spawn(outline()).id();
+        ANCESTOR_WALKS.set(0);
+        let mesh = world.spawn((Mesh3d(Handle::default()), ChildOf(root))).id();
+        world.flush();
+        assert_eq!(ANCESTOR_WALKS.get(), 1);
+        assert_eq!(
+            world
+                .get::<Outline>(mesh)
+                .and_then(|outline| outline.group_source),
+            Some(root)
+        );
     }
 
     #[test]
