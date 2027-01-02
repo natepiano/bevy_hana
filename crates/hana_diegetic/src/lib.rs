@@ -504,6 +504,7 @@ pub use widgets::PanelWidgets;
 pub use widgets::PathColor;
 pub use widgets::PointerScrollTarget;
 pub use widgets::PopUpMetrics;
+pub use widgets::PopUpWidth;
 pub use widgets::RequestPanelFocus;
 pub use widgets::RequestSliderAdjustment;
 pub use widgets::RequestWidgetFocus;

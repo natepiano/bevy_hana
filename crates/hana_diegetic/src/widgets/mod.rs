@@ -63,6 +63,7 @@ pub use controls::FieldMetrics;
 pub use controls::IconMark;
 pub use controls::MenuMetrics;
 pub use controls::PopUpMetrics;
+pub use controls::PopUpWidth;
 pub use controls::RequestSliderAdjustment;
 pub use controls::RowMetrics;
 pub use controls::Slider;

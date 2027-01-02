@@ -42,6 +42,7 @@ use hana_diegetic::LayoutTree;
 use hana_diegetic::Padding;
 use hana_diegetic::PanelElementId;
 use hana_diegetic::PanelText;
+use hana_diegetic::PopUpWidth;
 use hana_diegetic::Pt;
 use hana_diegetic::Px;
 use hana_diegetic::RenderCommandKind;
@@ -254,7 +255,12 @@ fn add_trigger_button(builder: &mut LayoutBuilder, metrics: &ControlMetrics<Px>)
 fn add_pop_up_button(builder: &mut LayoutBuilder, metrics: &ControlMetrics<Px>) {
     builder.text(
         Button::new()
-            .pop_up(CONTROL_ID, LABEL, "Rectangle", metrics)
+            .pop_up(
+                CONTROL_ID,
+                LABEL,
+                PopUpWidth::WidestChoice("Rectangle"),
+                metrics,
+            )
             .id(LABEL_ID),
     );
 }

@@ -22,6 +22,7 @@ pub use events::ButtonPressed;
 pub use events::ButtonReleased;
 pub(super) use face::default_button_face;
 pub(super) use face::tinted_button_face;
+pub use pop_up::PopUpWidth;
 pub(in crate::widgets) use presentation::present_button_state;
 pub(crate) use press::ButtonCaptures;
 pub use press::ButtonLatch;

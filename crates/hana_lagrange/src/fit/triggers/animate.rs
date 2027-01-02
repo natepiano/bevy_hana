@@ -50,7 +50,13 @@ use crate::operation::Radius;
 use crate::operation::Roll;
 use crate::orbit_cam::OrbitCam;
 
-/// Animates the camera to a caller-specified orientation while framing a target entity.
+/// Animates the camera to the requested orientation and frames the target entity.
+///
+/// The host app can insert a `CachedSystemId<AnimateToFit>` resource for a system
+/// that takes `In<PlayAnimation>`. The system receives each successfully prepared
+/// move and can adjust its framing. It must trigger the `PlayAnimation` event.
+/// Without the resource, Lagrange submits the prepared move directly for animation.
+/// Preparation errors always use the standard rejection path.
 #[derive(EntityEvent, Reflect)]
 #[reflect(Event, FromReflect)]
 pub struct AnimateToFit {

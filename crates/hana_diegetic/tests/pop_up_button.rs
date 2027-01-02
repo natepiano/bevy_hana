@@ -39,6 +39,7 @@ use hana_diegetic::Mm;
 use hana_diegetic::Padding;
 use hana_diegetic::PanelElementId;
 use hana_diegetic::PanelWidgetReader;
+use hana_diegetic::PopUpWidth;
 use hana_diegetic::Sizing;
 use hana_diegetic::TextInkMeasurement;
 use hana_diegetic::TextStyle;
@@ -80,7 +81,12 @@ const COLOUR_THRESHOLD: u8 = 12;
 fn pop_up_uses_control_metrics_and_distinct_button_states() {
     let metrics = ControlMetrics::from_label_size(13.0_f32);
     let mut builder = LayoutBuilder::new(80.0, 30.0);
-    builder.text(Button::new().pop_up("choice", "Opaque", "Opaque", &metrics));
+    builder.text(Button::new().pop_up(
+        "choice",
+        "Opaque",
+        PopUpWidth::WidestChoice("Opaque"),
+        &metrics,
+    ));
     let tree = builder.build();
     assert!(
         (tree.element_corner_radius(1).top_left.value - metrics.button.corner_radius).abs() < 1e-4,
@@ -183,7 +189,12 @@ fn spawn_pop_up(app: &mut App, label_pixels: f32, value: &str) -> Result<(), Str
             ))
             .alignment(AlignX::Left, AlignY::Top),
         |builder| {
-            builder.text(Button::new().pop_up("shape", value, WIDEST_CHOICE, &metrics));
+            builder.text(Button::new().pop_up(
+                "shape",
+                value,
+                PopUpWidth::WidestChoice(WIDEST_CHOICE),
+                &metrics,
+            ));
         },
     );
     let panel = DiegeticPanel::world()

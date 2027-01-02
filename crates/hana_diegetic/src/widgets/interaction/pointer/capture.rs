@@ -88,6 +88,11 @@ impl WidgetCaptures {
         self.owners.get(&pointer_id).copied()
     }
 
+    /// Lists the widgets that currently hold a pointer.
+    pub(super) fn captured_widgets(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.owners.values().copied().map(CapturedWidget::entity)
+    }
+
     /// Returns the pointer owning `widget`, if any.
     pub(in crate::widgets) fn pointer(&self, widget: Entity) -> Option<PointerId> {
         self.owners

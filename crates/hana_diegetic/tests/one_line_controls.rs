@@ -19,6 +19,7 @@ use hana_diegetic::HeadlessDiegeticUiPlugin;
 use hana_diegetic::LayoutBuilder;
 use hana_diegetic::LayoutTree;
 use hana_diegetic::Padding;
+use hana_diegetic::PopUpWidth;
 use hana_diegetic::Px;
 use hana_diegetic::Sizing;
 use hana_diegetic::Text;
@@ -129,7 +130,12 @@ fn capped_fit_width_button_keeps_two_word_label_on_one_line() {
 fn narrow_pop_up_value_stays_inside_one_button_line() {
     let metrics = ControlMetrics::from_label_size(Px(13.0));
     let mut builder = LayoutBuilder::new(120.0, 100.0);
-    builder.text(Button::new().pop_up("choice", "Opaque violet", "Opaque violet", &metrics));
+    builder.text(Button::new().pop_up(
+        "choice",
+        "Opaque violet",
+        PopUpWidth::WidestChoice("Opaque violet"),
+        &metrics,
+    ));
 
     let height = solved_content_height(builder.build());
     let button_height = metrics.button.height.0 * Unit::Pixels.to_points();

@@ -24,6 +24,15 @@ const POP_UP_UPPER_CHEVRON_TIP: f32 = 0.34;
 const POP_UP_LOWER_CHEVRON_BASE: f32 = 0.55;
 const POP_UP_LOWER_CHEVRON_TIP: f32 = 0.66;
 
+/// Sets the width of a pop-up button.
+#[derive(Clone, Copy, Debug)]
+pub enum PopUpWidth<'a> {
+    /// Fits the widest choice that the button can show.
+    WidestChoice(&'a str),
+    /// Takes the width that this layout rule gives.
+    Layout(Sizing),
+}
+
 impl Button {
     /// Width of a pop-up value and its chrome, in the metrics' layout unit.
     ///
@@ -36,19 +45,19 @@ impl Button {
         )
     }
 
-    /// Presents a pop-up chooser's current value as the button itself.
-    ///
-    /// The caller places a separate row label beside this text leaf and names
-    /// the widest choice. The button measures that choice and adds its own
-    /// value padding and chevron clearance. Height, border, radius, and text
-    /// size come from the same `ControlMetrics` as the surrounding controls.
+    /// Shows the current value with chevrons at the right edge.
     pub fn pop_up<L: ControlLength>(
         mut self,
         id: impl Into<PanelElementId>,
         current_value: impl Into<String>,
-        widest_choice: impl Into<String>,
+        width: PopUpWidth<'_>,
         metrics: &ControlMetrics<L>,
     ) -> Text<WidgetElement<Self>> {
+        let current_value = current_value.into();
+        let (width, measured) = match width {
+            PopUpWidth::WidestChoice(choice) => (Sizing::default(), choice.to_owned()),
+            PopUpWidth::Layout(rule) => (rule, current_value.clone()),
+        };
         self.paint_bounds = ButtonPaintBounds::InsideLayout;
         let chevron = |from: (PanelCoord, PanelCoord), to: (PanelCoord, PanelCoord)| {
             PanelLine::new(PanelPoint::new(from.0, from.1), PanelPoint::new(to.0, to.1))
@@ -61,9 +70,10 @@ impl Button {
         let y = PanelCoord::percent;
         let value_style = TextStyle::new(metrics.label_size).with_color(POP_UP_TEXT);
         Text::new(current_value, value_style)
-            .measure_as(widest_choice)
+            .measure_as(measured)
             .layout(face::button_face(
                 El::new()
+                    .width(width)
                     .height(Sizing::fixed(metrics.button.height))
                     .padding(Padding::new(
                         metrics.button.side_padding,
@@ -105,8 +115,11 @@ mod tests {
 
     use super::Button;
     use super::POP_UP_TEXT;
+    use super::PopUpWidth;
     use crate::ControlMetrics;
+    use crate::El;
     use crate::LayoutBuilder;
+    use crate::Sizing;
     use crate::layout::LayoutEngine;
     use crate::layout::RectangleSource;
     use crate::layout::RenderCommandKind;
@@ -208,7 +221,12 @@ mod tests {
     fn pop_up_draws_its_resting_surface_and_current_value() {
         let metrics = ControlMetrics::from_label_size(13.0_f32);
         let mut builder = LayoutBuilder::new(80.0, 30.0);
-        builder.text(Button::new().pop_up("choice", "Opaque", "Transparent", &metrics));
+        builder.text(Button::new().pop_up(
+            "choice",
+            "Opaque",
+            PopUpWidth::WidestChoice("Transparent"),
+            &metrics,
+        ));
         let tree = builder.build();
         let engine = LayoutEngine::new(Arc::new(|_, _| TextDimensions {
             width:       20.0,
@@ -240,7 +258,12 @@ mod tests {
     fn pop_up_width_comes_from_its_widest_choice_and_chrome() {
         let metrics = ControlMetrics::from_label_size(13.0_f32);
         let mut builder = LayoutBuilder::new(120.0, 30.0);
-        builder.text(Button::new().pop_up("choice", "A", "Transparent", &metrics));
+        builder.text(Button::new().pop_up(
+            "choice",
+            "A",
+            PopUpWidth::WidestChoice("Transparent"),
+            &metrics,
+        ));
         let result = LayoutEngine::new(Arc::new(|text, _| TextDimensions {
             width:       text.chars().count().to_f32() * 5.0,
             height:      13.0,
@@ -264,10 +287,49 @@ mod tests {
     }
 
     #[test]
+    fn pop_up_fills_the_row_for_short_and_long_values() {
+        let metrics = ControlMetrics::from_label_size(13.0_f32);
+        let engine = LayoutEngine::new(Arc::new(|text, _| TextDimensions {
+            width:       text.chars().count().to_f32() * 5.0,
+            height:      13.0,
+            line_height: 13.0,
+        }));
+        let width = 120.0_f32;
+        for value in ["A", "A font name wider than the entire row"] {
+            let mut builder = LayoutBuilder::with_root(El::row().width(Sizing::fixed(width)));
+            builder.text(Button::new().pop_up(
+                "choice",
+                value,
+                PopUpWidth::Layout(Sizing::GROW),
+                &metrics,
+            ));
+            let result = engine.compute(&builder.build(), width, 30.0, 1.0);
+            let button = result.commands.iter().find(|command| {
+                matches!(
+                    command.kind,
+                    RenderCommandKind::Rectangle {
+                        source: RectangleSource::Background,
+                        ..
+                    }
+                )
+            });
+            assert!(
+                button.is_some_and(|command| (command.bounds.width - width).abs() < 1e-4),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn pop_up_value_keeps_side_inset_and_centres_in_control_content() {
         let metrics = ControlMetrics::from_label_size(13.0_f32);
         let mut builder = LayoutBuilder::new(80.0, 30.0);
-        builder.text(Button::new().pop_up("choice", "Opaque", "Transparent", &metrics));
+        builder.text(Button::new().pop_up(
+            "choice",
+            "Opaque",
+            PopUpWidth::WidestChoice("Transparent"),
+            &metrics,
+        ));
         let result = LayoutEngine::new(Arc::new(|_, _| TextDimensions {
             width:       20.0,
             height:      13.0,
@@ -318,7 +380,7 @@ mod tests {
         builder.text(Button::new().pop_up(
             "choice",
             "A long choice value",
-            "A long choice value",
+            PopUpWidth::WidestChoice("A long choice value"),
             &metrics,
         ));
         let tree = builder.build();
@@ -360,7 +422,12 @@ mod tests {
     fn pop_up_value_stays_clear_of_its_chevrons() {
         let metrics = ControlMetrics::from_label_size(13.0_f32);
         let mut builder = LayoutBuilder::new(80.0, 30.0);
-        builder.text(Button::new().pop_up("choice", "Opaque", "Opaque", &metrics));
+        builder.text(Button::new().pop_up(
+            "choice",
+            "Opaque",
+            PopUpWidth::WidestChoice("Opaque"),
+            &metrics,
+        ));
         let result = LayoutEngine::new(Arc::new(|text, _| TextDimensions {
             width:       text.chars().count().to_f32() * 5.0,
             height:      13.0,
@@ -393,7 +460,12 @@ mod tests {
     fn pop_up_occlusion_keeps_the_standard_inset_before_the_chevron_stroke() {
         let metrics = ControlMetrics::from_label_size(13.0_f32);
         let mut builder = LayoutBuilder::new(120.0, 30.0);
-        builder.text(Button::new().pop_up("choice", "Occlusion", "Occlusion", &metrics));
+        builder.text(Button::new().pop_up(
+            "choice",
+            "Occlusion",
+            PopUpWidth::WidestChoice("Occlusion"),
+            &metrics,
+        ));
         let result = LayoutEngine::new(Arc::new(|text, _| TextDimensions {
             width:       text.chars().count().to_f32() * 5.0,
             height:      13.0,

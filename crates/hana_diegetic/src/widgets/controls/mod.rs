@@ -22,6 +22,7 @@ pub use button::ButtonPressSource;
 pub use button::ButtonPressed;
 pub use button::ButtonReleased;
 pub use button::IconMark;
+pub use button::PopUpWidth;
 pub(super) use button::apply_raw_release;
 pub(super) use button::cancel_before_widget_despawn;
 pub(super) use button::cancel_button_press;

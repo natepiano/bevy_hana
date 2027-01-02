@@ -26,6 +26,7 @@ use bevy::prelude::Vec3;
 use bevy::prelude::With;
 use bevy::prelude::Without;
 
+use super::capture::WidgetCaptures;
 use crate::BoundingBox;
 use crate::ComputedDiegeticPanel;
 use crate::ComputedScrollRecord;
@@ -44,12 +45,12 @@ pub struct SizeGateExempt;
 /// Gates pointer picking by the smallest width of a projected hit rectangle.
 ///
 /// Sizes are logical screen points in the picking camera's viewport. Picking
-/// and presentation share the decision until a projection input changes.
+/// and presentation share the decision until projection or capture changes.
 /// The zero default disables the gate.
 #[derive(Clone, Copy, Debug, Default, Reflect, Resource)]
 #[reflect(Resource)]
 pub struct WidgetScreenSizeGate {
-    /// A widget is inert strictly below this size in logical points.
+    /// The gate blocks new presses below this size in logical points.
     inert_below: f32,
 }
 
@@ -94,7 +95,8 @@ impl WidgetScreenSizeGate {
 /// to its containing object without measuring the control a second time.
 #[derive(Component, Debug, Default, PartialEq, Eq)]
 pub struct WidgetSizeEligibility {
-    cameras: Vec<(Entity, bool)>,
+    cameras:  Vec<(Entity, bool)>,
+    captured: bool,
 }
 
 impl WidgetSizeEligibility {
@@ -107,7 +109,10 @@ impl WidgetSizeEligibility {
     }
 
     pub(in crate::widgets::interaction) fn inert(&self) -> bool {
-        !self.cameras.is_empty() && self.cameras.iter().all(|(_, accepts)| !accepts)
+        // A size change must not cancel a press. Each camera still gates new presses.
+        !self.captured
+            && !self.cameras.is_empty()
+            && self.cameras.iter().all(|(_, accepts)| !accepts)
     }
 }
 
@@ -145,6 +150,7 @@ pub(in crate::widgets) struct SizeGateHistory {
     threshold: f32,
     views:     EntityHashMap<ActiveView>,
     panels:    EntityHashMap<PanelProjection>,
+    captured:  EntityHashSet,
 }
 
 type GateCameras<'w, 's> = Query<
@@ -186,6 +192,28 @@ impl PanelProjection {
 }
 
 impl SizeGateHistory {
+    fn refresh_captures(
+        &mut self,
+        captures: &WidgetCaptures,
+        is_widget: impl Fn(Entity) -> bool,
+    ) -> EntityHashSet {
+        let current = || {
+            captures
+                .captured_widgets()
+                .filter(|&entity| is_widget(entity))
+        };
+        // Each widget can hold only one pointer.
+        if current().count() == self.captured.len()
+            && current().all(|entity| self.captured.contains(&entity))
+        {
+            return EntityHashSet::default();
+        }
+        let next: EntityHashSet = current().collect();
+        let changed = self.captured.symmetric_difference(&next).copied().collect();
+        self.captured = next;
+        changed
+    }
+
     fn refresh_views(&mut self, cameras: &GateCameras) -> RenderLayers {
         let mut changed = RenderLayers::none();
         self.views.retain(|entity, view| {
@@ -229,6 +257,7 @@ pub(in crate::widgets) struct EvaluatedWidgets(pub(super) Vec<Entity>);
 
 pub(in crate::widgets) fn update_size_eligibility(
     size_picking: WidgetSizePicking,
+    captures: Res<WidgetCaptures>,
     cameras: GateCameras,
     panels: Query<(
         Entity,
@@ -259,7 +288,13 @@ pub(in crate::widgets) fn update_size_eligibility(
     history.threshold = gate.inert_below;
     let changed_layers = history.refresh_views(&cameras);
     history.panels.retain(|owner, _| panels.contains(*owner));
-    let affected: EntityHashSet = changed_widgets.iter().map(WidgetOf::panel).collect();
+    let mut affected: EntityHashSet = changed_widgets.iter().map(WidgetOf::panel).collect();
+    let capture_changes = history.refresh_captures(&captures, |entity| widgets.contains(entity));
+    for &entity in &capture_changes {
+        if let Ok((_, relation, _)) = widgets.get(entity) {
+            affected.insert(relation.panel());
+        }
+    }
     for (owner, panel, computed, pose, layers, members) in &panels {
         let previous = history.panels.get(&owner);
         let next = PanelProjection {
@@ -277,7 +312,7 @@ pub(in crate::widgets) fn update_size_eligibility(
         }
         let records = computed.widget_records();
         for (index, &entity) in members.iter().enumerate() {
-            if !refresh && !changed_widgets.contains(entity) {
+            if !refresh && !changed_widgets.contains(entity) && !capture_changes.contains(&entity) {
                 continue;
             }
             let Ok((widget, relation, previous)) = widgets.get(entity) else {
@@ -298,7 +333,8 @@ pub(in crate::widgets) fn update_size_eligibility(
             if let Some(counter) = evaluated.as_mut() {
                 counter.0.push(entity);
             }
-            let decision = next.evaluate_widget(&cameras, gate, panel, record.hit_area());
+            let mut decision = next.evaluate_widget(&cameras, gate, panel, record.hit_area());
+            decision.captured = history.captured.contains(&entity);
             if previous != Some(&decision) {
                 commands.entity(entity).insert(decision);
             }

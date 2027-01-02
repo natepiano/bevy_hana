@@ -164,8 +164,8 @@ struct ChildStackContext<'a> {
 
 #[derive(Clone, Copy)]
 enum ChildFlow {
-    Row { reverse_cursor_start: f32 },
-    Column { reverse_cursor_start: f32 },
+    Row { cursor_start: f32 },
+    Column { cursor_start: f32 },
     Overlay,
 }
 
@@ -178,14 +178,11 @@ impl ChildStackContext<'_> {
         }
     }
 
-    const fn reverse_cursor_start(&self) -> Option<f32> {
+    const fn cursor_start(&self) -> Option<f32> {
         match self.flow {
-            ChildFlow::Row {
-                reverse_cursor_start,
-            }
-            | ChildFlow::Column {
-                reverse_cursor_start,
-            } => Some(reverse_cursor_start),
+            ChildFlow::Row { cursor_start } | ChildFlow::Column { cursor_start } => {
+                Some(cursor_start)
+            },
             ChildFlow::Overlay => None,
         }
     }
@@ -205,9 +202,10 @@ impl ChildStackContext<'_> {
         }
     }
 
-    fn child_position(&self, origin: Vec2, reverse_cursor: f32, child_size: Vec2) -> Vec2 {
+    fn child_position(&self, origin: Vec2, cursor: f32, child_size: Vec2) -> Vec2 {
         let parent = self.parent;
-        let base = origin + self.content_box.origin - self.scroll_offset;
+        let content_origin = origin + self.content_box.origin;
+        let base = content_origin - self.scroll_offset;
         let aligned_width = if parent.caret_follow {
             self.content_size.x.max(child_size.x)
         } else {
@@ -222,7 +220,10 @@ impl ChildStackContext<'_> {
                     AlignY::Center => (self.content_box.size.y - child_size.y) * 0.5,
                     AlignY::Bottom => (self.content_box.size.y - child_size.y).max(0.0),
                 };
-                Vec2::new(base.x + reverse_cursor, base.y + cross_offset)
+                Vec2::new(
+                    content_origin.x + (cursor - self.scroll_offset.x),
+                    base.y + cross_offset,
+                )
             },
             ChildFlow::Column { .. } => {
                 let cross_offset = match parent.child_layout.align_x() {
@@ -230,7 +231,10 @@ impl ChildStackContext<'_> {
                     AlignX::Center => (self.content_box.size.x - aligned_width) * 0.5,
                     AlignX::Right => (self.content_box.size.x - aligned_width).max(0.0),
                 };
-                Vec2::new(base.x + cross_offset, base.y + reverse_cursor)
+                Vec2::new(
+                    base.x + cross_offset,
+                    content_origin.y + (cursor - self.scroll_offset.y),
+                )
             },
             ChildFlow::Overlay => {
                 let x_offset = match parent.child_layout.align_x() {
@@ -978,7 +982,7 @@ fn child_stack_context<'a, const VIEWS: bool>(
                 AlignX::Right => extra_main,
             };
             ChildFlow::Row {
-                reverse_cursor_start: main_offset + flow_content_size.x,
+                cursor_start: main_offset,
             }
         },
         ChildLayout::Column { .. } => {
@@ -989,7 +993,7 @@ fn child_stack_context<'a, const VIEWS: bool>(
                 AlignY::Bottom => extra_main,
             };
             ChildFlow::Column {
-                reverse_cursor_start: main_offset + flow_content_size.y,
+                cursor_start: main_offset,
             }
         },
         ChildLayout::Overlay { .. } => ChildFlow::Overlay,
@@ -1011,15 +1015,19 @@ fn children_content_size(
     children: &[usize],
 ) -> Vec2 {
     let mut content_size = Vec2::ZERO;
+    let gap = child_layout.main_gap().map_or(0.0, |gap| gap.value);
+    let mut preceding_gap = 0.0;
     for &idx in children {
         let child_size = Vec2::new(computed[idx].width, computed[idx].height);
         match child_layout {
             ChildLayout::Row { .. } => {
+                content_size.x += preceding_gap;
                 content_size.x += child_size.x;
                 content_size.y = content_size.y.max(child_size.y);
             },
             ChildLayout::Column { .. } => {
                 content_size.x = content_size.x.max(child_size.x);
+                content_size.y += preceding_gap;
                 content_size.y += child_size.y;
             },
             ChildLayout::Overlay { .. } => {
@@ -1027,16 +1035,7 @@ fn children_content_size(
                 content_size.y = content_size.y.max(child_size.y);
             },
         }
-    }
-
-    match child_layout {
-        ChildLayout::Row { .. } => {
-            content_size.x += main_gap_total(child_layout, children.len());
-        },
-        ChildLayout::Column { .. } => {
-            content_size.y += main_gap_total(child_layout, children.len());
-        },
-        ChildLayout::Overlay { .. } => {},
+        preceding_gap = gap;
     }
     content_size
 }
@@ -1105,16 +1104,6 @@ pub(super) fn corrected_caret_offsets(
     }
 }
 
-fn main_gap_total(child_layout: &ChildLayout, child_count: usize) -> f32 {
-    if child_count > 1 {
-        child_layout
-            .main_gap()
-            .map_or(0.0, |gap| gap.value * (child_count - 1).to_f32())
-    } else {
-        0.0
-    }
-}
-
 /// Whether this Fit child belongs to a vertically centred label chain.
 /// A fixed-height child owns its own alignment; a Fit wrapper carries its
 /// parent's choice only while it contains a single vertical group.
@@ -1138,12 +1127,9 @@ fn child_label_alignment(
     }
 }
 
-/// Pushes children onto the DFS stack in reverse order with computed positions.
-///
-/// Children are pushed in reverse so the first child is processed first during
-/// iteration. Uses a reverse cursor to compute positions without allocation.
-/// A scrolling parent also records its solved scroll state. `clip_context` and
-/// `backdrop` are the parent's own; its children's are derived here.
+/// Computes child positions from the leading edge without allocation.
+/// The stack visits the first child first. Each child inherits its clip and backdrop from the
+/// parent. The solver also records the scroll state for a scrolling parent.
 fn push_children_to_stack<const VIEWS: bool>(
     tree: &LayoutTree,
     computed: &[ComputedLayout],
@@ -1199,18 +1185,20 @@ fn push_children_to_stack<const VIEWS: bool>(
     let adjusted_x = |child_idx: usize, x: f32| {
         child_context.editor_row_x(child_idx == first_child, x, editor_row_scroll)
     };
-    if let Some(mut reverse_cursor) = child_context.reverse_cursor_start() {
-        // Walk children in reverse, subtracting each child's main size from the
-        // cursor to produce positions in stack-push order.
+    if let Some(start) = child_context.cursor_start() {
+        // Later siblings cannot change the first child's leading edge through
+        // cancellation. Reverse only the stack entries after placing forwards.
+        let stack_start = stack.len();
         let gap = parent_el
             .child_layout
             .main_gap()
             .map_or(0.0, |gap| gap.value);
-        for &child_idx in children.iter().rev() {
+        let mut cursor = 0.0;
+        let mut preceding_gap = 0.0;
+        for &child_idx in children {
             let child_size = Vec2::new(computed[child_idx].width, computed[child_idx].height);
-            let child_main = child_context.child_main_size(child_size);
-            reverse_cursor -= child_main;
-            let child_position = child_context.child_position(origin, reverse_cursor, child_size);
+            cursor += preceding_gap;
+            let child_position = child_context.child_position(origin, start + cursor, child_size);
 
             stack.push(PositionStackEntry {
                 index:             child_idx,
@@ -1222,8 +1210,10 @@ fn push_children_to_stack<const VIEWS: bool>(
                 label_alignment:   child_label_alignment(tree, index, label_alignment, child_idx),
                 backdrop:          child_backdrop,
             });
-            reverse_cursor -= gap;
+            cursor += child_context.child_main_size(child_size);
+            preceding_gap = gap;
         }
+        stack[stack_start..].reverse();
     } else {
         for &child_idx in children.iter().rev() {
             let child_size = Vec2::new(computed[child_idx].width, computed[child_idx].height);
@@ -1838,6 +1828,29 @@ mod tests {
             (actual - expected).abs() < 0.001,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn leading_child_stays_fixed_when_following_siblings_resize() {
+        let measure: MeasureTextFn = Arc::new(|_, _| TextDimensions {
+            width:       10.0,
+            height:      10.0,
+            line_height: 10.0,
+        });
+        let engine = LayoutEngine::new(measure);
+        for following in [732.6469, 1798.0566] {
+            let mut builder = LayoutBuilder::with_root(
+                El::row()
+                    .size(4000.0, 100.0)
+                    .gap(18.31617)
+                    .alignment(AlignX::Left, AlignY::Top),
+            );
+            builder.with(El::new().size(1047.0935, 50.0), |_| {});
+            builder.with(El::new().size(following, 50.0), |_| {});
+            let result = engine.compute(&builder.build(), 4000.0, 100.0, 1.0);
+            let leading = result.computed[1].bounds;
+            assert_eq!(Vec2::new(leading.x, leading.y), Vec2::ZERO);
+        }
     }
 
     #[test]

@@ -58,22 +58,22 @@ use crate::widgets::WidgetCaptures;
 use crate::widgets::WidgetHitArea;
 use crate::widgets::interaction::pointer::size_gate::EvaluatedWidgets;
 
-const INERT_BELOW: f32 = 12.0;
-const ABOVE: f32 = 13.0;
+const MINIMUM_SIZE: f32 = 12.0;
 const JUST_ABOVE: f32 = 12.5;
-const UNDER: f32 = 11.0;
+const LIVE_SIZE: f32 = MINIMUM_SIZE + 1.0;
+const INERT_SIZE: f32 = MINIMUM_SIZE - 1.0;
+const TEST_GATE: WidgetScreenSizeGate = WidgetScreenSizeGate::new(MINIMUM_SIZE);
 const PHYSICAL_VIEWPORT: UVec2 = UVec2::splat(1000);
 const SCALE_FACTOR: f32 = 2.0;
 const LOGICAL_HEIGHT: f32 = 500.0;
+const PROJECTION_ROUNDING_MARGIN_LOGICAL_PT: f32 = 0.001;
 
 #[derive(Default, Resource)]
 struct OwnerPresses(Vec<Entity>);
 
 fn size_scene() -> PickingScene {
     let mut scene = build_picking_scene();
-    scene
-        .app
-        .insert_resource(WidgetScreenSizeGate::new(INERT_BELOW));
+    scene.app.insert_resource(TEST_GATE);
     scene.app.init_resource::<OwnerPresses>();
     let owner = scene.app.world_mut().spawn(Transform::default()).id();
     scene.app.world_mut().entity_mut(owner).observe(
@@ -97,7 +97,10 @@ fn set_screen_size(scene: &mut PickingScene, size: f32) {
         .expect("panel");
     let rect = widget_record(&scene.app, scene.panel, "target").rect();
     let world_side = rect.width.min(rect.height) * panel.points_to_world();
-    let half_height = world_side * LOGICAL_HEIGHT / size * 0.5;
+    // Keep projection rounding above inclusive boundaries.
+    // size_gate_accepts_exact_minimum tests the exact values.
+    let half_height =
+        world_side * LOGICAL_HEIGHT / (size + PROJECTION_ROUNDING_MARGIN_LOGICAL_PT) * 0.5;
     let mut camera = scene.app.world_mut().entity_mut(scene.camera);
     let mut data = camera.get_mut::<Camera>().expect("camera");
     data.computed.target_info = Some(RenderTargetInfo {
@@ -170,7 +173,7 @@ impl Change {
                     .insert((behind, GlobalTransform::from(behind)));
             },
             Self::DisableGate => world.insert_resource(WidgetScreenSizeGate::default()),
-            Self::EnableGate => world.insert_resource(WidgetScreenSizeGate::new(INERT_BELOW)),
+            Self::EnableGate => world.insert_resource(TEST_GATE),
             Self::Exempt => {
                 world.entity_mut(parent).insert(SizeGateExempt);
             },
@@ -203,7 +206,7 @@ fn size_gate_evaluates_only_affected_widgets() {
     scene.app.update();
     scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
     scene.back = resolve_widget(&mut scene.app, scene.panel, "back");
-    set_screen_size(&mut scene, ABOVE);
+    set_screen_size(&mut scene, LIVE_SIZE);
     scene.app.update();
     let mut first = [scene.widget, scene.back];
     first.sort_unstable();
@@ -269,7 +272,7 @@ fn press(scene: &mut PickingScene) {
 #[test]
 fn size_gate_under_threshold_press_reaches_owner_without_capture() {
     let mut scene = size_scene();
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     press(&mut scene);
     assert_eq!(scene.app.world().resource::<ButtonLifecycle>().pressed, 0);
     assert_eq!(
@@ -289,10 +292,10 @@ fn size_gate_under_threshold_press_reaches_owner_without_capture() {
 #[test]
 fn size_gate_live_threshold_button_takes_press_and_capture() {
     let mut scene = size_scene();
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     let origin = scene.local_hit + Vec3::Z;
     resolve_hover(&mut scene, origin);
-    set_screen_size(&mut scene, ABOVE);
+    set_screen_size(&mut scene, LIVE_SIZE);
     press(&mut scene);
     assert_eq!(scene.app.world().resource::<ButtonLifecycle>().pressed, 1);
     assert_eq!(
@@ -310,15 +313,24 @@ fn size_gate_live_threshold_button_takes_press_and_capture() {
 }
 
 #[test]
-fn size_gate_hover_uses_current_size_after_growth_and_shrink() {
+fn size_gate_accepts_exact_minimum() {
+    assert!(TEST_GATE.accepts(MINIMUM_SIZE));
+    assert!(!TEST_GATE.accepts(MINIMUM_SIZE.next_down()));
+}
+
+#[test]
+fn size_gate_hover_uses_one_threshold_in_both_directions() {
     let mut scene = size_scene();
     for (size, expected) in [
         (JUST_ABOVE, Some(PickingInteraction::Hovered)),
-        (INERT_BELOW, Some(PickingInteraction::Hovered)),
-        (UNDER, Some(PickingInteraction::None)),
+        (MINIMUM_SIZE, Some(PickingInteraction::Hovered)),
+        (INERT_SIZE, Some(PickingInteraction::None)),
         (JUST_ABOVE, Some(PickingInteraction::Hovered)),
-        (ABOVE, Some(PickingInteraction::Hovered)),
+        (LIVE_SIZE, Some(PickingInteraction::Hovered)),
         (JUST_ABOVE, Some(PickingInteraction::Hovered)),
+        (MINIMUM_SIZE, Some(PickingInteraction::Hovered)),
+        (INERT_SIZE, Some(PickingInteraction::None)),
+        (MINIMUM_SIZE, Some(PickingInteraction::Hovered)),
     ] {
         set_screen_size(&mut scene, size);
         let origin = scene.local_hit + Vec3::Z;
@@ -330,7 +342,7 @@ fn size_gate_hover_uses_current_size_after_growth_and_shrink() {
 #[test]
 fn size_gate_hover_yields_to_panel_then_returns_to_widget() {
     let mut scene = size_scene();
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     let origin = scene.local_hit + Vec3::Z;
     resolve_hover(&mut scene, origin);
     assert_ne!(
@@ -341,7 +353,7 @@ fn size_gate_hover_yields_to_panel_then_returns_to_widget() {
         hover_state(&scene, scene.panel),
         Some(PickingInteraction::Hovered)
     );
-    set_screen_size(&mut scene, ABOVE);
+    set_screen_size(&mut scene, LIVE_SIZE);
     resolve_hover(&mut scene, origin);
     assert_eq!(
         hover_state(&scene, scene.widget),
@@ -369,7 +381,7 @@ fn size_gate_slider_press_also_yields_to_owner() {
     scene.app.update();
     scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
     scene.local_hit = record_center_world(&scene.app, scene.panel, "target");
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     press(&mut scene);
     assert_eq!(
         scene.app.world().resource::<OwnerPresses>().0,
@@ -520,21 +532,23 @@ fn drag_size_slider(scene: &mut PickingScene) {
 }
 
 #[test]
-fn size_gate_slider_drags_after_continuous_hover_grows_from_eleven_to_thirteen_points() {
-    let mut scene = slider_size_scene();
-    set_screen_size(&mut scene, UNDER);
-    assert_slider_points(&scene, UNDER);
-    let origin = scene.local_hit + Vec3::Z;
-    resolve_hover(&mut scene, origin);
-    assert_ne!(
-        hover_state(&scene, scene.widget),
-        Some(PickingInteraction::Hovered)
-    );
-    // The ray stays on the slider through every resize/update: no hover gap.
-    set_screen_size(&mut scene, ABOVE);
-    assert_slider_points(&scene, ABOVE);
-    resolve_hover(&mut scene, origin);
-    drag_size_slider(&mut scene);
+fn size_gate_slider_drags_after_continuous_hover_reaches_minimum() {
+    for size in [MINIMUM_SIZE, LIVE_SIZE] {
+        let mut scene = slider_size_scene();
+        set_screen_size(&mut scene, INERT_SIZE);
+        assert_slider_points(&scene, INERT_SIZE);
+        let origin = scene.local_hit + Vec3::Z;
+        resolve_hover(&mut scene, origin);
+        assert_ne!(
+            hover_state(&scene, scene.widget),
+            Some(PickingInteraction::Hovered)
+        );
+        // Keep the ray on the slider as it grows.
+        set_screen_size(&mut scene, size);
+        assert_slider_points(&scene, size);
+        resolve_hover(&mut scene, origin);
+        drag_size_slider(&mut scene);
+    }
 }
 
 #[test]
@@ -548,10 +562,10 @@ fn size_gate_slider_at_twelve_and_a_half_points_drags_on_fresh_hover() {
 }
 
 #[test]
-fn size_gate_slider_at_eleven_points_yields_drag_to_owner() {
+fn size_gate_slider_under_threshold_yields_drag_to_owner() {
     let mut scene = slider_size_scene();
-    set_screen_size(&mut scene, UNDER);
-    assert_slider_points(&scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
+    assert_slider_points(&scene, INERT_SIZE);
     let before = scene
         .app
         .world()
@@ -603,7 +617,7 @@ fn size_gate_default_leaves_tiny_widgets_live() {
 #[test]
 fn size_gate_uses_projected_edges_on_a_rotated_panel() {
     let mut scene = size_scene();
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     scene
         .app
         .world_mut()
@@ -639,7 +653,7 @@ fn size_gate_measures_clipped_hit_area_not_authored_rectangle() {
     scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
     // Calibrate from the authored rectangle: its short side is live-sized,
     // while the narrower visible hit area must be inert.
-    set_screen_size(&mut scene, ABOVE);
+    set_screen_size(&mut scene, LIVE_SIZE);
     let rect = match widget_record(&scene.app, scene.panel, "target").hit_area() {
         WidgetHitArea::Visible(rect) => Some(rect),
         WidgetHitArea::FullyClipped => None,
@@ -702,7 +716,7 @@ fn size_gate_diagonal_out_of_plane_tilt_yields_to_owner() {
 fn size_gate_each_camera_uses_its_current_projected_size() {
     let mut scene = size_scene();
     let first_camera = scene.camera;
-    set_screen_size(&mut scene, UNDER);
+    set_screen_size(&mut scene, INERT_SIZE);
     let origin = scene.local_hit + Vec3::Z;
     resolve_hover(&mut scene, origin);
     assert_ne!(
@@ -711,7 +725,19 @@ fn size_gate_each_camera_uses_its_current_projected_size() {
     );
     scene.camera = scene.app.world_mut().spawn(Camera::default()).id();
     let second_camera = scene.camera;
-    set_screen_size(&mut scene, ABOVE);
+    set_screen_size(&mut scene, LIVE_SIZE);
+    resolve_hover(&mut scene, origin);
+    assert_eq!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    scene.camera = first_camera;
+    resolve_hover(&mut scene, origin);
+    assert_ne!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    scene.camera = second_camera;
     resolve_hover(&mut scene, origin);
     assert_eq!(
         hover_state(&scene, scene.widget),
@@ -758,6 +784,11 @@ fn scrolling_scene(library_owned: bool) -> PickingScene {
             wheels.forwarded.push(scroll.original_event_target());
         },
     );
+    replace_scroll_panel(&mut scene, library_owned);
+    scene
+}
+
+fn replace_scroll_panel(scene: &mut PickingScene, library_owned: bool) {
     let mut layout = LayoutBuilder::new(100.0, 50.0);
     let body = El::column().size(20.0, 10.0);
     let body = if library_owned {
@@ -779,17 +810,21 @@ fn scrolling_scene(library_owned: bool) -> PickingScene {
     scene.app.update();
     scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
     scene.local_hit = record_center_world(&scene.app, scene.panel, "target");
-    scene
 }
 
 fn assert_scroll_size_gate(library_owned: bool) {
     let mut scene = scrolling_scene(library_owned);
+    set_screen_size(&mut scene, MINIMUM_SIZE);
+    let origin = scene.local_hit + Vec3::Z;
+    resolve_hover(&mut scene, origin);
     for (size, live) in [
-        (UNDER, false),
+        (INERT_SIZE, false),
         (JUST_ABOVE, true),
-        (ABOVE, true),
+        (LIVE_SIZE, true),
         (JUST_ABOVE, true),
-        (UNDER, false),
+        (INERT_SIZE, false),
+        (MINIMUM_SIZE, true),
+        (INERT_SIZE, false),
     ] {
         set_screen_size(&mut scene, size);
         assert_scroll_target(&mut scene, live, size);
@@ -818,7 +853,6 @@ fn assert_scroll_size_gate(library_owned: bool) {
         assert_eq!(wheels.forwarded.len(), usize::from(!live), "size {size}");
         assert_scroll_target(&mut scene, live, size);
     }
-    // An unevaluated frame does not change the next size-based verdict.
     scene.app.update();
     set_screen_size(&mut scene, JUST_ABOVE);
     assert_scroll_target(&mut scene, true, JUST_ABOVE);
@@ -860,4 +894,193 @@ fn size_gate_missing_settings_leaves_scroll_targets_usable() {
         .run_system_once(move |mut targets: HoveredScrollTargets| targets.under(pointer))
         .expect("scroll classification without gate settings");
     assert!(matches!(target, PointerScrollTarget::Scrollable { .. }));
+}
+
+#[test]
+fn size_gate_widgets_on_one_panel_use_separate_sizes() {
+    let mut scene = size_scene();
+    let mut layout = LayoutBuilder::new(100.0, 50.0);
+    layout.with(El::column().size(20.0, 21.0), |body| {
+        body.with(El::new().size(20.0, 10.0).button("target"), |_| {});
+        body.with(El::new().size(20.0, 11.0).button("second"), |_| {});
+    });
+    let panel = DiegeticPanel::world()
+        .size(Mm(100.0), Mm(50.0))
+        .with_tree(layout.build())
+        .build()
+        .expect("two-button panel");
+    scene.app.world_mut().entity_mut(scene.panel).insert(panel);
+    scene.app.update();
+    scene.app.update();
+    scene.widget = resolve_widget(&mut scene.app, scene.panel, "target");
+    scene.local_hit = record_center_world(&scene.app, scene.panel, "target");
+    let second = resolve_widget(&mut scene.app, scene.panel, "second");
+    let first_origin = scene.local_hit + Vec3::Z;
+    set_screen_size(&mut scene, INERT_SIZE);
+    resolve_hover(&mut scene, first_origin);
+    let second_origin = record_center_world(&scene.app, scene.panel, "second") + Vec3::Z;
+    resolve_hover(&mut scene, second_origin);
+    assert_eq!(
+        hover_state(&scene, second),
+        Some(PickingInteraction::Hovered)
+    );
+    resolve_hover(&mut scene, first_origin);
+    assert_ne!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    resolve_hover(&mut scene, second_origin);
+    assert_eq!(
+        hover_state(&scene, second),
+        Some(PickingInteraction::Hovered)
+    );
+}
+
+#[test]
+fn size_gate_setting_change_measures_inert_widgets_again() {
+    let mut scene = size_scene();
+    set_screen_size(&mut scene, INERT_SIZE);
+    let origin = scene.local_hit + Vec3::Z;
+    resolve_hover(&mut scene, origin);
+    assert_ne!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    scene
+        .app
+        .insert_resource(WidgetScreenSizeGate::new(INERT_SIZE));
+    resolve_hover(&mut scene, origin);
+    assert_eq!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+}
+
+#[test]
+fn size_gate_disabled_interval_admits_small_widgets() {
+    let mut scene = size_scene();
+    set_screen_size(&mut scene, INERT_SIZE);
+    let origin = scene.local_hit + Vec3::Z;
+    resolve_hover(&mut scene, origin);
+    assert_ne!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    scene.app.insert_resource(WidgetScreenSizeGate::default());
+    resolve_hover(&mut scene, origin);
+    assert_eq!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+    set_screen_size(&mut scene, MINIMUM_SIZE);
+    scene.app.insert_resource(TEST_GATE);
+    resolve_hover(&mut scene, origin);
+    assert_eq!(
+        hover_state(&scene, scene.widget),
+        Some(PickingInteraction::Hovered)
+    );
+}
+
+#[test]
+fn size_gate_held_press_retains_its_owner_across_the_threshold() {
+    let mut scene = size_scene();
+    set_screen_size(&mut scene, LIVE_SIZE);
+    press(&mut scene);
+    for size in [INERT_SIZE, MINIMUM_SIZE, LIVE_SIZE] {
+        set_screen_size(&mut scene, size);
+        let origin = scene.local_hit + Vec3::Z;
+        resolve_hover(&mut scene, origin);
+        let location = pointer_location(&mut scene.app, scene.pointer);
+        scene.app.world_mut().write_message(PointerInput::new(
+            scene.pointer,
+            location,
+            PointerAction::Move {
+                delta: Vec2::X * 8.0,
+            },
+        ));
+        scene.app.update();
+        assert_eq!(
+            scene
+                .app
+                .world()
+                .resource::<WidgetCaptures>()
+                .widget(scene.pointer),
+            Some(scene.widget),
+            "held owner at {size} points"
+        );
+    }
+    assert_eq!(
+        scene.app.world().resource::<OwnerPresses>().0,
+        Vec::<Entity>::new()
+    );
+}
+
+#[test]
+fn size_gate_release_below_the_limit_makes_the_widget_inert_with_a_still_camera() {
+    let mut scene = size_scene();
+    set_screen_size(&mut scene, LIVE_SIZE);
+    press(&mut scene);
+    set_screen_size(&mut scene, INERT_SIZE);
+    scene.app.update();
+    let world = scene.app.world();
+    let held = world
+        .get::<WidgetSizeEligibility>(scene.widget)
+        .expect("held widget");
+    assert!(!held.accepts(scene.camera));
+    assert!(!held.inert());
+    assert_eq!(
+        world.resource::<WidgetCaptures>().widget(scene.pointer),
+        Some(scene.widget)
+    );
+
+    scene.app.init_resource::<EvaluatedWidgets>();
+    let location = pointer_location(&mut scene.app, scene.pointer);
+    scene.app.world_mut().write_message(PointerInput::new(
+        scene.pointer,
+        location,
+        PointerAction::Release(PointerButton::Primary),
+    ));
+    scene.app.update();
+    let world = scene.app.world_mut();
+    assert_eq!(
+        world.resource::<WidgetCaptures>().widget(scene.pointer),
+        None
+    );
+    assert!(
+        world
+            .get::<WidgetSizeEligibility>(scene.widget)
+            .expect("released widget")
+            .inert()
+    );
+    assert_eq!(world.resource::<EvaluatedWidgets>().0, [scene.widget]);
+    world.resource_mut::<EvaluatedWidgets>().0.clear();
+    scene.app.update();
+    assert_eq!(
+        scene.app.world().resource::<EvaluatedWidgets>().0,
+        Vec::<Entity>::new()
+    );
+}
+
+#[test]
+fn size_gate_removed_scroll_record_can_return_to_the_panel() {
+    let mut scene = scrolling_scene(false);
+    set_screen_size(&mut scene, INERT_SIZE);
+    let origin = scene.local_hit + Vec3::Z;
+    resolve_hover(&mut scene, origin);
+    assert_scroll_target(&mut scene, false, INERT_SIZE);
+    set_screen_size(&mut scene, MINIMUM_SIZE);
+
+    let mut layout = LayoutBuilder::new(100.0, 50.0);
+    layout.with(El::new().size(20.0, 10.0).button("target"), |_| {});
+    let panel = DiegeticPanel::world()
+        .size(Mm(100.0), Mm(50.0))
+        .with_tree(layout.build())
+        .build()
+        .expect("panel without scroll records");
+    scene.app.world_mut().entity_mut(scene.panel).insert(panel);
+    scene.app.update();
+    scene.app.update();
+    replace_scroll_panel(&mut scene, false);
+    resolve_hover(&mut scene, origin);
+    assert_scroll_target(&mut scene, true, MINIMUM_SIZE);
 }

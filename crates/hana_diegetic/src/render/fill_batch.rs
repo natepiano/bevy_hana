@@ -3300,6 +3300,7 @@ mod tests {
     use crate::PanelPicking;
     use crate::PanelWidget;
     use crate::PanelWidgetReader;
+    use crate::PopUpWidth;
     use crate::Px;
     use crate::Slider;
     use crate::SliderDirection;
@@ -7989,7 +7990,7 @@ mod tests {
         builder.text(crate::Button::new().pop_up(
             "choice",
             "Opaque",
-            "Transparent",
+            PopUpWidth::WidestChoice("Transparent"),
             &crate::ControlMetrics::from_label_size(Px(13.0)),
         ));
         let popup = spawn_sdf_panel(&mut app, builder.build(), StandardMaterial::default());
